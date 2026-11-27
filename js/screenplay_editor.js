@@ -1,4 +1,11 @@
 import { app } from "../../scripts/app.js";
+import { screenplayPreviewHtml } from "./screenplay_preview.js";
+
+// The node definition the canvas hands to beforeRegisterNodeDef. Its input spec is
+// the straight INPUT_TYPES payload from Python, so the extra widget-option data
+// (craft_fields, setting_choices, preset_descriptions) is always readable there,
+// even on frontends that drop unknown keys from a widget's own options.
+let screenplayNodeData = null;
 
 // Helper to toggle connection slot visibility and update node dimensions
 function applyCollapseState(node) {
@@ -36,6 +43,7 @@ app.registerExtension({
 
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
         if (nodeData.name === "triXope ScreenplayFormatterNode") {
+            screenplayNodeData = nodeData;
 
             // --- 1. CONTEXT MENU HOOK ---
             const oldGetExtraMenuOptions = nodeType.prototype.getExtraMenuOptions;
@@ -135,11 +143,21 @@ app.registerExtension({
 
         const getWidget = (name) => node.widgets?.find(w => w.name === name);
 
+        // Custom keys on an input's options: read from the widget when the frontend
+        // kept them, otherwise from the node definition Python sent.
+        const inputOptions = (name) => {
+            const spec = screenplayNodeData?.input?.required?.[name]
+                || screenplayNodeData?.input?.[name];
+            return (spec && spec[1]) || {};
+        };
+        const widgetOption = (name, key) =>
+            getWidget(name)?.options?.[key] ?? inputOptions(name)[key];
+
         // The style_preset combo carries a one-line description per entry in its widget
         // options (built by the Python node from each preset's opening sentence), so the
         // chosen look is explained right under the dropdown instead of needing a prompt read.
         const stylePresetWidget = getWidget("style_preset");
-        const stylePresetDescriptions = stylePresetWidget?.options?.preset_descriptions || {};
+        const stylePresetDescriptions = widgetOption("style_preset", "preset_descriptions") || {};
         const stylePresetInfo = document.createElement("div");
         stylePresetInfo.style.fontSize = "10px";
         stylePresetInfo.style.fontStyle = "italic";
@@ -209,14 +227,62 @@ app.registerExtension({
         settingNames.forEach(name => hideWidget(name));
         hideWidget("stored_generation");
 
+        // The Structure group draws these itself: the Story Craft choices, then the
+        // look (style_preset with its description, and custom_style).
+        const structureLabels = {
+            story_genre: "Genre",
+            story_structure: "Structure",
+            story_flow: "Flow",
+            story_period: "Time Period",
+            story_premise: "Premise",
+        };
+        const storyNames = ["story_genre", "story_structure", "story_flow",
+                            "story_period", "story_premise"];
+        const structureNames = [...storyNames, "style_preset", "custom_style"];
+        structureNames.forEach(name => hideWidget(name));
+
         let characters = [];
         let props = [];
         let locations = [];
         let isRestoring = false;
 
+        // Character Craft, folded into every character: the standalone node's fields
+        // sit behind a ⚙ toggle on the row, and the values that differ from their
+        // defaults are written into the character's description, which is what the
+        // node hands to the model.
+        const craftFields = widgetOption("characters_json", "craft_fields") || [];
+        const openCraft = new WeakSet();
+
+        // Only fields the user actually touched are in char.craft, so anything
+        // present is written out even when it equals the Character Craft default:
+        // an age of 24 or the default race is a real choice, not an omission.
+        const craftLines = (char) => {
+            const craft = char.craft || {};
+            return craftFields
+                .filter(field => {
+                    const value = craft[field.name];
+                    return value !== undefined && value !== null && value !== "";
+                })
+                .map(field => `${field.name}: ${craft[field.name]}`);
+        };
+
+        const composeDescription = (char) => {
+            const details = (typeof char.details === "string"
+                ? char.details
+                : (char.description || "")).trim();
+            const lines = craftLines(char);
+            if (!lines.length) return details;
+            return details ? `${details}\n${lines.join("\n")}` : lines.join("\n");
+        };
+
         const syncData = () => {
             if (isRestoring) return;
-            if (charJsonWidget) charJsonWidget.value = JSON.stringify(characters);
+            if (charJsonWidget) charJsonWidget.value = JSON.stringify(characters.map(char => ({
+                name: char.name || "",
+                details: typeof char.details === "string" ? char.details : (char.description || ""),
+                craft: char.craft || {},
+                description: composeDescription(char),
+            })));
             if (locJsonWidget) locJsonWidget.value = JSON.stringify(locations);
             if (propJsonWidget) propJsonWidget.value = JSON.stringify(props);
             renderQuickBars();
@@ -231,6 +297,7 @@ app.registerExtension({
             "Local: Gemma 4 E2B (int8, 5.2 GB)",
             "Local: Qwen3.5 4B (bf16, 9.3 GB)",
             "Local: Qwen3.5 9B (int8, 9.8 GB)",
+            "Local: Qwen3.8 27B (w4a8, 17.3 GB)",
         ];
 
         // Query installed local Ollama models dynamically
@@ -420,6 +487,143 @@ app.registerExtension({
 
         settingsGroup.body.appendChild(settingsContainer);
 
+        // --- STRUCTURE GROUP (the Story Craft node, folded in) ---
+        // Genre, Structure, Flow, Time Period and Premise guide the screenplay this
+        // node invents when raw_script is blank; any choice left on Auto keeps the
+        // randomised brief. The look closes the group, because a film is only shot
+        // in one of them.
+        const structureGroup = createCollapsible("Structure", false, "structure");
+        const structureContainer = document.createElement("div");
+        structureContainer.style.display = "flex";
+        structureContainer.style.flexDirection = "column";
+        structureContainer.style.gap = "4px";
+
+        const addStructureRow = (labelText) => {
+            const row = document.createElement("div");
+            row.style.display = "flex";
+            row.style.alignItems = "center";
+            row.style.justifyContent = "space-between";
+            row.style.gap = "6px";
+
+            const label = document.createElement("span");
+            label.style.fontSize = "10px";
+            label.style.color = "#ccc";
+            label.style.flex = "1 1 auto";
+            label.innerText = labelText;
+
+            row.appendChild(label);
+            structureContainer.appendChild(row);
+            return row;
+        };
+
+        const styleControl = (flexBasis) => ({
+            fontSize: "10px",
+            background: "#222",
+            color: "#fff",
+            border: "1px solid #444",
+            borderRadius: "3px",
+            padding: "2px 4px",
+            flex: flexBasis,
+            minWidth: "0",
+            boxSizing: "border-box",
+        });
+
+        const renderStructure = () => {
+            structureContainer.innerHTML = "";
+
+            storyNames.forEach(name => {
+                const w = getWidget(name);
+                if (!w) return;
+
+                const row = addStructureRow(structureLabels[name] || name);
+                let input;
+                if (name === "story_premise") {
+                    // A premise reads better as a full-width block under its label.
+                    row.style.flexDirection = "column";
+                    row.style.alignItems = "stretch";
+                    row.style.gap = "2px";
+                    input = document.createElement("textarea");
+                    input.rows = 2;
+                    input.placeholder = "Leave blank to invent one";
+                    input.value = w.value || "";
+                    input.style.resize = "vertical";
+                    input.style.fontFamily = "inherit";
+                    input.addEventListener("input", (e) => {
+                        w.value = e.target.value;
+                        if (w.callback) w.callback(w.value);
+                    });
+                } else {
+                    input = document.createElement("select");
+                    (w.options?.values || []).forEach(opt => {
+                        const o = document.createElement("option");
+                        o.value = opt;
+                        o.innerText = opt;
+                        if (w.value === opt) o.selected = true;
+                        input.appendChild(o);
+                    });
+                    input.addEventListener("change", (e) => {
+                        w.value = e.target.value;
+                        if (w.callback) w.callback(w.value);
+                    });
+                }
+                Object.assign(input.style, styleControl("0 0 62%"));
+                if (name === "story_premise") input.style.flex = "1 1 auto";
+                row.appendChild(input);
+            });
+
+            // The look closes the group: the preset, its one-line description, then
+            // the custom style only the Custom preset reads.
+            const presetRow = addStructureRow("Style");
+            if (stylePresetWidget) {
+                const presetSelect = document.createElement("select");
+                (stylePresetWidget.options?.values || []).forEach(opt => {
+                    const o = document.createElement("option");
+                    o.value = opt;
+                    o.innerText = opt;
+                    if (stylePresetWidget.value === opt) o.selected = true;
+                    presetSelect.appendChild(o);
+                });
+                Object.assign(presetSelect.style, styleControl("0 0 62%"));
+                presetSelect.addEventListener("change", (e) => {
+                    stylePresetWidget.value = e.target.value;
+                    if (stylePresetWidget.callback) stylePresetWidget.callback(e.target.value);
+                    updateStylePresetInfo();
+                    updateCustomStyleState();
+                });
+                presetRow.appendChild(presetSelect);
+            }
+
+            structureContainer.appendChild(stylePresetInfo);
+
+            const customRow = addStructureRow("Custom Style");
+            const customWidget = getWidget("custom_style");
+            let customInput = null;
+            if (customWidget) {
+                customInput = document.createElement("input");
+                customInput.type = "text";
+                customInput.value = customWidget.value || "";
+                customInput.placeholder = "camera body, stock, era, lens, palette, grain";
+                Object.assign(customInput.style, styleControl("0 0 62%"));
+                customInput.addEventListener("input", (e) => {
+                    customWidget.value = e.target.value;
+                    if (customWidget.callback) customWidget.callback(e.target.value);
+                });
+                customRow.appendChild(customInput);
+            }
+
+            // Must match STYLE_NONE in nodes_writing.py: only Custom reads custom_style.
+            function updateCustomStyleState() {
+                if (!customInput) return;
+                const isCustom = stylePresetWidget ? stylePresetWidget.value === "Custom" : true;
+                customInput.disabled = !isCustom;
+                customInput.style.opacity = isCustom ? "1" : "0.45";
+            }
+            updateCustomStyleState();
+        };
+
+        structureGroup.body.appendChild(structureContainer);
+        renderStructure();
+
         // --- CHARACTERS MANAGER ---
         const charGroup = createCollapsible("Characters (0)", false, "characters");
         const charContainer = document.createElement("div");
@@ -446,9 +650,39 @@ app.registerExtension({
         const renderCharacters = () => {
             charContainer.innerHTML = "";
             characters.forEach((char, index) => {
+                const card = document.createElement("div");
+                card.style.display = "flex";
+                card.style.flexDirection = "column";
+                card.style.gap = "4px";
+
                 const row = document.createElement("div");
                 row.style.display = "flex";
                 row.style.gap = "4px";
+
+                const craftBtn = document.createElement("button");
+                const craftOpen = openCraft.has(char);
+                craftBtn.innerText = "⚙";
+                craftBtn.title = craftOpen
+                    ? "Hide the character's Character Craft details"
+                    : "Show the character's Character Craft details";
+                craftBtn.style.flex = "0 0 auto";
+                craftBtn.style.padding = "0 5px";
+                craftBtn.style.minWidth = "18px";
+                craftBtn.style.fontSize = "11px";
+                craftBtn.style.lineHeight = "16px";
+                craftBtn.style.background = craftOpen ? "#55607d" : "#3d3d55";
+                craftBtn.style.color = "#fff";
+                craftBtn.style.border = "none";
+                craftBtn.style.borderRadius = "3px";
+                craftBtn.style.cursor = "pointer";
+                craftBtn.addEventListener("click", () => {
+                    if (openCraft.has(char)) openCraft.delete(char);
+                    else openCraft.add(char);
+                    renderCharacters();
+                    // The groups do not shrink, so the node has to grow to fit the
+                    // panel that just opened.
+                    requestAnimationFrame(() => fitNodeToContent());
+                });
 
                 const nameInput = document.createElement("input");
                 nameInput.placeholder = "Character Name";
@@ -467,7 +701,9 @@ app.registerExtension({
 
                 const descInput = document.createElement("input");
                 descInput.placeholder = "Description";
-                descInput.value = char.description || "";
+                descInput.value = typeof char.details === "string"
+                    ? char.details
+                    : (char.description || "");
                 descInput.style.flex = "1 1 0";
                 descInput.style.minWidth = "0";
                 descInput.style.boxSizing = "border-box";
@@ -476,7 +712,7 @@ app.registerExtension({
                 descInput.style.color = "#fff";
                 descInput.style.border = "1px solid #444";
                 descInput.addEventListener("input", (e) => {
-                    characters[index].description = e.target.value;
+                    characters[index].details = e.target.value;
                     syncData();
                 });
 
@@ -493,16 +729,90 @@ app.registerExtension({
                     syncData();
                 });
 
+                if (craftFields.length) row.appendChild(craftBtn);
                 row.appendChild(nameInput);
                 row.appendChild(descInput);
                 row.appendChild(removeBtn);
-                charContainer.appendChild(row);
+
+                // The crafted fields stay folded away until the row's ⚙ is clicked.
+                const panel = document.createElement("div");
+                panel.style.display = openCraft.has(char) ? "flex" : "none";
+                panel.style.flexDirection = "column";
+                panel.style.gap = "3px";
+                panel.style.padding = "0 0 0 6px";
+                panel.style.borderLeft = "2px solid #333";
+
+                craftFields.forEach(field => {
+                    const fieldRow = document.createElement("div");
+                    fieldRow.style.display = "flex";
+                    fieldRow.style.alignItems = "center";
+                    fieldRow.style.gap = "6px";
+
+                    const fieldLabel = document.createElement("span");
+                    fieldLabel.style.fontSize = "9px";
+                    fieldLabel.style.color = "#999";
+                    fieldLabel.style.flex = "1 1 auto";
+                    fieldLabel.innerText = field.name;
+
+                    const currentValue = () => {
+                        const craft = characters[index].craft || {};
+                        return craft[field.name] !== undefined ? craft[field.name] : field.default;
+                    };
+                    const store = (value) => {
+                        characters[index].craft = characters[index].craft || {};
+                        characters[index].craft[field.name] = value;
+                        syncData();
+                    };
+                    // Opening a field counts as setting it, so choosing the value it
+                    // already showed (the default) still makes it into the description.
+                    const recordCurrent = () => {
+                        const craft = characters[index].craft || {};
+                        if (craft[field.name] === undefined) store(currentValue());
+                    };
+
+                    let control;
+                    if (field.kind === "select") {
+                        control = document.createElement("select");
+                        (field.options || []).forEach(opt => {
+                            const o = document.createElement("option");
+                            o.value = opt;
+                            o.innerText = opt;
+                            if (String(currentValue()) === opt) o.selected = true;
+                            control.appendChild(o);
+                        });
+                        control.addEventListener("change", (e) => store(e.target.value));
+                    } else if (field.kind === "int") {
+                        control = document.createElement("input");
+                        control.type = "number";
+                        control.value = currentValue();
+                        control.addEventListener("input", (e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            store(Number.isFinite(parsed) ? parsed : field.default);
+                        });
+                    } else {
+                        control = document.createElement("input");
+                        control.type = "text";
+                        control.value = currentValue();
+                        control.addEventListener("input", (e) => store(e.target.value));
+                    }
+                    Object.assign(control.style, styleControl("0 0 55%"));
+                    control.addEventListener("pointerdown", recordCurrent);
+                    control.addEventListener("focus", recordCurrent);
+
+                    fieldRow.appendChild(fieldLabel);
+                    fieldRow.appendChild(control);
+                    panel.appendChild(fieldRow);
+                });
+
+                card.appendChild(row);
+                card.appendChild(panel);
+                charContainer.appendChild(card);
             });
             charGroup.titleSpan.innerText = `${charGroup.body.style.display === "none" ? "▶" : "▼"} Characters (${characters.length})`;
         };
 
         addCharBtn.addEventListener("click", () => {
-            characters.push({ name: "", description: "" });
+            characters.push({ name: "", details: "", craft: {} });
             renderCharacters();
             syncData();
         });
@@ -625,6 +935,16 @@ app.registerExtension({
         locQuickBar.style.gap = "6px";
         locQuickBar.style.marginTop = "4px";
 
+        // The Story Craft Setting list is the location's own drop-down, in the same
+        // order that node lists it. A location saved with a name outside the list
+        // keeps it as an extra first entry, so old workflows stay intact.
+        const settingChoices = widgetOption("locations_json", "setting_choices") || [];
+        const settingOptions = (current) => {
+            const options = settingChoices.slice();
+            if (current && !options.includes(current)) options.unshift(current);
+            return options;
+        };
+
         const intExtOptions = ["INT", "EXT"];
         const timeOptions = ["DAY", "NIGHT", "MORNING", "EVENING", "DUSK", "DAWN", "CONTINUOUS", "LATER"];
 
@@ -653,17 +973,27 @@ app.registerExtension({
                     syncData();
                 });
 
-                const nameInput = document.createElement("input");
-                nameInput.placeholder = "Scene Name";
-                nameInput.value = loc.name || "";
-                nameInput.style.flex = "1 1 0";
-                nameInput.style.minWidth = "0";
-                nameInput.style.boxSizing = "border-box";
-                nameInput.style.fontSize = "10px";
-                nameInput.style.background = "#222";
-                nameInput.style.color = "#fff";
-                nameInput.style.border = "1px solid #444";
-                nameInput.addEventListener("input", (e) => {
+                const nameSelect = document.createElement("select");
+                nameSelect.title = "Setting";
+                nameSelect.style.flex = "1 1 0";
+                nameSelect.style.minWidth = "0";
+                nameSelect.style.boxSizing = "border-box";
+                nameSelect.style.fontSize = "10px";
+                nameSelect.style.background = "#222";
+                nameSelect.style.color = "#fff";
+                nameSelect.style.border = "1px solid #444";
+                const unset = document.createElement("option");
+                unset.value = "";
+                unset.innerText = "Setting…";
+                if (!loc.name) unset.selected = true;
+                nameSelect.appendChild(unset);
+                settingOptions(loc.name || "").forEach(opt => {
+                    const o = document.createElement("option");
+                    o.value = opt; o.innerText = opt;
+                    if (loc.name === opt) o.selected = true;
+                    nameSelect.appendChild(o);
+                });
+                nameSelect.addEventListener("change", (e) => {
                     locations[index].name = e.target.value;
                     syncData();
                 });
@@ -715,7 +1045,7 @@ app.registerExtension({
                 });
 
                 row.appendChild(ieSelect);
-                row.appendChild(nameInput);
+                row.appendChild(nameSelect);
                 row.appendChild(todSelect);
                 row.appendChild(descInput);
                 row.appendChild(removeBtn);
@@ -826,12 +1156,14 @@ app.registerExtension({
         managerWrapper.style.flexDirection = "column";
         managerWrapper.style.gap = "6px";
         managerWrapper.style.margin = "0";
+        // The groups keep their full height; the Writer is the part that flexes.
+        managerWrapper.style.flex = "0 0 auto";
         managerWrapper.style.boxSizing = "border-box";
         managerWrapper.style.width = "100%";
         managerWrapper.style.minWidth = "0";
 
-        managerWrapper.appendChild(stylePresetInfo);
         managerWrapper.appendChild(settingsGroup.outer);
+        managerWrapper.appendChild(structureGroup.outer);
         managerWrapper.appendChild(charGroup.outer);
         managerWrapper.appendChild(propGroup.outer);
         managerWrapper.appendChild(locGroup.outer);
@@ -1044,73 +1376,7 @@ app.registerExtension({
         };
 
         const triggerLiveFormatting = (rawText) => {
-            if (!rawText || !rawText.trim()) {
-                previewWidget.innerHTML = '<span style="color: #666;">Type into raw_script above to render formatted screenplay live...</span>';
-                return;
-            }
-
-            const lines = rawText.split('\n');
-            const pages = [];
-            let pageLines = [];
-            let pageLineCount = 0;
-            let inCharacterContext = false;
-            const sceneHeadingRe = /^(INT\.|EXT\.|INT\/EXT\.|EXT\/INT\.|INT\.\/EXT\.|EST\.)/i;
-            const transitionRe = /^(FADE IN:|FADE OUT\.|CUT TO:|DISSOLVE TO:|SMASH CUT TO:|FADE TO BLACK\.)/i;
-            const parentheticalRe = /^\(.*\)$/;
-            const flushPage = () => {
-                if (pageLines.length) pages.push(pageLines);
-                pageLines = [];
-                pageLineCount = 0;
-            };
-            const appendPreviewLine = (markup, visualLines = 1) => {
-                const count = Math.max(1, visualLines);
-                if (pageLineCount && pageLineCount + count > 55) flushPage();
-                pageLines.push(markup);
-                pageLineCount += count;
-                if (pageLineCount >= 55) flushPage();
-            };
-            const wrappedLineCount = (line, width, indent = 0) =>
-                Math.max(1, Math.ceil((line.length + indent) / width));
-
-            for (let i = 0; i < lines.length; i++) {
-                const line = lines[i].trim();
-                if (!line) {
-                    inCharacterContext = false;
-                    appendPreviewLine('<div style="height:11.75pt;"></div>');
-                    continue;
-                }
-
-                const escapedLine = line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-                if (sceneHeadingRe.test(line)) {
-                    inCharacterContext = false;
-                    appendPreviewLine(`<div style="font-weight:bold;text-transform:uppercase;margin-bottom:11.75pt;">${escapedLine.toUpperCase()}</div>`, wrappedLineCount(line, 60) + 1);
-                } else if (transitionRe.test(line) || (line === line.toUpperCase() && line.endsWith(':'))) {
-                    inCharacterContext = false;
-                    appendPreviewLine(`<div style="text-align:right;margin:11.75pt 0;">${escapedLine.toUpperCase()}</div>`, wrappedLineCount(line, 60, 52) + 1);
-                } else if (line === line.toUpperCase() && line.length < 40 && !line.endsWith('.')) {
-                    inCharacterContext = true;
-                    appendPreviewLine(`<div style="margin-left:38%;margin-top:11.75pt;">${escapedLine}</div>`, wrappedLineCount(line, 60, 28) + 1);
-                } else if (parentheticalRe.test(line)) {
-                    appendPreviewLine(`<div style="margin-left:28%;max-width:45%;">${escapedLine}</div>`, wrappedLineCount(line, 30, 20));
-                } else if (inCharacterContext) {
-                    appendPreviewLine(`<div style="margin-left:20%;max-width:55%;margin-bottom:11.75pt;">${escapedLine}</div>`, wrappedLineCount(line, 36, 14) + 1);
-                } else {
-                    inCharacterContext = false;
-                    appendPreviewLine(`<div>${escapedLine}</div>`, wrappedLineCount(line, 60));
-                }
-            }
-            flushPage();
-            const pageMarkup = pages.map((page, index) =>
-                `<section class="screenplay-page"><div class="screenplay-page-number">${index + 1}.</div><div class="screenplay-page-content">${page.join("")}</div></section>`
-            ).join("");
-            previewWidget.innerHTML = `<style>
-                .screenplay-pages{display:flex;flex-direction:column;align-items:center;gap:16px;background:#303030;padding:12px 0;}
-                .screenplay-page{position:relative;box-sizing:border-box;width:8.5in;height:11in;min-height:11in;padding:1in 1in 1in 1.5in;background:#fff;color:#111;overflow:hidden;box-shadow:0 2px 12px #0008;font:12pt/11.75pt 'Courier Prime','Courier New',Courier,monospace;}
-                .screenplay-page-number{position:absolute;top:.5in;right:1in;font:12pt/12pt 'Courier Prime','Courier New',Courier,monospace;}
-                .screenplay-page-content{font:inherit;line-height:11.75pt;white-space:pre-wrap;overflow-wrap:anywhere;}
-                @media print{.screenplay-pages{display:block;padding:0;background:#fff}.screenplay-page{margin:0;box-shadow:none;page-break-after:always;break-after:page}.screenplay-page:last-child{page-break-after:auto;break-after:auto}}
-                @page{size:letter;margin:0}
-            </style><div class="screenplay-pages">${pageMarkup}</div>`;
+            previewWidget.innerHTML = screenplayPreviewHtml(rawText);
         };
 
         const restoreFromWidgets = () => {
@@ -1123,7 +1389,12 @@ app.registerExtension({
 
             if (charW && charW.value) {
                 try {
-                    characters = JSON.parse(charW.value);
+                    characters = JSON.parse(charW.value).map(char => ({
+                        ...char,
+                        details: typeof char.details === "string"
+                            ? char.details
+                            : (char.description || ""),
+                    }));
                     renderCharacters();
                 } catch (e) {
                     characters = [];
@@ -1154,6 +1425,7 @@ app.registerExtension({
             }
 
             renderSettings();
+            renderStructure();
             renderQuickBars();
             updateStylePresetInfo();
             isRestoring = false;
@@ -1161,7 +1433,7 @@ app.registerExtension({
 
         // ------------------------------------------------------------------
         // LAYOUT: one flex column ("workspace") that holds
-        //   [ Settings / Characters / Props / Locations ] [ Writer ] [ Live Preview ]
+        //   [ Settings / Structure / Characters / Props / Locations ] [ Writer ] [ Live Preview ]
         // The raw_script widget reports the TOTAL height of that column to the
         // node's layout, and a ResizeObserver grows/shrinks the node whenever a
         // group is expanded/collapsed or rows/chips are added.
@@ -1195,6 +1467,7 @@ app.registerExtension({
         };
         const collapsibleGroups = {
             settings: settingsGroup,
+            structure: structureGroup,
             characters: charGroup,
             props: propGroup,
             locations: locGroup,
@@ -1599,6 +1872,7 @@ app.registerExtension({
             hideWidget("props_json");
             hideWidget("stored_generation");
             settingNames.forEach(name => hideWidget(name));
+            structureNames.forEach(name => hideWidget(name));
             mountDOMContainers();
             restoreFromWidgets();
             restoreSavedNodeHeight(configuredWorkflowNodeHeight);
@@ -1612,6 +1886,7 @@ app.registerExtension({
             hideWidget("props_json");
             hideWidget("stored_generation");
             settingNames.forEach(name => hideWidget(name));
+            structureNames.forEach(name => hideWidget(name));
             mountDOMContainers();
             await populateOllamaModels();
             restoreFromWidgets();
