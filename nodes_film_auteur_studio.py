@@ -1,0 +1,14916 @@
+"""triXope ComfyUI nodes — Film Auteur Studio.
+
+One node renders a film shot by shot: the H3 sampler produces each shot's
+latent, the upscale stage resizes/tile-diffuses it, the shot is decoded and
+written as its own clip, and the timeline editor in the node body shows the
+shots.
+
+The node is video-only. Characters, props and locations are generated
+internally from the H3 Screenwriter's list outputs. When image_model and
+image_vae are both connected, every internal still (character/prop reference,
+transient location still and storyboard keyframe) is rendered by the MiniMax H3
+Image model with the image graph's settings: 21:9 Resolution Fix at 48 MP, a
+6-step simple schedule, SamplerLCM noise at 1.10 -> 0.90 with no clip, a fresh
+random seed per still, then Resize And Pad to 7392x3168 on white and a 1x
+(DLAA) DLSS5 pass. Without
+both, character/prop references use image_model (falling back to model), are
+upscaled to 4928x2112, then through DLSS5 1.5x to 7392x3168, the face detailer
+and a fixed Color FX grade.
+Locations are generated as transient stills using only the character/prop
+references cited by their description, then as ten-second videos using that still
+as the first and last frame with no reference injection; only the filtered
+sixth-frame location reference video is written to disk.
+Storyboard keyframes are rendered by the same still path, then cut into panels
+polished upscale -> DLSS5 -> face detail with no Color FX. The References and
+Storyboards buttons force a fresh set, while a normal queue generates missing
+sets required by the selected mode and otherwise reuses the saved assets. Each character image carries an audio reference choice, either a
+local input audio file or an H3-generated, hash-locked voice. The final shot
+pass attaches those references, the filtered location clips, the shot's
+keyframe and character voices (or the overriding drive audio), then applies the
+upscale, face, DLSS5 and Color FX stages before writing the segment.
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import inspect
+import json
+import mimetypes
+import os
+import re
+import secrets
+import threading
+import time
+import uuid
+from urllib.parse import quote, unquote
+
+from comfy_api.latest import io
+
+def _video_override_input():
+    """The location-video override socket, only on builds with VIDEO inputs.
+
+    Falling back to IMAGE would let an image batch connect to a socket that is
+    decoded as a video, so a build without a VIDEO input type gets no socket at
+    all and a clear message instead of a wire that cannot work.
+    """
+    video_input = getattr(getattr(io, "Video", None), "Input", None)
+    if video_input is None:
+        print(
+            "[FilmAuteurStudio] this ComfyUI build has no VIDEO input type, so "
+            "ref_video_batch_override is not offered; an IMAGE batch is never "
+            "accepted in its place. Update ComfyUI to connect location videos."
+        )
+        return []
+    return [video_input(
+        "ref_video_batch_override", optional=True,
+        tooltip=(
+            "Location reference videos used instead of generating them, one "
+            "per location in list order."
+        ),
+    )]
+
+from .core import dlss_size_label
+from .film_auteur_studio_plan import (
+    FPS_VALUES,
+    adjustment_at,
+    beats_for_shot,
+    beats_for_window,
+    decode_project,
+    merge_project,
+    normalize_color_fx,
+    plan_shots,
+    project_summary,
+    shot_description,
+    shot_opacity,
+    shot_volume,
+    split_scene_heading,
+    split_sections,
+    split_shot_camera,
+    trim_beats_to_duration,
+)
+
+#: Last project published per node id. The editor keeps its own copy in
+#: ``project_json``; this is the project the per-shot renderer reads and updates.
+_PROJECTS: dict[str, dict] = {}
+
+#: Absolute project folders the editor is allowed to read previews from. The
+#: browser registers the selected folder on load and whenever it changes.
+_PROJECT_ROOTS: set[str] = set()
+
+#: Media directories created inside a selected project folder. Generated files
+#: are grouped by media kind instead of being mixed with ComfyUI's output tree.
+_PROJECT_SUBDIRS = {
+    "character_list": "images/characters",
+    "prop_list": "images/props",
+    "storyboards": "images/storyboards",
+    "location_list": "videos/locations",
+    "segments": "videos/shots",
+    "character_audio": "audio/voices",
+    "exports": "exports",
+}
+
+ASPECT_RATIOS = [
+    "1:1 (Square)",
+    "2:3 (Portrait Photo)",
+    "3:2 (Photo)",
+    "3:4 (Portrait Standard)",
+    "4:3 (Standard)",
+    "9:16 (Portrait Widescreen)",
+    "16:9 (Widescreen)",
+    "21:9 (Ultrawide)",
+]
+MODES = ["auto", "text", "reference", "keyframes", "all"]
+REF_IMAGE_SIZES = ["match", "max", "mixed"]
+REF_ALPHAS = ["off", "white", "black", "gray", "transparent"]
+FACE_DETECT_STRIDE_LABELS = ["auto (fit long clips)", "every frame (accurate)",
+                             "every 2nd frame (fast)", "every 3rd frame (faster)"]
+NR_PRESETS = ("Default",)
+NR_STYLES = ("Default",)
+DLSS_MODEL_PRESETS = ("M",)
+MOTION_MODES = ("auto",)
+
+#: Reference inputs the editor draws as cards, in panel order. The backend
+#: publishes one entry per slot on every queue so the panel is stable.
+#: Fixed location-reference shape: a transient generated still, then 10 seconds
+#: of H3 video using that still as its first and last frame; only the filtered
+#: every-Nth-frame video is stored as the shot reference. Both passes run at the
+#: render's own aspect_ratio and megapixels, so a location reference matches the
+#: shots it feeds.
+LOCATION_REFERENCE_SECONDS = 10
+LOCATION_REFERENCE_SELECT_EVERY_NTH = 6
+LOCATION_REFERENCE_SKIP_FIRST_IMAGES = 0
+LOCATION_PIPELINE = "transient-still-filtered-video"
+REFERENCE_IMAGE_ASPECT = "21:9 (Ultrawide)"
+VOICE_REFERENCE_ASPECT = "1:1 (Square)"
+REFERENCE_IMAGE_MEGAPIXELS = 1.4
+# 1792x768 generation -> 4928x2112 upscale -> 1.5x DLSS5 = 7392x3168.
+REFERENCE_UPSCALE_MEGAPIXELS = 10.41
+# The fixed polish chain always runs DLSS5 at 1.5x of the upscaled still. The size
+# labels belong to the DLSS runtime, so this is the factor and the label is looked up
+# from it where the pass is built.
+REFERENCE_DLSS_SCALE = 1.5
+REFERENCE_TOKEN_SHORT_EDGE = 1024
+REFERENCE_TOKEN_MAX_REFS = 4
+# A cited reference is VAE-encoded at a 2048px short edge (REF_IMAGE_SHORT_EDGE
+# in comfy_extras.nodes_minimax_h3), so a shared reference canvas only has to
+# reach that. Only a set past the token cap is built at the cheaper guard size,
+# because H3 downscales that set to the guard before it is encoded.
+REFERENCE_CANVAS_SHORT_EDGE = 2048
+
+# MiniMax H3 Image still path. It runs only when image_model AND image_vae are
+# both connected; otherwise stills keep using the H3 video image pass above.
+# These are the attached image graph's settings, fixed so a connected image
+# model cannot inherit the shot sampler: Resolution Fix at 48 MP, a 6-step
+# simple schedule, the SamplerLCM noise schedule and a fresh random seed per
+# rendered still, then Resize And Pad to the same aspect at the polish chain's
+# pixel budget on white and one 1x (DLAA / native) DLSS5 pass.
+# ``H3_IMAGE_ASPECT`` is only the default: storyboards and locations render at
+# the render's own aspect ratio.
+H3_IMAGE_ASPECT = "21:9 (Ultrawide)"
+H3_IMAGE_MEGAPIXELS = 48.0
+H3_IMAGE_STEPS = 6
+H3_IMAGE_SCHEDULER = "simple"
+H3_IMAGE_DENOISE = 1.0
+H3_IMAGE_SEED = 77
+H3_IMAGE_SAMPLER = "LCM"
+H3_IMAGE_S_NOISE = 1.10
+H3_IMAGE_S_NOISE_END = 0.90
+H3_IMAGE_NOISE_CLIP_STD = 0.00
+H3_IMAGE_FINAL_WIDTH = 7392
+H3_IMAGE_FINAL_HEIGHT = 3168
+#: The pad target keeps the 7392x3168 pixel budget at whatever aspect the pass
+#: renders, so a 16:9 keyframe is padded to 16:9 rather than to 21:9.
+H3_IMAGE_FINAL_MEGAPIXELS = (
+    H3_IMAGE_FINAL_WIDTH * H3_IMAGE_FINAL_HEIGHT / (1024.0 * 1024.0)
+)
+H3_IMAGE_PADDING_COLOR = "white"
+H3_IMAGE_INTERPOLATION = "area"
+H3_IMAGE_UPSCALING_MODE = "1x (DLAA / native)"
+try:  # the DLSS 5 size presets live with the optional DLSS package
+    from .dlss5.settings import UPSCALING_LABELS as DLSS_UPSCALING_LABELS
+    DLSS5_AVAILABLE = True
+except ImportError:  # DLSS 5 is optional; the node schema still needs a valid size list
+    DLSS_UPSCALING_LABELS = (H3_IMAGE_UPSCALING_MODE,)
+    #: Without the package the still path keeps its Resize And Pad frame and
+    #: skips the image graph's closing 1x (DLAA) pass.
+    DLSS5_AVAILABLE = False
+#: Seed step per individual regeneration of a still in the fallback image pass.
+_STILL_REGENERATE_STEP = 1000003
+#: DLSS5 group from the image graph; the runtime dir stays automatic.
+H3_IMAGE_DLSS_SETTINGS = {
+    "nr_preset": "Default",
+    "nr_style": "Default",
+    "nr_intensity": 2.0,
+    "local_tone_strength": 2.0,
+    "local_structure_strength": 2.0,
+    "skin_structure_strength": 2.0,
+    "automatic_mask": True,
+    "dlss_model_preset": "M",
+    "motion": "auto",
+    "scene_change_threshold": 0.24,
+    "warmup_frames": 0,
+    "runtime_dir": "",
+    "verify_neural_rendering": True,
+}
+#: The shape of a still's reuse key. Version 1 keyed every still on every polish
+#: control; version 2 keys it on the prompt and the fixed pipeline alone. A still
+#: saved under an older version is matched through that version's own signature,
+#: so updating the plugin reuses the pictures already in the folder instead of
+#: rendering them all again.
+H3_IMAGE_KEY_VERSION = 2
+H3_IMAGE_STILL_SIGNATURE = "h3-image-still|key=%d" % H3_IMAGE_KEY_VERSION
+H3_IMAGE_PIPELINE_SIGNATURE = "|".join((
+    "h3-image-v2", H3_IMAGE_ASPECT, str(H3_IMAGE_MEGAPIXELS),
+    str(H3_IMAGE_STEPS), H3_IMAGE_SCHEDULER, H3_IMAGE_SAMPLER,
+    str(H3_IMAGE_S_NOISE), str(H3_IMAGE_S_NOISE_END),
+    str(H3_IMAGE_NOISE_CLIP_STD), str(H3_IMAGE_FINAL_WIDTH),
+    str(H3_IMAGE_FINAL_HEIGHT), H3_IMAGE_PADDING_COLOR,
+    H3_IMAGE_INTERPOLATION, H3_IMAGE_UPSCALING_MODE,
+))
+
+#: A character reference is one still divided into four panels side by side
+#: (front, side, back, face close-up) with three vertical separators between
+#: them. The prompt asks for that layout; this is the count the sheet is
+#: measured against, because the image model does not always stop at four.
+CHARACTER_SHEET_PANELS = 4
+#: Renders one character still again, with a fresh seed, when the sheet comes
+#: back with the wrong panel count, so a malformed turnaround is not cached.
+CHARACTER_SHEET_ATTEMPTS = 3
+
+#: A storyboard is generated as one full-resolution 10752x4608 frame, so the
+#: generation pass asks for the whole sheet's pixel budget instead of a cell's.
+STORYBOARD_IMAGE_MEGAPIXELS = 10752 * 4608 / 1000000.0
+#: The generated frame is reduced to exactly 7392x3168, then polished there:
+#: DLSS5 runs at 1x (DLAA) and the face detailer takes that frame as it is, so
+#: the storyboard chain has no upscale stage at all.
+STORYBOARD_DLSS_SCALE = 1.0
+STORYBOARD_FINAL_MEGAPIXELS = 7392 * 3168 / 1000000.0
+
+#: A character can use a local input audio file or ask H3 to generate and lock a
+#: short voice reference. The generated file is reused while the character prompt
+#: and voice seed stay the same.
+CHARACTER_AUDIO_AI = "ai"
+VOICE_ASSET_FIELDS = ("voice_file", "voice_url", "voice_hash", "voice_asset")
+#: The pass itself runs at a trained H3 length. H3 samples AV clips on a 17k+5
+#: frame grid trained around 124-362 frames (about 5-15 s); a 2-second request is
+#: 56 frames, far below that range, and comes back without usable audio. Six
+#: seconds (144 frames, snapped to 141) leaves room for the whole sample line and
+#: its lead-in, and the spoken span is trimmed out of the clip for the reference.
+VOICE_PASS_SECONDS = 6.0
+#: Longest reference kept after generation. H3 does not speak at a fixed pace, so
+#: any cap below the pass itself can cut the sentence mid-word; the pass length is
+#: the only honest limit, and `_normalize_voice` reports when speech runs into it.
+VOICE_REFERENCE_SECONDS = VOICE_PASS_SECONDS
+#: A take still speaking when its pass ends is re-rendered once at this length.
+#: H3's trained range tops out at 362 frames (about 15 s), so 12 s (288 frames)
+#: stays inside it while giving the slowest delivery twice the room.
+VOICE_EXTENDED_PASS_SECONDS = 12.0
+#: Peak a clip must reach before it counts as speech. -40 dBFS sits above the
+#: noise floor of a failed pass, so faint hiss is reported as a failure instead
+#: of being normalized into a loud reference.
+VOICE_AUDIBILITY_FLOOR = 0.01
+#: Panels and bins show this square thumbnail instead of the full-resolution
+#: still, which is what made navigating a large project slow.
+THUMBNAIL_SIZE = 64
+#: A locked voice is a reference, not a mix: it is scaled to this peak so the
+#: player is audible at its default volume.
+VOICE_PEAK = 0.95
+VOICE_REFERENCE_MEGAPIXELS = 0.5
+AUDIO_FILE_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus")
+
+REFERENCE_SLOTS = [
+    ("character_list", "Characters", "list", "references"),
+    ("prop_list", "Props", "list", "references"),
+    ("location_list", "Locations", "list", "references"),
+    ("reference_face", "Reference face", "image", "references"),
+    ("face_mask", "Face mask", "mask", "references"),
+    ("keyframes", "Storyboard keyframes", "image", "storyboards"),
+]
+
+
+def _sampler_names():
+    try:
+        import comfy.samplers
+        names = list(comfy.samplers.SAMPLER_NAMES)
+        return names or ["euler"]
+    except Exception:
+        return ["euler"]
+
+
+def _scheduler_names():
+    try:
+        import comfy.samplers
+        names = list(comfy.samplers.SCHEDULER_NAMES)
+        return names or ["beta"]
+    except Exception:
+        return ["beta"]
+
+
+def _latent_upscale_models():
+    models = ["None"]
+    try:
+        from .h3_latent_upscale import latent_upscale_model_names
+        models += [name for name in latent_upscale_model_names() if name not in models]
+    except Exception:
+        pass
+    return models
+
+
+UPSCALE_MODES = ("Off", "Latent", "Pixel", "Both")
+
+
+def _pixel_upscale_models():
+    """Pixel upscale checkpoints from models/upscale_models, None first."""
+    names = ["None"]
+    try:
+        import folder_paths
+        for name in sorted(folder_paths.get_filename_list("upscale_models")):
+            if name not in names:
+                names.append(name)
+    except Exception:
+        pass
+    return names
+
+
+def _lut_names():
+    names = ["None"]
+    try:
+        import folder_paths
+        for name in folder_paths.get_filename_list("luts"):
+            if name.lower().endswith(".cube") and name not in names:
+                names.append(name)
+    except Exception:
+        pass
+    return names
+
+
+def _yolo_models():
+    models = ["None"]
+    try:
+        import folder_paths
+        root = os.path.join(folder_paths.models_dir, "ultralytics", "bbox")
+        if os.path.isdir(root):
+            for directory, _dirs, files in os.walk(root):
+                for name in files:
+                    if name.lower().endswith(".pt"):
+                        relative = os.path.relpath(os.path.join(directory, name), root)
+                        models.append(relative.replace("\\", "/"))
+            models[1:] = sorted(models[1:], key=str.lower)
+    except Exception:
+        pass
+    return models
+
+
+def _single(value):
+    """Unwrap the one-element list a list-input schema gives every input.
+
+    Only the screenwriter's list-valued outputs are lists in their own right;
+    everything else arrives wrapped because the node takes its inputs as lists.
+    """
+    while isinstance(value, (list, tuple)) and len(value) == 1:
+        value = value[0]
+    return value
+
+
+def _unwrapped_inputs(func):
+    """Hand every input of a list-input node over unwrapped.
+
+    List-input mode wraps each value ComfyUI supplies in a one-element list, and
+    an unconnected optional input arrives as ``(None,)``; a genuine list, such as
+    the screenwriter's shot lengths, comes through whole and is left alone.
+    Unwrapping the call itself covers every input -- models, clips, VAEs, images,
+    masks and audio included -- so a wrapped value can never reach the planner or
+    a settings lookup, where it would read as a non-empty list.
+    """
+    @functools.wraps(func)
+    def unwrap(cls, **inputs):
+        return func(cls, **{name: _single(value) for name, value in inputs.items()})
+    return unwrap
+
+
+def _unet_names():
+    """UNet / DiT files the Models tab can load (safetensors and GGUF)."""
+    try:
+        from .gguf_support import get_combined_unet_list
+        names = [str(name) for name in get_combined_unet_list() if str(name)]
+    except Exception:
+        names = []
+    return names
+
+
+def _unet_choices():
+    """The video-model picker always has at least the none placeholder."""
+    return _unet_names() or ["none"]
+
+
+def _clip_names():
+    try:
+        from .gguf_support import get_combined_clip_list
+        names = [str(name) for name in get_combined_clip_list() if str(name)]
+    except Exception:
+        names = []
+    return names
+
+
+def _vae_names():
+    try:
+        import folder_paths
+        return sorted(str(name) for name in folder_paths.get_filename_list("vae"))
+    except Exception:
+        return []
+
+
+def _lora_names():
+    try:
+        import folder_paths
+        return ["none"] + sorted(str(name) for name in folder_paths.get_filename_list("loras"))
+    except Exception:
+        return ["none"]
+
+
+def _device_names():
+    """Every device the loader can place a model on, for the Models tab."""
+    try:
+        from .device_manager import get_available_devices
+        names = [str(name) for name in get_available_devices()]
+    except Exception:
+        names = []
+    return names or ["cpu"]
+
+
+def _default_device_name(secondary=False):
+    """device_manager's compute device, or the second CUDA GPU for the pair."""
+    try:
+        from .device_manager import preferred_device
+        if secondary and "cuda:1" in _device_names():
+            return "cuda:1"
+        return preferred_device()
+    except Exception:
+        return "cpu"
+
+
+def _text_clip_names():
+    """Only the two local text models the Write tab may use; no Ollama."""
+    return [
+        "Local: Qwen3.8 27B (w4a8, 17.3 GB)",
+        "Local: Gemma 4 12B (int8, 12.1 GB)",
+    ]
+
+
+def _writer_lists():
+    """Story/style options from the Screenwriter, with safe fallbacks."""
+    try:
+        from .nodes_writing import (
+            GENRE_LIST, STRUCTURE_LIST, FLOW_LIST, TIME_PERIOD_LIST,
+            SETTING_LIST, _STORY_AUTO,
+        )
+        return {
+            "auto": _STORY_AUTO,
+            "genre": list(GENRE_LIST),
+            "structure": list(STRUCTURE_LIST),
+            "flow": list(FLOW_LIST),
+            "period": list(TIME_PERIOD_LIST),
+            "settings": list(SETTING_LIST),
+        }
+    except Exception:
+        auto = "Auto (randomised)"
+        return {"auto": auto, "genre": [], "structure": [], "flow": [],
+                "period": [], "settings": []}
+
+
+def _story_options(kind):
+    values = _writer_lists()
+    return [values["auto"]] + list(values.get(kind) or [])
+
+
+def _style_names():
+    try:
+        from .nodes_writing import STYLE_PRESET_NAMES
+        return list(STYLE_PRESET_NAMES)
+    except Exception:
+        return ["Custom"]
+
+
+def _style_default():
+    try:
+        from .nodes_writing import DEFAULT_STYLE_PRESET
+        return DEFAULT_STYLE_PRESET
+    except Exception:
+        return "Custom"
+
+
+def _craft_fields_json():
+    try:
+        from .nodes_writing import _character_craft_fields
+        return json.dumps(_character_craft_fields())
+    except Exception:
+        return "[]"
+
+
+def _setting_choices_json():
+    return json.dumps(_writer_lists().get("settings") or [])
+
+
+def _coerce_shot_lengths(value):
+    """Accept the writer's list, a single number, or nothing."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return [int(value)]
+    lengths = []
+    for item in list(value):
+        try:
+            number = float(item)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            lengths.append(int(number) if number.is_integer() else number)
+    return lengths or None
+
+
+class FilmAuteurStudio(io.ComfyNode):
+    # The node runs even with nothing connected downstream: it owns the film and
+    # the editor in its body. Re-queueing must always re-plan (the per-shot cache
+    # decides what actually renders).
+    OUTPUT_NODE = True
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="triXope FilmAuteurStudio",
+            display_name="Δ Film Auteur Studio",
+            category="triXope/film",
+            description=(
+                "One node for a whole H3 film. The Models tab loads the video and image "
+                "models, the H3 CLIP, the three VAEs and the LoRA stacks; the Write tab "
+                "runs the screenwriter and stores its shot list, beats, lengths and "
+                "reference lists; the Generate tab holds the timeline editor. References "
+                "and storyboards are generated on demand, and each dirty shot is "
+                "rendered, upscaled and written as its own clip."
+            ),
+            # List-input mode calls this node once with every input wrapped in a
+            # one-element list; _unwrapped_inputs takes the wrapper off, so one
+            # queue plans and renders the whole film once.
+            is_input_list=True,
+            inputs=[
+                # ---- overrides ---------------------------------------------------
+                # Everything else this node needs is written, loaded and generated
+                # internally from the Models and Write tabs. These five are the
+                # only values a workflow can still supply from outside.
+                io.String.Input(
+                    "script_override", default="", optional=True, force_input=True,
+                    tooltip=(
+                        "Screenplay text socket, read when the Write tab's Script "
+                        "Override is text: it is formatted exactly like the H3 "
+                        "Screenwriter's own override text."
+                    ),
+                ),
+                io.Audio.Input(
+                    "audio_override", optional=True,
+                    tooltip=(
+                        "Audio socket for both audio jobs. With Script Override set to "
+                        "audio it is transcribed into a screenplay; with the Cast & Locations "
+                        "tab's Audio drive on it replaces every shot's generated voices "
+                        "and audio and drives the performance."
+                    ),
+                ),
+                io.Image.Input(
+                    "ref_image_batch_override", optional=True,
+                    tooltip=(
+                        "Reference images used instead of generating them. The "
+                        "batch fills characters first, then props, in list order; "
+                        "an overridden entry is never rendered."
+                    ),
+                ),
+                *_video_override_input(),
+                io.Image.Input(
+                    "keyframe_batch_override", optional=True,
+                    tooltip=(
+                        "Storyboard keyframes used instead of generating them, one "
+                        "per shot in timeline order."
+                    ),
+                ),
+
+                # The Script tab's manual prompt editor. The writer fills these
+                # through the project; they stay editable so a manual screenplay
+                # can be planned without running the Write tab.
+                io.String.Input(
+                    "prompt_text", default="", multiline=True, socketless=True,
+                    display_name="prompt",
+                    tooltip=(
+                        "The film's prompt. Split with | to run independent sections; "
+                        "[Shot N] headers split a section into separately rendered shots. "
+                        "Used when the Write tab has not written a script yet."
+                    ),
+                ),
+                io.String.Input(
+                    "story_beats_text", default="", multiline=True, socketless=True,
+                    display_name="story_beats",
+                    tooltip=(
+                        "Optional [Shot N] story beats. Their headers size the plan and "
+                        "the beats are passed into that shot's H3 render."
+                    ),
+                ),
+                # ---- render -----------------------------------------------------
+                io.Combo.Input("aspect_ratio", options=ASPECT_RATIOS, default="21:9 (Ultrawide)"),
+                io.Float.Input("megapixels", default=0.55, min=0.05, max=8.0, step=0.05,
+                               tooltip="Base render size before the latent upscale."),
+                io.Int.Input("length_seconds", default=5, min=1, max=3600, step=1,
+                             tooltip="Default shot length when shot_lengths is empty and length_in_seconds is not connected."),
+                io.Combo.Input("mode", options=MODES, default="all",
+                               tooltip=(
+                                   "Conditioning mode for every shot; all is the default. auto follows what the "
+                                   "project has generated: text with no references or "
+                                   "storyboards yet, reference with references only, keyframes "
+                                   "with storyboards only, and all with both. text attaches "
+                                   "nothing, reference only the references a shot cites, "
+                                   "keyframes only its storyboard, and all both. A normal queue "
+                                   "generates missing references for reference and all mode, "
+                                   "and missing storyboards for keyframes and all mode, before "
+                                   "rendering."
+                               )),
+                io.Combo.Input("ref_image_size", options=REF_IMAGE_SIZES, default="mixed"),
+                io.Combo.Input("ref_alpha", options=REF_ALPHAS, default="off"),
+                io.Float.Input(
+                    "h3_image_reference_weight", default=0.0, min=0.0, max=1.0,
+                    step=0.05,
+                    tooltip=(
+                        "How strongly attached pictures bind an image still, when "
+                        "the installed MiniMax H3 Image Conditioning node exposes a "
+                        "reference weight. 0 leaves that node's own default."
+                    ),
+                ),
+                io.Boolean.Input("audio_drive", default=False,
+                                 tooltip=(
+                                     "Use the audio_override socket track for the whole film: each "
+                                     "shot's generated voices and audio are replaced by that track, "
+                                     "and its vocals drive the characters' performance. Overrides "
+                                     "every per-character voice reference."
+                                 )),
+                io.Combo.Input("fps", options=[str(value) for value in FPS_VALUES], default="24",
+                               tooltip="Timeline frame rate and the rate each shot's audio is mixed at."),
+                # ---- sampling ---------------------------------------------------
+                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff,
+                             control_after_generate=True,
+                             tooltip="Base seed. Shot N samples with seed + N - 1."),
+                io.Int.Input("steps", default=20, min=1, max=1000),
+                io.Combo.Input("sampler_name", options=_sampler_names(), default="euler"),
+                io.Combo.Input("scheduler", options=_scheduler_names(), default="simple"),
+                io.Float.Input("denoise", default=1.0, min=0.01, max=1.0, step=0.01),
+                io.Boolean.Input("cross_shot_context", default=True,
+                                 tooltip="Carry the previous shot's tail as a video reference."),
+                io.Int.Input("cross_shot_context_frames", default=192, min=22, max=192, step=17),
+                io.Boolean.Input("voice_continuity", default=True,
+                                 tooltip="Carry the previous shot's audio when cross-shot context is on."),
+                io.Boolean.Input("sliding_windows", default=True,
+                                 tooltip="Sample shots in sequential AV windows and carry overlap as context."),
+                io.Combo.Input("window_frames_mode", options=["automatic", "manual"], default="automatic"),
+                io.Int.Input("window_frames", default=124, min=22, max=362, step=17),
+                io.Int.Input("overlap_frames", default=39, min=22, max=192, step=17),
+                io.Combo.Input("transition_mode", options=["auto", "continue", "crossfade"], default="auto"),
+                io.String.Input("transition_prompt", default="", multiline=True,
+                                tooltip="Optional transition wording for cut/crossfade detection."),
+                io.Boolean.Input("enforce_cuts", default=True),
+                # ---- upscale ----------------------------------------------------
+                io.Combo.Input("upscale_mode", options=UPSCALE_MODES, default="Latent",
+                               tooltip=(
+                                   "Which upscale passes each shot runs before the face, DLSS "
+                                   "and Color FX stages. Off decodes at the base render size. "
+                                   "Latent runs the H3 latent resizer and its tile diffusion. "
+                                   "Pixel runs the pixel resize and tile diffusion, with the "
+                                   "Pixel Upscale Model when one is chosen. Both runs the latent "
+                                   "pass first, then a second pixel pass."
+                               )),
+                io.Combo.Input("latent_upscale_model", options=_latent_upscale_models(), default="None",
+                               tooltip=(
+                                   "H3 latent upscale checkpoint from models/latent_upscale_models, "
+                                   "used by Latent and Both. None leaves the latent pass off: "
+                                   "Latent mode then decodes at the base render size and Both "
+                                   "runs the pixel pass only."
+                               )),
+                io.Combo.Input("pixel_upscale_model", options=_pixel_upscale_models(), default="None",
+                               tooltip=(
+                                   "Upscale model from models/upscale_models, used by Pixel and "
+                                   "Both. None keeps the pixel pass's own bicubic resize and "
+                                   "tile diffusion."
+                               )),
+                io.Float.Input("scale_to_megapixels", default=1.4, min=0.1, max=16.0, step=0.1,
+                               tooltip="Target size of each shot after the upscale pass. Ignored in Off mode and when a Latent pass has no latent_upscale_model."),
+                io.Int.Input("tile_width", default=8192, min=128, max=8192, step=16,
+                             tooltip="Tile width for the diffusion pass that refines each decoded shot."),
+                io.Int.Input("tile_height", default=8192, min=128, max=8192, step=16,
+                             tooltip="Tile height for the diffusion pass that refines each decoded shot."),
+                io.Int.Input("tile_padding", default=32, min=0, max=256, step=16,
+                             tooltip="Overlap between tiles in the refinement pass."),
+                io.Int.Input("upscale_seed", default=45, min=0, max=0xffffffffffffffff,
+                             tooltip="Seed for the upscale's tile-diffusion pass."),
+                io.Combo.Input("upscale_control_after_generate",
+                               options=["fixed", "increment", "decrement", "randomize"], default="fixed"),
+                io.Int.Input("upscale_steps", default=4, min=1, max=10000,
+                             tooltip="Steps per tile in the upscale diffusion pass."),
+                io.Combo.Input("upscale_sampler_name", options=_sampler_names(), default="euler"),
+                io.Combo.Input("upscale_scheduler", options=_scheduler_names(), default="simple"),
+                io.Float.Input("upscale_denoise", default=0.25, min=0.0, max=1.0, step=0.01,
+                               tooltip="Diffusion strength for the decoded latent's tile pass."),
+                io.Float.Input("diffusion_mix", default=1.0, min=0.0, max=1.0, step=0.05,
+                               tooltip="Opacity of the tile diffusion result over the clean upscale."),
+                io.Float.Input("edge_protect", default=0.85, min=0.0, max=1.0, step=0.05,
+                               tooltip="Restore the clean source along strong silhouette edges."),
+                io.Float.Input("detail_retention", default=0.6, min=0.0, max=1.0, step=0.05,
+                               tooltip="Restore fine detail wherever diffusion made a region smoother."),
+                io.Float.Input("latent_noise_offset", default=0.0, min=0.0, max=0.2, step=0.005,
+                               tooltip="Extra noise added to tile latents. Keep at 0 unless wanted."),
+                io.Boolean.Input("redraw_only", default=True,
+                                 tooltip="Show only the model's redraw: bypasses the source-blend corrections."),
+                io.Boolean.Input("align_to_source", default=False,
+                                 tooltip="Register each redrawn tile onto the source geometry to stop double edges."),
+                io.Boolean.Input("locks_follow_denoise", default=True,
+                                 tooltip="Fade the source-keeping corrections out as denoise rises."),
+                # ---- face detailer ---------------------------------------------
+                io.Boolean.Input("enable_face_detailer", default=False),
+                io.Boolean.Input("same_face", default=False),
+                io.Float.Input("face_denoise", default=0.25, min=0.05, max=0.60, step=0.01),
+                io.Float.Input("face_padding", default=0.25, min=0.0, max=1.0, step=0.05),
+                io.Int.Input("face_size", default=1024, min=512, max=2048, step=64),
+                io.Combo.Input("face_detector", options=["auto", "yolo", "haar", "sam3"], default="sam3"),
+                io.Combo.Input("face_detector_model", options=_yolo_models(), default="None"),
+                io.Float.Input("face_confidence", default=0.35, min=0.05, max=0.95, step=0.05),
+                io.String.Input("manual_face_boxes", default="", multiline=True),
+                io.String.Input("sam3_prompt", default="face"),
+                io.Float.Input("reference_strength", default=1.0, min=0.0, max=1.0, step=0.05),
+                io.Boolean.Input("reference_pose_match", default=True),
+                io.Boolean.Input("reference_flow_align", default=True),
+                io.Float.Input("face_structure_lock", default=0.8, min=0.0, max=1.0, step=0.05),
+                io.Float.Input("face_chroma_lock", default=0.9, min=0.0, max=1.0, step=0.05),
+                io.Boolean.Input("face_seamless_blend", default=True),
+                io.Float.Input("frontal_only_threshold", default=0.75, min=0.0, max=1.0, step=0.05,
+                               tooltip=(
+                                   "Shot-level face angle threshold. Character reference "
+                                   "images always lock this to 0.75 regardless of the value "
+                                   "here."
+                               )),
+                io.Combo.Input("face_detect_stride", options=FACE_DETECT_STRIDE_LABELS,
+                               default=FACE_DETECT_STRIDE_LABELS[0]),
+                # ---- DLSS5 ------------------------------------------------------
+                io.Boolean.Input("enable_dlss5", default=True),
+                io.Combo.Input("upscaling_mode", options=list(DLSS_UPSCALING_LABELS),
+                               default=DLSS_UPSCALING_LABELS[0],
+                               tooltip=("DLSS 5 size selection for this pass. 1x (DLAA / native) "
+                                        "reconstructs at the pass input size; the higher modes "
+                                        "render at that multiple of it.")),
+                io.Combo.Input("nr_preset", options=list(NR_PRESETS), default="Default"),
+                io.Combo.Input("nr_style", options=list(NR_STYLES), default="Default"),
+                io.Float.Input("nr_intensity", default=2.0, min=0.0, max=2.0, step=0.01),
+                io.Float.Input("local_tone_strength", default=2.0, min=0.0, max=2.0, step=0.01),
+                io.Float.Input("local_structure_strength", default=2.0, min=0.0, max=2.0, step=0.01),
+                io.Float.Input("skin_structure_strength", default=2.0, min=-1.0, max=2.0, step=0.01),
+                io.Boolean.Input("automatic_mask", default=True),
+                io.Combo.Input("dlss_model_preset", options=list(DLSS_MODEL_PRESETS), default="M"),
+                io.Combo.Input("motion", options=list(MOTION_MODES), default="auto"),
+                io.Float.Input("scene_change_threshold", default=0.24, min=0.01, max=1.0, step=0.01),
+                io.Int.Input("warmup_frames", default=0, min=0, max=16),
+                io.String.Input("runtime_dir", default=""),
+                io.Boolean.Input("verify_neural_rendering", default=True),
+                # ---- Color FX ---------------------------------------------------
+                io.Boolean.Input("enable_colorfx", default=True),
+                io.Boolean.Input("enable_color_correction", default=True),
+                io.Boolean.Input("enable_lut_processing", default=True),
+                io.Boolean.Input("enable_enhancements", default=True),
+                io.Boolean.Input("enable_blur_effects", default=True),
+                io.Boolean.Input("enable_stylistic_effects", default=True),
+                io.Float.Input("tone_lock", default=1.0, min=0.0, max=1.0, step=0.05),
+                io.Float.Input("chroma_lock", default=1.0, min=0.0, max=1.0, step=0.05),
+                io.Float.Input("hdr_intensity", default=2.5, min=0.0, max=3.0, step=0.01),
+                io.Float.Input("shadow_intensity", default=0.10, min=0.00, max=2.00, step=0.01),
+                io.Float.Input("highlight_intensity", default=0.20, min=0.00, max=2.00, step=0.01),
+                io.Float.Input("gamma", default=1.00, min=0.10, max=5.00, step=0.01),
+                io.Float.Input("brightness", default=0.90, min=0.00, max=3.00, step=0.01),
+                io.Float.Input("contrast", default=1.00, min=0.00, max=3.00, step=0.01),
+                io.Float.Input("saturation", default=0.90, min=0.00, max=3.00, step=0.01),
+                io.Float.Input("enhance_color", default=1.00, min=0.00, max=3.00, step=0.01),
+                io.Combo.Input("lut_name", options=_lut_names(), default="None"),
+                io.Float.Input("lut_strength", default=0.5, min=0.0, max=1.0, step=0.01),
+                io.Boolean.Input("lut_log_process", default=True),
+                io.Float.Input("sharpness", default=3.0, min=-2.0, max=5.0, step=0.1),
+                io.Float.Input("edge_enhance_strength", default=0.10, min=0.00, max=1.00, step=0.01),
+                io.Float.Input("detail_enhance_strength", default=0.20, min=0.00, max=1.00, step=0.01),
+                io.Int.Input("blur_radius", default=0, min=0, max=64, step=1),
+                io.Float.Input("gaussian_blur_radius", default=0.5, min=0.0, max=64.0, step=0.1),
+                io.Float.Input("radial_blur_strength", default=32.0, min=0.0, max=100.0, step=1.0),
+                io.Float.Input("radial_blur_center_x", default=0.50, min=0.00, max=1.00, step=0.01),
+                io.Float.Input("radial_blur_center_y", default=0.50, min=0.00, max=1.00, step=0.01),
+                io.Float.Input("radial_blur_focus_spread", default=3.0, min=0.1, max=8.0, step=0.1),
+                io.Int.Input("radial_blur_steps", default=10, min=1, max=32, step=1),
+                io.Float.Input("chromatic_aberration_r_x", default=2.0, min=-50.0, max=50.0, step=0.5),
+                io.Float.Input("chromatic_aberration_r_y", default=0.0, min=-50.0, max=50.0, step=0.5),
+                io.Float.Input("chromatic_aberration_b_x", default=-2.0, min=-50.0, max=50.0, step=0.5),
+                io.Float.Input("chromatic_aberration_b_y", default=0.0, min=-50.0, max=50.0, step=0.5),
+                io.Float.Input("chromatic_blur_amount", default=1.0, min=0.0, max=10.0, step=0.1),
+                io.Float.Input("simple_film_grain_intensity", default=0.02, min=0.00, max=1.00, step=0.01),
+                io.Boolean.Input("simple_film_grain_monochrome", default=True),
+                io.Float.Input("scanline_intensity", default=0.0, min=0.0, max=1.0, step=1.0),
+                io.Float.Input("vignette_intensity", default=0.40, min=0.00, max=1.00, step=0.01),
+                io.Float.Input("vignette_center_x", default=0.50, min=0.00, max=1.00, step=0.01),
+                io.Float.Input("vignette_center_y", default=0.50, min=0.00, max=1.00, step=0.01),
+                io.Float.Input("soft_light_opacity", default=0.30, min=0.00, max=1.00, step=0.01),
+                io.Float.Input("soft_light_blur_radius", default=10.0, min=0.0, max=50.0, step=0.1),
+                # ---- models -----------------------------------------------------
+                # The node loads its own models: the Universal Loader is no longer
+                # part of this workflow. file lists come from ComfyUI's folders.
+                io.Combo.Input("video_model", options=_unet_choices(), default=_unet_choices()[0],
+                               tooltip="MiniMax H3 video model (the sampling model every shot uses)."),
+                io.Combo.Input("image_model_file", options=["none"] + _unet_names(), default="none",
+                               tooltip="Optional separate UNet for generated stills; none reuses the video model."),
+                io.Combo.Input("h3_clip", options=["none"] + _clip_names(), default=(["none"] + _clip_names())[1] if len(_clip_names()) else "none",
+                               tooltip="H3 text encoder. One encoder, as the node's sampling needs."),
+                io.Combo.Input("text_clip", options=_text_clip_names(), default=_text_clip_names()[0],
+                               tooltip="Local text model the Write tab uses. Qwen3.8 27B or Gemma 4 12B only; no Ollama."),
+                io.Combo.Input("video_vae_file", options=["none"] + _vae_names(), default=(["none"] + _vae_names())[1] if len(_vae_names()) else "none",
+                               tooltip="Video VAE used to encode references and decode shots."),
+                io.Combo.Input("image_vae_file", options=["none"] + _vae_names(), default="none",
+                               tooltip="Optional image VAE for generated stills; none reuses the video VAE."),
+                io.Combo.Input("audio_vae_file", options=["none"] + _vae_names(), default="none",
+                               tooltip="Audio VAE required for shot audio and generated voices."),
+                io.Combo.Input("weight_dtype", options=["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2", "float16", "bfloat16", "float32"], default="default"),
+                io.Combo.Input("distribution_mode", options=[
+                    "Auto: UNet GPU0 / Encoders GPU1",
+                    "Auto: Balanced Free VRAM",
+                    "Manual Override",
+                ], default="Auto: UNet GPU0 / Encoders GPU1"),
+                io.Combo.Input("manual_unet_device", options=_device_names(),
+                               default=_default_device_name()),
+                io.Combo.Input("manual_clip_device", options=_device_names(),
+                               default=_default_device_name(secondary=True)),
+                io.Combo.Input("manual_vae_device", options=_device_names(),
+                               default=_default_device_name(secondary=True)),
+                io.Combo.Input("model_attention_backend", options=["ComfyUI default", "pytorch attention", "comfy kitchen attention"], default="ComfyUI default"),
+                io.Combo.Input("turbo_lora", options=_lora_names(), default="none",
+                               tooltip=(
+                                   "Speed/turbo LoRA applied before every other video LoRA. "
+                                   "It is also the only LoRA (plus the 360 LoRA) a location "
+                                   "reference video receives."
+                               )),
+                io.Float.Input("turbo_lora_strength", default=1.0, min=-10.0, max=10.0, step=0.01),
+                io.String.Input("video_loras_json", default="[]", multiline=True, socketless=True,
+                                extra_dict={"hidden": True},
+                                tooltip="Look LoRAs applied to shots and the upscale pass, in order."),
+                io.Combo.Input("upscale_lora", options=_lora_names(), default="none",
+                               tooltip="LoRA applied only to the latent-upscale pass, after the video LoRAs."),
+                io.Float.Input("upscale_lora_strength", default=1.0, min=-10.0, max=10.0, step=0.01),
+                io.Combo.Input("location_lora", options=_lora_names(), default="none",
+                               tooltip="360 location LoRA: only location reference videos use it."),
+                io.Float.Input("location_lora_strength", default=1.0, min=-10.0, max=10.0, step=0.01),
+                io.String.Input("image_loras_json", default="[]", multiline=True, socketless=True,
+                                extra_dict={"hidden": True},
+                                tooltip="LoRAs applied to the image model for generated stills."),
+                # ---- write ------------------------------------------------------
+                io.Combo.Input("script_override_mode", options=["off", "text", "audio"], default="off",
+                               tooltip=(
+                                   "Script Override. off uses the Screenwriter tab's Raw Script (or invents "
+                                   "one when it is blank); text formats the screenplay text typed here "
+                                   "or fed through the script_override socket; audio transcribes the "
+                                   "audio_override socket into a screenplay, exactly like the H3 "
+                                   "Screenwriter."
+                               )),
+                io.String.Input("script_override_text", default="", multiline=True, socketless=True,
+                                tooltip="Screenplay text used when script_override_mode is text. The script_override input carries the same text and wins when it is connected."),
+                io.Boolean.Input("write_auto_capitalize", default=True),
+                io.Combo.Input("write_output_format", options=["Standard Plain Text", "HTML Visual Script", "Fountain Syntax", "Print-Ready (US Letter)"], default="Standard Plain Text"),
+                io.Combo.Input("write_aspect_ratio", options=["16:9", "2.39:1", "4:3", "9:16", "1:1"], default="16:9"),
+                io.String.Input("write_trigger_words", default=""),
+                io.Combo.Input("write_style_preset", options=_style_names(), default=_style_default()),
+                io.String.Input("write_custom_style", default=""),
+                io.String.Input("write_raw_script", default="", multiline=True, socketless=True,
+                                tooltip="The screenplay itself. Leave blank with source off and the writer invents "
+                                        "one; Target Duration sets its length."),
+                io.Boolean.Input("write_lock_generation", default=False,
+                                 tooltip="Retired: Write/Process Screenplay always writes fresh and "
+                                         "locks the screenplay, shot list, beats, story length and shot "
+                                         "lengths it produced."),
+                io.String.Input("write_stored_generation", default="", multiline=True, socketless=True,
+                                extra_dict={"hidden": True},
+                                tooltip="Retired slot: the generation cache lives in the project's write record."),
+                io.Combo.Input("write_story_genre", options=_story_options("genre"), default=_story_options("genre")[0]),
+                io.Combo.Input("write_story_structure", options=_story_options("structure"), default=_story_options("structure")[0]),
+                io.Combo.Input("write_story_flow", options=_story_options("flow"), default=_story_options("flow")[0]),
+                io.Combo.Input("write_story_period", options=_story_options("period"), default=_story_options("period")[0]),
+                io.String.Input("write_story_premise", default="", multiline=True),
+                io.String.Input("write_characters_json", default="[]", multiline=True, socketless=True,
+                                extra_dict={"hidden": True}),
+                io.String.Input("write_props_json", default="[]", multiline=True, socketless=True,
+                                extra_dict={"hidden": True}),
+                io.String.Input("write_locations_json", default="[]", multiline=True, socketless=True,
+                                extra_dict={"hidden": True}),
+                io.String.Input("write_craft_fields", default=_craft_fields_json(), socketless=True,
+                                extra_dict={"hidden": True}),
+                io.String.Input("write_setting_choices", default=_setting_choices_json(), socketless=True,
+                                extra_dict={"hidden": True}),
+                # ---- output / editor state -------------------------------------
+                io.Int.Input("segment_crf", default=16, min=0, max=51, step=1,
+                             tooltip="H.264 quality of each shot clip."),
+                # ---- safety -----------------------------------------------------
+                io.Boolean.Input(
+                    "shot_guard", default=False,
+                    tooltip=(
+                        "Preflight memory guard. Refuses to sample a shot whose H3 "
+                        "frame count exceeds max_shot_frames or the free-VRAM output "
+                        "budget for the current render/upscale size. Turn off only "
+                        "when you have deliberately sized the shot for your card."
+                    ),
+                ),
+                io.Int.Input(
+                    "max_shot_frames", default=362, min=22, max=4096, step=17,
+                    tooltip=(
+                        "Hard per-shot frame ceiling for the memory guard. 362 is "
+                        "one maximum H3 window (about 15 seconds at 24 fps). The "
+                        "guard also lowers this automatically from current free "
+                        "VRAM and the output/upscale size."
+                    ),
+                ),
+                io.Boolean.Input(
+                    "identity_guard", default=True,
+                    tooltip=(
+                        "Preflight identity-continuity guard. Stops a multi-shot "
+                        "render when characters have no generated character references, "
+                        "and warns when a film with references has the face detailer "
+                        "off, which leaves identity prompt-only."
+                    ),
+                ),
+                io.Boolean.Input(
+                    "color_guard", default=True,
+                    tooltip=(
+                        "Preflight color-continuity guard. Stops a multi-shot render "
+                        "when Color FX is off, or when both tone_lock and chroma_lock "
+                        "are zero."
+                    ),
+                ),
+                io.Boolean.Input(
+                    "flush_models", default=True,
+                    tooltip=(
+                        "After each finished shot, unload ComfyUI's models through "
+                        "/api/free. Slow, but frees the most VRAM on small cards."
+                    ),
+                ),
+                io.Boolean.Input(
+                    "flush_cache", default=True,
+                    tooltip=(
+                        "After each finished shot, ask ComfyUI to free its cached "
+                        "memory through /api/free (free_memory)."
+                    ),
+                ),
+                io.Boolean.Input(
+                    "flush_vram", default=True,
+                    tooltip=(
+                        "After each finished shot, run Python GC and empty the CUDA "
+                        "allocator cache. This does not unload model weights."
+                    ),
+                ),
+                io.String.Input("project_json", default="", socketless=True, extra_dict={"hidden": True}),
+                io.String.Input("ui_action", default="inspect", socketless=True, extra_dict={"hidden": True}),
+                # Appended last so no saved workflow's widget values shift. It is drawn
+                # in the Story Builder card by js/film_auteur_studio.js.
+                io.Int.Input("write_story_duration", default=1, min=1, max=600, step=1,
+                             tooltip=("Target Duration (minutes) for the screenplay invented from a blank "
+                                      "Raw Script: 1 writes about a one-page script, 120 about a 120-page "
+                                      "one, at one page per minute.")),
+            ],
+            hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo, io.Hidden.unique_id],
+            outputs=[
+                io.String.Output(display_name="segments"),
+                io.Audio.Output(display_name="audio"),
+            ],
+            is_output_node=True,
+            not_idempotent=True,
+        )
+
+    @classmethod
+    @_unwrapped_inputs
+    def execute(
+        cls,
+        script_override: str = "",
+        audio_override=None,
+        ref_image_batch_override=None,
+        ref_video_batch_override=None,
+        keyframe_batch_override=None,
+        fps: str = "24",
+        project_json: str = "",
+        ui_action: str = "inspect",
+        audio_drive: bool = False,
+        length_seconds: int = 5,
+        **kwargs,
+    ) -> io.NodeOutput:
+        """Plan the film, run the requested generation action, then render dirty shots.
+
+        The References and Storyboards buttons queue the node with ``ui_action``
+        set to ``references`` or ``storyboards``. Those actions flush and rebuild
+        only their own assets and return without rendering shots. A normal queue
+        (``inspect``) reuses the saved assets and renders every dirty shot with the
+        polished character/prop references, filtered location videos, storyboard
+        keyframe and per-character voice references. A ``voice:<name>`` action
+        regenerates only that character's AI voice and leaves its image alone.
+        """
+        node_id = str(getattr(getattr(cls, "hidden", None), "unique_id", "") or "")
+        # The prompt object identifies this execution, which is what makes a
+        # stop cover every call this prompt makes to the node.
+        _begin_run(node_id, getattr(getattr(cls, "hidden", None), "prompt", None))
+        if _interrupted():
+            print(
+                "[FilmAuteurStudio] run cancelled; this prompt's remaining "
+                "passes are skipped"
+            )
+            return io.NodeOutput(json.dumps([]), None)
+        # Every model, the script and the reference lists are internal now: the
+        # Models and Write tabs supply them, and the only outside values are the
+        # five overrides. The Script tab stays as the manual prompt editor.
+        prompt_text = str(kwargs.get("prompt_text") or "")
+        story_beats_text = str(kwargs.get("story_beats_text") or "")
+        raw_action = str(ui_action or "inspect").strip()
+        action = (raw_action.split(":", 1)[0] if ":" in raw_action else raw_action).lower()
+        # One project-file read per run, shared by the write-record and asset
+        # repairs: whichever needs the file parses it, and neither reads twice.
+        payloads = {}
+        state = _restore_written_record(
+            decode_project(project_json), payloads=payloads,
+        )
+        stored_write = state.get("write") if isinstance(state.get("write"), dict) else {}
+        stored_lists = stored_write.get("lists") if isinstance(stored_write.get("lists"), dict) else {}
+        needs_media = action not in (
+            "export", "join", "write", "write_script", "reset", "preview",
+        )
+        models = _resolve_studio_models(kwargs) if needs_media else {}
+        model = models.get("model")
+        image_model = models.get("image_model")
+        upscale_model = models.get("upscale_model")
+        location_model = models.get("location_model")
+        clip = models.get("clip")
+        video_vae = models.get("video_vae")
+        image_vae = models.get("image_vae")
+        audio_vae = models.get("audio_vae")
+        write_result = None
+        # A write whose model returned nothing leaves the project as it was.
+        write_kept_previous = False
+        # The writer runs when asked, and automatically for a project that has no
+        # script yet (a newly created project) unless the Script tab already has
+        # a prompt to plan from.
+        wants_write = action in ("write", "write_script") or (
+            action in ("inspect", "render", "shot", "regenerate", "references", "storyboards")
+            and not state.get("shots")
+            and not str(state.get("prompt") or "").strip()
+            and not prompt_text.strip()
+        )
+        if wants_write:
+            write_settings = dict(kwargs)
+            # The cache has one home: the project's own write record, filled with
+            # the locked result of every completed write. The retired widget is
+            # never read, only kept so the widget list stays stable.
+            write_result = _run_write_stage(
+                write_settings,
+                script_override=str(script_override or ""),
+                audio_override=audio_override,
+            )
+            if not _write_record_plans_a_film(write_result):
+                # A text model that answered nothing leaves every writer output
+                # blank. Planning from that record is what turned a film into a
+                # single default shot with no reference lists to build from, so
+                # the project keeps the screenplay it already had and the run
+                # says why instead of publishing an empty film.
+                write_result = None
+                write_kept_previous = True
+                if not (_has_written_record(state) or state.get("shots")):
+                    raise RuntimeError(
+                        "[FilmAuteurStudio] the writer returned no shot list, cast, "
+                        "props or locations, so there is no film to plan; check the "
+                        "text model in the Models tab and the writing log above"
+                    )
+                print(
+                    "[FilmAuteurStudio] the writer returned no shot list; keeping "
+                    "this project's screenplay and reference lists unchanged"
+                )
+        if write_result is not None:
+            prompt_value = write_result["shot_list"]
+            beats_value = write_result["story_beats"]
+            shot_lengths = write_result["shot_lengths"]
+            total_seconds = int(write_result["story_length"] or 0) or None
+        else:
+            prompt_value = prompt_text
+            beats_value = story_beats_text
+            shot_lengths = stored_write.get("shot_lengths")
+            total_seconds = int(stored_write.get("story_length") or 0) or None
+            if not str(prompt_value or "").strip():
+                prompt_value = str(state.get("prompt") or "")
+            if not str(beats_value or "").strip():
+                beats_value = str(state.get("story_beats") or "")
+            if not shot_lengths and isinstance(state.get("shots"), list):
+                # A reloaded manual project has no writer list; its own clips
+                # already carry the durations the timeline was built with.
+                saved = [
+                    float(shot.get("duration") or 0)
+                    for shot in state["shots"] if isinstance(shot, dict)
+                ]
+                shot_lengths = [value for value in saved if value > 0] or None
+        shot_lengths = _coerce_shot_lengths(shot_lengths)
+        # A reload restores the project but not the prompt socket. Planning from
+        # the stored text is what lets the run resume at the first clip that is
+        # not finished instead of rebuilding every asset and shot.
+        if not str(prompt_value or "").strip():
+            prompt_value = str(state.get("prompt") or "")
+        if not str(prompt_value or "").strip():
+            # Projects saved before the prompt was stored still carry each
+            # shot's section text, which plans the same shot lines again.
+            prompt_value = _prompt_from_saved_shots(state.get("shots"))
+        if not str(beats_value or "").strip():
+            beats_value = str(state.get("story_beats") or "")
+        # A project the editor just created is empty on purpose. Its first plan
+        # belongs to its own film: planning it from whatever the prompt socket
+        # still carries would fill the new timeline with the previous film's
+        # placeholders. Re-plan (or writing the prompt) plans the timeline and
+        # clears this flag.
+        fresh = bool(state.get("fresh")) and not state.get("shots")
+        if write_result is not None:
+            # A project the writer just filled is not empty any more: the new
+            # screenplay plans its timeline on this same run.
+            shots = plan_shots(prompt_value, shot_lengths, length_seconds,
+                               story_beats=beats_value, total_seconds=total_seconds)
+            fresh = False
+        elif fresh:
+            shots = []
+        else:
+            shots = plan_shots(prompt_value, shot_lengths, length_seconds,
+                               story_beats=beats_value, total_seconds=total_seconds)
+        project = merge_project(state, shots, int(fps), state.get("name") or "")
+        if fresh:
+            project["fresh"] = True
+        project["project_path"] = _clean_project_path(project.get("project_path"))
+        if write_result is not None:
+            # The written screenplay is the project's own now: the next queue
+            # plans from it again instead of asking the text model to write.
+            project["write"] = dict(write_result)
+            stored_lists = write_result.get("lists") or {}
+        elif isinstance(state.get("write"), dict):
+            # merge_project rebuilds a fixed key set; the screenplay, its lists
+            # and its shot lengths still belong to the project.
+            project["write"] = state["write"]
+        _register_project_root(project["project_path"])
+        # Keep the plan's source text in the project the workflow and the project
+        # file save, so the next session can plan the same shots again.
+        if write_result is not None:
+            project["prompt"] = prompt_value
+            project["story_beats"] = beats_value
+        elif fresh:
+            # A new project has no script of its own yet.
+            project["prompt"] = ""
+            project["story_beats"] = ""
+        else:
+            if str(prompt_value or "").strip():
+                project["prompt"] = prompt_value
+            if str(beats_value or "").strip():
+                project["story_beats"] = beats_value
+        assets = project.get("assets")
+        if not isinstance(assets, dict):
+            assets = {}
+        values = _fill_missing_lists({
+            "prompt": prompt_value,
+            "story_beats": beats_value,
+            "character_list": stored_lists.get("character_list"),
+            "prop_list": stored_lists.get("prop_list"),
+            "location_list": stored_lists.get("location_list"),
+            # The manual face wires are gone; the face detailer anchors on the
+            # generated character references instead.
+            "reference_face": None,
+            "face_mask": None,
+            "audio_drive": bool(audio_drive),
+            "drive_audio": audio_override,
+        }, _recorded_reference_lists(project))
+        # Supplied batches become project assets before anything is generated,
+        # so the missing-asset checks already see them and those entries are
+        # never rendered.
+        values["_override_assets"] = (
+            _stage_override_assets(
+                node_id, project, values, assets,
+                ref_image_batch_override=ref_image_batch_override,
+                ref_video_batch_override=ref_video_batch_override,
+                keyframe_batch_override=keyframe_batch_override,
+            )
+            if action not in ("write", "write_script", "export", "join") else {}
+        )
+        if node_id:
+            # A reset starts from the editor's emptied lists. Adopting the
+            # assets an earlier run published, or the ones the project file
+            # still names, would hand every file the wipe is about to remove
+            # back to the editor, whose asset merge is additive: the thumbnails
+            # would return and the first click would look like it did nothing.
+            # Nothing is published here either; the reset publishes its own
+            # emptied set below, once the files are gone.
+            raw_ui = str(ui_action or "").strip().lower()
+            resetting = raw_ui == "reset" or raw_ui.startswith("reset:")
+            if not resetting:
+                _migrate_asset_names(assets, values)
+                # A prompt carries the project as it was when it was queued, so a
+                # run that starts after another one finished would otherwise drop
+                # that run's assets from the bins and rebuild every file from the
+                # first entry.
+                _adopt_published_assets(node_id, project, values, assets)
+                # The project file outlives the published map: a prompt queued from
+                # an older workflow copy resumes from it instead of the first entry.
+                _restore_saved_assets(state, project, values, assets, payloads=payloads)
+            # A voice that is no longer selected goes with the reference.
+            _discard_unused_voices(assets)
+            if not resetting:
+                # A run that renders shots builds the same prompts itself a
+                # moment later, and a run that generates references or
+                # storyboards records them once after generating, when the new
+                # labels are known. Only the other actions record them here.
+                if (action not in _SHOT_RENDER_ACTIONS
+                        and action not in _ASSET_GENERATION_ACTIONS):
+                    _record_shot_prompt_previews(
+                        project=project, values=values, assets=assets,
+                        settings=kwargs,
+                    )
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+        if action in ("write", "write_script"):
+            if write_kept_previous:
+                print(
+                    "[FilmAuteurStudio] nothing was written; the project keeps the "
+                    "screenplay and reference lists it already had"
+                )
+                return io.NodeOutput(json.dumps([]), None)
+            print(
+                "[FilmAuteurStudio] screenplay written: %d shot(s), %d character(s), "
+                "%d prop(s), %d location(s); generation skipped"
+                % (
+                    len(project.get("shots") or []),
+                    len(_list_entries(values.get("character_list"))),
+                    len(_list_entries(values.get("prop_list"))),
+                    len(_list_entries(values.get("location_list"))),
+                )
+            )
+            return io.NodeOutput(json.dumps([]), None)
+        if action == "preview":
+            # The Shot List asks for the planned prompts of a project that was
+            # already planned (or whose shot text an edit just changed). This
+            # run records them before this point, so the action only publishes
+            # and returns: it attaches no model and samples nothing.
+            print("[FilmAuteurStudio] planned shot prompts: %d shot(s)"
+                  % len(project.get("shots") or []))
+            return io.NodeOutput(json.dumps([]), None)
+        latent_upscale_setting = kwargs.get("latent_upscale_model", "None")
+        upscale_off = latent_upscale_setting in (None, "", "None")
+        print(
+            "[FilmAuteurStudio] plan: %s; %d section(s); latent upscale=%s"
+            % (
+                project_summary(project),
+                len({shot["section"] for shot in project["shots"]}),
+                "off (decode at base size)" if upscale_off
+                else "%s -> %.2f MP" % (latent_upscale_setting, float(kwargs.get("scale_to_megapixels") or 1.4)),
+            )
+        )
+        raw_action = str(ui_action or "inspect").strip()
+        voice_target = ""
+        shot_target = ""
+        asset_target = ""
+        reset_scope = ""
+        if raw_action.startswith("voice:"):
+            action = "voice"
+            voice_target = unquote(raw_action[6:]).strip()
+        elif raw_action.startswith("shot:"):
+            action = "shot"
+            shot_target = unquote(raw_action[5:]).strip()
+        elif raw_action.startswith("regenerate:"):
+            action = "regenerate"
+            shot_target = unquote(raw_action[11:]).strip()
+        elif raw_action.startswith("asset:"):
+            action = "asset"
+            asset_target = unquote(raw_action[6:]).strip()
+        elif raw_action.startswith("reset:"):
+            action = "reset"
+            reset_scope = unquote(raw_action[6:]).strip().lower()
+        else:
+            action = raw_action.lower()
+        generate_references = action in ("references", "generate_references")
+        generate_storyboards = action in ("storyboards", "generate_storyboards")
+        # Nothing to render yet. Asset actions still run below, so a new project
+        # can generate references and storyboards before its first plan.
+        if fresh and action in ("inspect", "render", "export", "shot", "regenerate"):
+            print("[FilmAuteurStudio] %s has no shots yet; press Re-plan (or write "
+                  "the film's prompt) to plan it" % (project.get("name") or "this project"))
+            return io.NodeOutput(json.dumps([]), None)
+        if (node_id and action in ("inspect", "render", "shot", "regenerate")
+                and all(value is not None for value in (model, clip, video_vae, audio_vae))
+                and not (generate_references or generate_storyboards)):
+            if not _ensure_mode_assets(
+                node_id=node_id, project=project, values=values, assets=assets,
+                mode=str(kwargs.get("mode") or "reference"),
+                model=model,
+                image_model=image_model,
+                location_model=location_model if location_model is not None else model,
+                clip=clip, vae=video_vae, image_vae=image_vae,
+                audio_vae=audio_vae,
+                seed=int(kwargs.get("seed", 0) or 0),
+                steps=int(kwargs.get("steps", 20) or 20),
+                sampler_name=str(kwargs.get("sampler_name") or "euler"),
+                scheduler=str(kwargs.get("scheduler") or "simple"),
+                aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
+                megapixels=float(kwargs.get("megapixels", 0.55) or 0.55),
+                settings=kwargs,
+            ):
+                # Publish the assets the stopped run finished even if the
+                # in-generation publish was lost, so the bins and project file
+                # keep every file still on disk.
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+                print("[FilmAuteurStudio] asset generation cancelled before rendering")
+                return io.NodeOutput(json.dumps([]), None)
+        if node_id and (generate_references or generate_storyboards):
+            notice = _nothing_to_generate_notice(
+                "references" if generate_references else "storyboards",
+                project, values,
+            )
+            if notice:
+                # Nothing to render: say so and hand the editor the one button
+                # that writes the missing lists and shot list.
+                print("[FilmAuteurStudio] %s" % notice["message"])
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                    notice=notice,
+                )
+                return io.NodeOutput(json.dumps([]), None)
+            assets_complete = False
+            try:
+                assets_complete = _generate_assets(
+                    node_id=node_id,
+                    project=project,
+                    values=values,
+                    assets=assets,
+                    model=model,
+                    image_model=image_model,
+                    location_model=location_model if location_model is not None else model,
+                    clip=clip,
+                    vae=video_vae,
+                    image_vae=image_vae,
+                    audio_vae=audio_vae,
+                    generate_references=generate_references,
+                    generate_storyboards=generate_storyboards,
+                    # The buttons fill in what is missing: assets whose prompt,
+                    # settings and seed still match are reused, so a run stopped
+                    # part-way resumes at the first entry it never finished.
+                    force_references=False,
+                    force_storyboards=False,
+                    seed=int(kwargs.get("seed", 0) or 0),
+                    steps=int(kwargs.get("steps", 20) or 20),
+                    sampler_name=str(kwargs.get("sampler_name") or "euler"),
+                    scheduler=str(kwargs.get("scheduler") or "simple"),
+                    aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
+                    megapixels=float(kwargs.get("megapixels", 0.55) or 0.55),
+                    settings=kwargs,
+                )
+            finally:
+                project["assets"] = assets
+                # Fresh references or storyboards change which labels the shot
+                # prompts carry, so the planned text is rebuilt here too.
+                _record_shot_prompt_previews(
+                    project=project, values=values, assets=assets,
+                    settings=kwargs,
+                )
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            if not assets_complete:
+                print("[FilmAuteurStudio] %s generation cancelled; finished assets kept" % action)
+                return io.NodeOutput(json.dumps([]), None)
+            print("[FilmAuteurStudio] %s generation finished; shot render skipped" % action)
+            return io.NodeOutput(json.dumps([]), None)
+        if node_id and action == "reset":
+            # The editor's Reset button: wipe one asset set and every file
+            # behind it, so the next Generate run renders a fresh batch
+            # instead of reusing whatever earlier runs left in storage.
+            try:
+                removed = _reset_generated_assets(
+                    node_id=node_id, project=project, assets=assets,
+                    scope=reset_scope or "references",
+                )
+            finally:
+                project["assets"] = assets
+                # A wiped set no longer cites its labels, so the planned prompt
+                # is rebuilt from what is left.
+                _record_shot_prompt_previews(
+                    project=project, values=values, assets=assets,
+                    settings=kwargs,
+                )
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            print(
+                "[FilmAuteurStudio] reset %s: %d file(s) removed"
+                % (reset_scope or "references", removed)
+            )
+            return io.NodeOutput(json.dumps([]), None)
+        if node_id and action in ("asset", "regenerate_asset"):
+            try:
+                _regenerate_asset(
+                    node_id=node_id, project=project, values=values, assets=assets,
+                    target=asset_target, model=model,
+                    image_model=image_model,
+                    location_model=location_model if location_model is not None else model,
+                    clip=clip, vae=video_vae, image_vae=image_vae,
+                    audio_vae=audio_vae,
+                    seed=int(kwargs.get("seed", 0) or 0),
+                    steps=int(kwargs.get("steps", 20) or 20),
+                    sampler_name=str(kwargs.get("sampler_name") or "euler"),
+                    scheduler=str(kwargs.get("scheduler") or "simple"),
+                    aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
+                    megapixels=float(kwargs.get("megapixels", 0.55) or 0.55),
+                    settings=kwargs,
+                )
+            finally:
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            print("[FilmAuteurStudio] asset regeneration finished; shot render skipped")
+            return io.NodeOutput(json.dumps([]), None)
+        if node_id and action in ("voice", "regenerate_voice"):
+            try:
+                _regenerate_character_voice(
+                    node_id=node_id, project=project, values=values, assets=assets,
+                    target=voice_target, model=model, clip=clip, vae=video_vae,
+                    audio_vae=audio_vae,
+                    seed=int(kwargs.get("seed", 0) or 0),
+                    steps=int(kwargs.get("steps", 20) or 20),
+                    sampler_name=str(kwargs.get("sampler_name") or "euler"),
+                    scheduler=str(kwargs.get("scheduler") or "simple"),
+                )
+            finally:
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            print("[FilmAuteurStudio] voice generation finished; shot render skipped")
+            return io.NodeOutput(json.dumps([]), None)
+        if node_id and action in ("shot", "render_shot", "regenerate"):
+            render_settings = dict(kwargs)
+            render_settings["fps"] = fps
+            render_settings["audio_drive"] = bool(audio_drive)
+            render_settings["drive_audio"] = audio_override
+            try:
+                _render_single_shot(
+                    node_id=node_id, project=project, values=values, assets=assets,
+                    shot_id=shot_target,
+                    model=model, upscale_model=upscale_model, clip=clip, vae=video_vae,
+                    audio_vae=audio_vae, settings=render_settings,
+                    force_full=action == "regenerate",
+                    extend_only=action == "shot",
+                )
+            finally:
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            print("[FilmAuteurStudio] single-shot render finished: %s" % shot_target)
+            return io.NodeOutput(
+                json.dumps([]), _project_audio(project.get("shots") or [], fps),
+            )
+        if node_id and action in ("export", "join"):
+            export_settings = dict(kwargs)
+            export_settings["fps"] = fps
+            try:
+                export_asset = _export_project(
+                    node_id=node_id, project=project, assets=assets,
+                    settings=export_settings,
+                )
+            finally:
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            _publish_export(node_id, export_asset)
+            print("[FilmAuteurStudio] export finished: %s" % export_asset["file"])
+            return io.NodeOutput(
+                json.dumps([]), _project_audio(project.get("shots") or [], fps),
+            )
+        segments = ""
+        if node_id and all(value is not None for value in (model, clip, video_vae, audio_vae)):
+            render_settings = dict(kwargs)
+            render_settings["fps"] = fps
+            render_settings["audio_drive"] = bool(audio_drive)
+            render_settings["drive_audio"] = audio_override
+            segments = _render_shots(
+                node_id=node_id, project=project, values=values, assets=assets,
+                model=model, upscale_model=upscale_model,
+                clip=clip, vae=video_vae, audio_vae=audio_vae, settings=render_settings,
+            )
+        else:
+            print("[FilmAuteurStudio] shot render skipped: connect model, clip, video_vae and audio_vae")
+        return io.NodeOutput(
+            segments, _project_audio(project.get("shots") or [], fps),
+        )
+
+def _shot_owes_head_seconds(shot):
+    """True when a clip still owes material ahead of its in-point."""
+    try:
+        return float(shot.get("extend_head") or 0) > 0.0005
+    except (TypeError, ValueError):
+        return False
+
+
+def _publish_project(node_id, project):
+    _PROJECTS[node_id] = project
+    _register_project_root(project.get("project_path"))
+    _attach_shot_thumbnails(project.get("shots"))
+    # Recomputed on every publish so the timeline never trusts a segment path
+    # whose file is gone: the renderer checks the file before continuing from a
+    # clip, and the shot row explains the same thing from this list. Only rows
+    # with owed head seconds read it, so only the clips before such a shot are
+    # checked at all; with nothing owed there is nothing to look up.
+    missing_segments = []
+    try:
+        shots = [
+            shot for shot in (project.get("shots") or []) if isinstance(shot, dict)
+        ]
+        for index, shot in enumerate(shots):
+            if not _shot_owes_head_seconds(shot):
+                continue
+            for earlier in shots[:index]:
+                shot_id = earlier.get("id")
+                if (not shot_id or not earlier.get("segment")
+                        or shot_id in missing_segments):
+                    continue
+                if not _asset_exists({"file": earlier.get("segment")}):
+                    missing_segments.append(shot_id)
+    except Exception as error:
+        print("[FilmAuteurStudio] could not check segment files: %s" % error)
+        missing_segments = []
+    project["missing_segments"] = missing_segments
+    try:
+        from server import PromptServer
+        PromptServer.instance.send_sync(
+            "film_auteur_studio.project",
+            {"node_id": node_id, "project": project},
+        )
+    except Exception as error:  # never fail a queue because the UI is not listening
+        print("[FilmAuteurStudio] could not publish the project: %s" % error)
+
+
+def _adopt_published_assets(node_id, project, values, assets):
+    """Keep the assets this node already published when a prompt starts with an older snapshot.
+
+    A prompt carries the project as it was when it was queued. A run that starts
+    after another one finished (a duplicate queued run, or a prompt queued
+    before the assets existed) would otherwise drop those assets from the bins
+    and rebuild every file from the first entry, even though every file is still
+    on disk. Only assets whose files are still in storage are adopted, and only
+    for an identity the current inputs still ask for; a changed prompt keeps its
+    different hash, so it is regenerated as usual.
+    """
+    previous = _PROJECTS.get(node_id)
+    if not isinstance(previous, dict) or previous is project:
+        return
+    # Another workflow can reuse this node id. Assets only belong to this
+    # project when both snapshots point at the same project folder.
+    if (_clean_project_path(previous.get("project_path"))
+            != _clean_project_path(project.get("project_path"))):
+        return
+    _adopt_asset_lists(previous, project, values, assets)
+
+
+def _adopt_asset_lists(previous, project, values, assets):
+    """Fill the asset lists with the finished files an older snapshot still names."""
+    previous_assets = previous.get("assets") if isinstance(previous, dict) else None
+    if not isinstance(previous_assets, dict):
+        return
+    shots = [
+        shot for shot in (project.get("shots") or [])
+        if isinstance(shot, dict)
+    ]
+    wanted = {
+        key: [entry["name"] for entry in _list_entries(values.get(key))]
+        for key in ("character_list", "prop_list")
+    }
+    wanted["location_list"] = [
+        _entry_asset_identity("location_list", entry)
+        for entry in _location_plate_entries(
+            _list_entries(values.get("location_list")), shots,
+            _storyboard_scene_times(shots),
+        )
+    ]
+    wanted["storyboards"] = [
+        str(shot.get("id") or "")
+        for shot in shots
+    ]
+    for key, identities in wanted.items():
+        earlier = previous_assets.get(key)
+        if not isinstance(earlier, list):
+            continue
+        existing = assets.get(key)
+        current = list(existing) if isinstance(existing, list) else []
+        have = {
+            _asset_identity(key, asset)
+            for asset in current
+            if isinstance(asset, dict)
+        }
+        order = {identity: index for index, identity in enumerate(identities)}
+        adopted = []
+        for asset in earlier:
+            if not isinstance(asset, dict):
+                continue
+            identity = _asset_identity(key, asset)
+            if not identity or identity in have or identity not in order:
+                continue
+            if not _asset_exists(asset):
+                continue
+            adopted.append(asset)
+            have.add(identity)
+        if not adopted:
+            continue
+        current.extend(adopted)
+
+        def position(asset):
+            return order.get(_asset_identity(key, asset), len(order))
+
+        current.sort(key=position)
+        assets[key] = current
+    project["assets"] = assets
+
+
+#: The fields that say a clip is finished, and nothing that defines what the
+#: clip is. The renderer's digest reads the shot's text and its planned length,
+#: and the pass seed comes from the plan, so adopting ``base_duration``,
+#: ``source_duration``, the trims or ``seed`` would hand the digest the old
+#: values back and keep a clip the plan no longer asks for. Those stay with the
+#: planned shot; only the finished file's own record is restored.
+_SAVED_SHOT_STATE_FIELDS = (
+    "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "hash",
+    "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt",
+)
+
+
+def _adopt_saved_shot_state(saved, project):
+    """Restore the render state of shots the older workflow copy lists empty."""
+    saved_shots = {
+        str(shot.get("id")): shot
+        for shot in (saved.get("shots") or [])
+        if isinstance(shot, dict) and shot.get("id")
+    }
+    if not saved_shots:
+        return
+    for shot in project.get("shots") or []:
+        if not isinstance(shot, dict):
+            continue
+        earlier = saved_shots.get(str(shot.get("id") or ""))
+        if not earlier or earlier.get("status") != "rendered":
+            continue
+        if not _asset_exists({"file": earlier.get("segment")}):
+            continue
+        if shot.get("status") == "rendered":
+            continue
+        for field in _SAVED_SHOT_STATE_FIELDS:
+            if field in earlier:
+                shot[field] = earlier[field]
+
+
+def _restore_saved_assets(state, project, values, assets, payloads=None):
+    """Pick the finished references, storyboards and clips back up from the project file.
+
+    The workflow holds a copy of the project, and the published project map only
+    lives as long as ComfyUI does. A prompt queued from a workflow saved before
+    a run, or after a restart, therefore carries a copy without the assets the
+    project folder already finished. The project file is the durable record, so
+    the missing entries are adopted from it the same way a publish is: by the
+    identity the current inputs ask for, and only while the file still exists.
+    """
+    if not isinstance(state, dict) or not isinstance(project, dict):
+        return
+    if not _needs_saved_assets(project, values, assets):
+        return
+    path = _clean_project_path(
+        state.get("project_path") or project.get("project_path")
+    )
+    if not path:
+        return
+    payload = _saved_project_payload(
+        path, payloads if isinstance(payloads, dict) else {},
+    )
+    if not isinstance(payload, dict):
+        return
+    saved = payload.get("project")
+    if not isinstance(saved, dict):
+        return
+    _adopt_asset_lists(saved, project, values, assets)
+    _adopt_saved_shot_state(saved, project)
+
+
+def _publish_export(node_id, asset):
+    try:
+        from server import PromptServer
+        PromptServer.instance.send_sync(
+            "film_auteur_studio.export",
+            {"node_id": node_id, "asset": asset},
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] could not publish the export: %s" % error)
+
+
+#: Records for stopping this node's runs. ComfyUI's interrupt is one flag that is
+#: cleared at the start of every prompt and only reaches the call it landed in,
+#: so the node keeps the stop itself.
+_CANCEL_LOCK = threading.Lock()
+#: A stop only describes the prompt it was clicked on; a later run is a new
+#: request, so a stale record is forgotten instead of blocking runs forever.
+_CANCEL_TTL = 300.0
+#: The run currently executing. ComfyUI runs one prompt at a time, so the last
+#: run to start is the one whose stop checks apply.
+_ACTIVE_RUN = {"node_id": "", "prompt_key": 0, "prompt": None}
+#: Prompt executions this node was stopped in. An interrupt only covers the call
+#: it landed in, so the stop is kept for the prompt itself: anything else the
+#: prompt still runs for this node returns without generating anything.
+_STOPPED_PROMPTS: dict[int, tuple[float, object]] = {}
+
+
+def _begin_run(node_id, prompt=None):
+    """Name the run that is starting, so a stop can be aimed at it."""
+    _ACTIVE_RUN["node_id"] = str(node_id or "")
+    _ACTIVE_RUN["prompt_key"] = id(prompt) if prompt is not None else 0
+    # Holding the prompt keeps its id from being reused by the next one while
+    # a record still names it.
+    _ACTIVE_RUN["prompt"] = prompt
+
+
+def _stop_current_prompt():
+    """Stop every remaining call this prompt makes to this node."""
+    key = _ACTIVE_RUN.get("prompt_key") or 0
+    prompt = _ACTIVE_RUN.get("prompt")
+    if not key or prompt is None:
+        return
+    stamp = time.monotonic()
+    with _CANCEL_LOCK:
+        _STOPPED_PROMPTS[key] = (stamp, prompt)
+        for stale, (placed, _kept) in list(_STOPPED_PROMPTS.items()):
+            if stamp - placed > _CANCEL_TTL:
+                del _STOPPED_PROMPTS[stale]
+
+
+def _prompt_stopped():
+    """True when the prompt being executed was cancelled."""
+    key = _ACTIVE_RUN.get("prompt_key") or 0
+    if not key:
+        return False
+    stamp = time.monotonic()
+    with _CANCEL_LOCK:
+        entry = _STOPPED_PROMPTS.get(key)
+    return entry is not None and stamp - entry[0] <= _CANCEL_TTL
+
+
+def _comfy_interrupted():
+    try:
+        import comfy.model_management
+        return bool(comfy.model_management.processing_interrupted())
+    except Exception:
+        return False
+
+
+def _interrupted():
+    """True when this run must stop.
+
+    ComfyUI's interrupt ends the call it lands in. The prompt record carries the
+    stop to the rest of the prompt, including the extra calls ComfyUI makes for
+    every element of a list input.
+    """
+    if _prompt_stopped():
+        return True
+    if _comfy_interrupted():
+        # Whoever consumed the flag (a sampler raising, usually) has already
+        # stopped this call; the rest of the prompt needs the record.
+        _stop_current_prompt()
+        return True
+    return False
+
+
+def _is_interrupt(error):
+    """True when an exception is ComfyUI's cooperative cancel, not a render failure."""
+    try:
+        import comfy.model_management
+        interrupt_type = getattr(comfy.model_management, "InterruptProcessingException", None)
+        return isinstance(interrupt_type, type) and isinstance(error, interrupt_type)
+    except Exception:
+        return False
+
+
+def _hash_text(text):
+    return hashlib.sha1(str(text or "").encode("utf-8")).hexdigest()[:20]
+
+
+def _safe_component(text, fallback="asset"):
+    cleaned = "".join(
+        character if character.isalnum() or character in "-_" else "_"
+        for character in str(text or "")
+    )
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    return cleaned[:60] or fallback
+
+
+def _clean_project_path(project_path):
+    """Normalize a user-selected folder without requiring it to exist yet."""
+    raw = str(project_path or "").strip().strip('"\'')
+    if not raw:
+        return ""
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def _project_root(project_path=""):
+    """Return the selected project folder, creating it when one is set."""
+    root = _clean_project_path(project_path)
+    if not root:
+        return ""
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError as error:
+        raise RuntimeError("cannot create project_path %s: %s" % (root, error)) from error
+    if not os.path.isdir(root):
+        raise RuntimeError("project_path is not a folder: %s" % root)
+    return root
+
+
+def _register_project_root(project_path):
+    root = _clean_project_path(project_path)
+    if root:
+        _PROJECT_ROOTS.add(os.path.normcase(os.path.realpath(root)))
+
+
+def _output_paths(node_id, category, project_path=""):
+    """Resolve one media category under the selected folder or ComfyUI output.
+
+    The second return value is the legacy ComfyUI subfolder. It is empty for a
+    selected project folder, whose files are addressed by absolute path.
+    """
+    root = _project_root(project_path)
+    if root:
+        relative = _PROJECT_SUBDIRS.get(category)
+        if not relative:
+            relative = "images/%s" % _safe_component(category, "assets")
+        directory = os.path.join(root, *relative.split("/"))
+        os.makedirs(directory, exist_ok=True)
+        return directory, ""
+    import folder_paths
+    subfolder = "film_auteur_studio/%s/%s" % (
+        _safe_component(node_id, "node"), _safe_component(category, "assets"),
+    )
+    directory = os.path.join(folder_paths.get_output_directory(), *subfolder.split("/"))
+    os.makedirs(directory, exist_ok=True)
+    return directory, subfolder
+
+
+def _asset_url(filename, subfolder):
+    """ComfyUI's legacy /view URL, used for the default output tree."""
+    return "/view?filename=%s&subfolder=%s&type=output" % (
+        quote(str(filename)), quote(str(subfolder), safe="/"),
+    )
+
+
+def _project_asset_url(path):
+    """Serve a selected-folder asset through the local, root-checked route."""
+    return "/film_auteur_studio/file?path=%s" % quote(os.path.abspath(path), safe="")
+
+
+def _asset_version(path):
+    """A file's mtime and size, as a short token for its URL.
+
+    Regeneration overwrites an asset under its old filename, so an unchanged
+    URL lets the browser keep the picture it already decoded and the card,
+    the bin and the lightbox show the previous image. The token changes with
+    every rewrite, so the new picture is fetched instead.
+    """
+    try:
+        info = os.stat(path)
+    except OSError:
+        return ""
+    return "%d-%d" % (info.st_mtime_ns, info.st_size)
+
+
+def _versioned_asset_url(url, path):
+    """Put the file version in an asset URL, so a rewrite cannot be cached."""
+    version = _asset_version(path)
+    if not url or not version:
+        return url
+    return "%s%srev=%s" % (url, "&" if "?" in url else "?", version)
+
+
+def _asset_record(directory, filename, subfolder):
+    """Build the file/url pair for either storage mode."""
+    path = os.path.join(directory, filename)
+    if subfolder:
+        return {
+            "file": "%s/%s" % (subfolder, filename),
+            "url": _versioned_asset_url(_asset_url(filename, subfolder), path),
+        }
+    return {
+        "file": path,
+        "url": _versioned_asset_url(_project_asset_url(path), path),
+    }
+
+
+def _asset_path(asset):
+    raw = str(asset.get("file") or "").strip()
+    if not raw:
+        return ""
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+    relative = raw.replace("\\", "/").strip("/")
+    try:
+        import folder_paths
+        return os.path.join(folder_paths.get_output_directory(), *relative.split("/"))
+    except Exception:
+        return ""
+
+
+def _remove_created_files(paths):
+    """Delete only files that this generation run newly created."""
+    for path in sorted(paths, reverse=True):
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError as error:
+            print("[FilmAuteurStudio] could not remove unfinished output %s: %s" % (path, error))
+
+
+class _AssetFileTracker:
+    """Track files written by one generation and back up overwritten files.
+
+    Reused cache assets never reach a save helper, so they are neither backed up
+    nor deleted. Files that already exist before a save are snapshotted so an
+    aborted generation can restore their previous contents as well as their
+    asset metadata.
+    """
+
+    def __init__(self):
+        self.created = set()
+        self._backup_dir = ""
+        self._backups = {}
+
+    def prepare(self, paths):
+        """Snapshot any path that is about to be overwritten."""
+        import shutil
+        import tempfile
+
+        for path in paths:
+            path = os.path.abspath(path)
+            if path in self.created or not os.path.isfile(path) or path in self._backups:
+                continue
+            if not self._backup_dir:
+                self._backup_dir = tempfile.mkdtemp(prefix="film_auteur_studio_assets_")
+            backup_path = os.path.join(
+                self._backup_dir,
+                "%04d_%s" % (len(self._backups), os.path.basename(path)),
+            )
+            shutil.copy2(path, backup_path)
+            self._backups[path] = backup_path
+
+    def add(self, path):
+        self.created.add(os.path.abspath(path))
+
+    def absorb(self, other):
+        """Copy another tracker's created and backup files into this tracker."""
+        if other is self:
+            return
+        import shutil
+        import tempfile
+
+        if other._backups:
+            if not self._backup_dir:
+                self._backup_dir = tempfile.mkdtemp(prefix="film_auteur_studio_assets_")
+            for path, backup_path in list(other._backups.items()):
+                if path in self._backups:
+                    continue
+                target = os.path.join(
+                    self._backup_dir,
+                    "%04d_%s" % (len(self._backups), os.path.basename(path)),
+                )
+                shutil.copy2(backup_path, target)
+                self._backups[path] = target
+        self.created.update(other.created)
+
+    def _discard_backups(self):
+        if not self._backup_dir:
+            return
+        import shutil
+
+        shutil.rmtree(self._backup_dir, ignore_errors=True)
+        self._backup_dir = ""
+        self._backups.clear()
+
+    def rollback(self):
+        _remove_created_files(self.created)
+        import shutil
+
+        for path, backup_path in list(self._backups.items()):
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                shutil.copy2(backup_path, path)
+            except OSError as error:
+                print("[FilmAuteurStudio] could not restore previous output %s: %s" % (path, error))
+        self._discard_backups()
+
+    def discard(self):
+        self._discard_backups()
+
+
+def _asset_exists(asset):
+    path = _asset_path(asset)
+    if not path or not os.path.isfile(path):
+        return False
+    reference = asset.get("reference_file")
+    if reference:
+        reference_path = _asset_path({"file": reference})
+        if not reference_path or not os.path.isfile(reference_path):
+            return False
+    still = asset.get("image_file")
+    if still:
+        still_path = _asset_path({"file": still})
+        if not still_path or not os.path.isfile(still_path):
+            return False
+    return True
+
+
+def _asset_in_project(asset, project_path):
+    """True only when an existing asset belongs to the selected project folder."""
+    if not _asset_exists(asset):
+        return False
+    root = _clean_project_path(project_path)
+    if not root:
+        return True
+    path = _asset_path(asset)
+    try:
+        path = os.path.normcase(os.path.realpath(path))
+        root = os.path.normcase(os.path.realpath(root))
+        return os.path.commonpath([path, root]) == root
+    except (OSError, ValueError):
+        return False
+
+
+def _load_asset_tensor(asset):
+    import numpy as np
+    import torch
+    from PIL import Image
+    path = _asset_path(asset)
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError("generated reference is missing: %s" % path)
+    with Image.open(path) as image:
+        array = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+    return torch.from_numpy(array).unsqueeze(0)
+
+
+def _keyframes_from_still(image):
+    """Use the location still as both the first and last video guide."""
+    import torch
+    still = image[:1]
+    if hasattr(still, "detach"):
+        still = still.detach().float().cpu()
+    return torch.cat([still, still], dim=0)
+
+
+def _first_image_array(tensor):
+    import numpy as np
+    if hasattr(tensor, "detach"):
+        array = tensor.detach().float().cpu().numpy()
+    else:
+        array = np.asarray(tensor, dtype=np.float32)
+    if array.ndim == 4:
+        array = array[0]
+    if array.ndim == 3 and array.shape[0] in (1, 3, 4) and array.shape[-1] not in (1, 3, 4):
+        array = array.transpose(1, 2, 0)
+    if array.ndim == 2:
+        array = np.stack([array] * 3, axis=-1)
+    if array.ndim == 3 and array.shape[-1] == 1:
+        array = np.repeat(array, 3, axis=-1)
+    if array.ndim != 3 or array.shape[-1] < 3:
+        raise ValueError("an H3 image must be HxWxC; received %s" % (tuple(array.shape),))
+    return np.clip(array[..., :3], 0.0, 1.0)
+
+
+def _leftmost_face(image):
+    """The left-most frontal face as (x, y, w, h), or None without opencv."""
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    from PIL import Image
+    try:
+        width, height = image.size
+        # A 7392px still is far too slow to scan, and a face is still tens of
+        # pixels wide at 640, which is all the crop needs.
+        scale = min(1.0, 640.0 / float(max(1, max(width, height))))
+        small = image.convert("RGB")
+        if scale < 1.0:
+            small = small.resize(
+                (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                Image.BILINEAR,
+            )
+        grey = np.asarray(small.convert("L"))
+        cascade = cv2.CascadeClassifier(
+            os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        )
+        if cascade.empty():
+            return None
+        faces = cascade.detectMultiScale(
+            grey, scaleFactor=1.2, minNeighbors=5, minSize=(24, 24),
+        )
+        if len(faces) == 0:
+            return None
+        x, y, w, h = min(
+            (tuple(int(value) for value in face) for face in faces),
+            key=lambda box: box[0],
+        )
+        return (x / scale, y / scale, w / scale, h / scale)
+    except Exception:
+        return None
+
+
+def _square_crop(image, face=False):
+    """The 1:1 window a thumbnail shows: centred on the left-most face."""
+    width, height = image.size
+    side = max(1, min(width, height))
+    left, top = (width - side) // 2, (height - side) // 2
+    box = _leftmost_face(image) if face else None
+    if box:
+        fx, fy, fw, fh = box
+        left = int(round(min(max(fx + fw / 2.0 - side / 2.0, 0.0), width - side)))
+        top = int(round(min(max(fy + fh / 2.0 - side / 2.0, 0.0), height - side)))
+    return image.crop((left, top, left + side, top + side))
+
+
+def _thumbnail_record(directory, filename, subfolder, image):
+    """Save a THUMBNAIL_SIZE square JPEG beside an image and describe it."""
+    from PIL import Image
+
+    thumb_name = "%s_thumb.jpg" % os.path.splitext(filename)[0]
+    path = os.path.join(directory, thumb_name)
+    image.resize((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.LANCZOS).save(
+        path, "JPEG", quality=82,
+    )
+    record = _asset_record(directory, thumb_name, subfolder)
+    return {"thumb": record["url"], "thumb_file": record["file"]}, path
+
+
+#: Files a thumbnail can be cut from. A video asset is never opened as a still:
+#: its poster is the image beside it.
+IMAGE_FILE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
+
+
+def _attach_missing_thumbnails(assets):
+    """Write the square thumbnails that assets from older projects lack."""
+    if not isinstance(assets, dict):
+        return
+    for key in ("character_list", "prop_list", "location_list", "storyboards"):
+        generated = assets.get(key)
+        if not isinstance(generated, list):
+            continue
+        for asset in generated:
+            if not isinstance(asset, dict) or asset.get("thumb"):
+                continue
+            source = str(asset.get("file") or "")
+            face = key == "character_list"
+            if asset.get("kind") == "video" or asset.get("video_url") or asset.get("poster"):
+                # A segment/location clip is thumbnailed from its poster. Without
+                # one there is no still to crop, and that is not an error.
+                source = str(asset.get("poster") or "")
+                face = False
+            if not source:
+                continue
+            if os.path.splitext(source)[1].lower() not in IMAGE_FILE_EXTENSIONS:
+                continue
+            path = _asset_path({"file": source})
+            if not path or not os.path.isfile(path):
+                continue
+            try:
+                from PIL import Image
+
+                subfolder = "" if os.path.isabs(source) else source.replace("\\", "/").rpartition("/")[0]
+                with Image.open(path) as still:
+                    fields, _thumb_path = _thumbnail_record(
+                        os.path.dirname(path), os.path.basename(path), subfolder,
+                        _square_crop(still.convert("RGB"), face),
+                    )
+            except Exception as error:
+                print("[FilmAuteurStudio] could not thumbnail %s: %s" % (source, error))
+                continue
+            asset.update(fields)
+
+
+def _attach_shot_thumbnails(shots):
+    """Give every rendered shot the 64px poster thumbnail the shot views load."""
+    for shot in shots if isinstance(shots, list) else []:
+        if not isinstance(shot, dict) or shot.get("thumb_image"):
+            continue
+        segment = str(shot.get("segment") or "")
+        path = _asset_path({"file": segment})
+        if not path:
+            continue
+        stem = os.path.splitext(path)[0]
+        poster = stem + "_poster.jpg"
+        thumb = stem + "_poster_thumb.jpg"
+        raw = segment.replace("\\", "/")
+        subfolder = "" if os.path.isabs(segment) else raw.rpartition("/")[0]
+        try:
+            if not os.path.isfile(thumb):
+                if not os.path.isfile(poster):
+                    continue
+                from PIL import Image
+
+                with Image.open(poster) as still:
+                    # Older projects get their segment thumbnails here, once.
+                    _thumbnail_record(
+                        os.path.dirname(poster), os.path.basename(poster), subfolder,
+                        _square_crop(still.convert("RGB")),
+                    )
+            shot["thumb_image"] = _asset_record(
+                os.path.dirname(poster), os.path.basename(thumb), subfolder,
+            )["url"]
+        except Exception as error:
+            print("[FilmAuteurStudio] could not thumbnail the poster of %s: %s"
+                  % (shot.get("id"), error))
+
+
+def _save_image_asset(node_id, images, category, index, name, created_files=None,
+                      project_path="", face_crop=False):
+    from PIL import Image
+    array = _first_image_array(images)
+    directory, subfolder = _output_paths(node_id, category, project_path)
+    filename = "%02d_%s.png" % (int(index), _safe_component(name, "asset"))
+    path = os.path.join(directory, filename)
+    thumb_path = os.path.join(directory, "%s_thumb.jpg" % os.path.splitext(filename)[0])
+    if created_files is not None:
+        prepare = getattr(created_files, "prepare", None)
+        if prepare is not None:
+            prepare([path, thumb_path])
+    existed = os.path.exists(path)
+    thumb_existed = os.path.exists(thumb_path)
+    thumb_fields = {"thumb": "", "thumb_file": ""}
+    try:
+        still = Image.fromarray((array * 255.0).round().astype("uint8"), "RGB")
+        still.save(path, "PNG")
+        try:
+            thumb_fields, _thumb_path = _thumbnail_record(
+                directory, filename, subfolder, _square_crop(still, face_crop),
+            )
+        except Exception as error:
+            # A thumbnail is only a panel convenience; the still still saves.
+            print("[FilmAuteurStudio] could not write a thumbnail for %s: %s" % (filename, error))
+    finally:
+        if created_files is not None:
+            for target, already in ((path, existed), (thumb_path, thumb_existed)):
+                if not already and os.path.exists(target):
+                    created_files.add(os.path.abspath(target))
+    record = _asset_record(directory, filename, subfolder)
+    asset = {
+        "name": str(name),
+        "url": record["url"],
+        "file": record["file"],
+        "width": int(array.shape[1]),
+        "height": int(array.shape[0]),
+    }
+    asset.update(thumb_fields)
+    return asset
+
+
+def _audio_file_options():
+    """Local audio files the References panel can use as character voice refs."""
+    options = []
+    try:
+        import folder_paths
+        root = os.path.abspath(folder_paths.get_input_directory())
+        for directory, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+            for filename in sorted(filenames):
+                if os.path.splitext(filename)[1].lower() not in AUDIO_FILE_EXTENSIONS:
+                    continue
+                relative = os.path.relpath(os.path.join(directory, filename), root)
+                options.append(relative.replace(os.sep, "/"))
+                if len(options) >= 500:
+                    return options
+    except Exception as error:
+        print("[FilmAuteurStudio] could not list local audio files: %s" % error)
+    return options
+
+
+def _input_audio_path(name):
+    """Resolve a References-panel audio choice inside ComfyUI's input folder."""
+    relative = str(name or "").replace("\\", "/").strip("/")
+    if not relative:
+        return ""
+    try:
+        import folder_paths
+        root = os.path.abspath(folder_paths.get_input_directory())
+        path = os.path.abspath(os.path.join(root, *relative.split("/")))
+        if path != root and not path.startswith(root + os.sep):
+            return ""
+        return path if os.path.isfile(path) else ""
+    except Exception:
+        return ""
+
+
+def _load_audio_file(path):
+    """Read a local/audio asset into ComfyUI's AUDIO dict shape."""
+    import torch
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError("audio file is missing: %s" % path)
+    try:
+        import torchaudio
+        waveform, sample_rate = torchaudio.load(path)
+        waveform = waveform.detach().float().cpu()
+        if waveform.dim() == 2:
+            waveform = waveform.unsqueeze(0)
+        return {
+            "waveform": waveform,
+            "sample_rate": int(sample_rate),
+        }
+    except Exception:
+        pass
+    import av
+    import numpy as np
+    with av.open(path) as container:
+        stream = container.streams.audio[0]
+        sample_rate = int(stream.rate or 44100)
+        chunks = []
+        for frame in container.decode(stream):
+            channels = max(1, len(getattr(frame.layout, "channels", ()) or ()))
+            array = frame.to_ndarray()
+            if array.dtype.kind in "iu":
+                if array.dtype.kind == "u":
+                    midpoint = (np.iinfo(array.dtype).max + 1) / 2.0
+                    array = (array.astype(np.float32) - midpoint) / midpoint
+                else:
+                    array = array.astype(np.float32) / float(np.iinfo(array.dtype).max)
+            else:
+                array = array.astype(np.float32)
+            if array.ndim == 1:
+                array = array[None, :]
+            elif array.ndim == 2 and channels > 1:
+                if array.shape[0] == 1:
+                    # Packed PyAV frames arrive as one interleaved row.
+                    array = array.reshape(-1, channels).T
+                elif array.shape[1] == channels and array.shape[0] != channels:
+                    array = array.T
+            chunks.append(array)
+    if not chunks:
+        raise RuntimeError("audio decoded to no samples: %s" % path)
+    waveform = torch.from_numpy(np.concatenate(chunks, axis=1).astype(np.float32))
+    return {"waveform": waveform.unsqueeze(0), "sample_rate": sample_rate}
+
+
+def _save_audio_asset(node_id, audio, category, index, name, created_files=None,
+                      project_path=""):
+    """Write an AI voice reference as 16-bit PCM WAV and return its asset dict."""
+    import numpy as np
+    import wave
+
+    waveform = audio.get("waveform") if isinstance(audio, dict) else None
+    if waveform is None:
+        raise ValueError("AI voice returned no waveform")
+    if hasattr(waveform, "detach"):
+        waveform = waveform.detach().float().cpu().numpy()
+    waveform = np.asarray(waveform, dtype=np.float32)
+    if waveform.ndim == 3:
+        waveform = waveform[0]
+    if waveform.ndim == 1:
+        waveform = waveform[None, :]
+    if waveform.ndim != 2:
+        raise ValueError("AI voice waveform must be CxS; received %s" % (tuple(waveform.shape),))
+    sample_rate = int(audio.get("sample_rate") or 44100)
+    directory, subfolder = _output_paths(node_id, category, project_path)
+    filename = "%02d_%s.wav" % (int(index), _safe_component(name, "voice"))
+    path = os.path.join(directory, filename)
+    if created_files is not None:
+        prepare = getattr(created_files, "prepare", None)
+        if prepare is not None:
+            prepare([path])
+    existed = os.path.exists(path)
+    try:
+        pcm = np.clip(waveform.T, -1.0, 1.0)
+        pcm = (pcm * 32767.0).round().astype("<i2")
+        with wave.open(path, "wb") as handle:
+            handle.setnchannels(int(waveform.shape[0]))
+            handle.setsampwidth(2)
+            handle.setframerate(sample_rate)
+            handle.writeframes(pcm.tobytes())
+    finally:
+        if created_files is not None and not existed and os.path.exists(path):
+            created_files.add(os.path.abspath(path))
+    record = _asset_record(directory, filename, subfolder)
+    return {
+        "name": str(name),
+        "kind": "audio",
+        "url": record["url"],
+        "file": record["file"],
+        "sample_rate": sample_rate,
+        "samples": int(waveform.shape[-1]),
+    }
+
+
+def _voice_waveform(audio):
+    """Return a voice clip's samples as a float32 numpy array."""
+    import numpy as np
+
+    waveform = audio.get("waveform") if isinstance(audio, dict) else None
+    if waveform is None:
+        raise ValueError("the AI voice pass returned no waveform")
+    if hasattr(waveform, "detach"):
+        waveform = waveform.detach().float().cpu().numpy()
+    return np.asarray(waveform, dtype=np.float32)
+
+
+def _audible_span(values, sample_rate, limit_seconds):
+    """First/last sample that carries sound, capped to ``limit_seconds``.
+
+    Measured as local variation in 20 ms frames, not as raw level: a constant
+    level is not sound, whether it is digital silence or the DC offset an H3 pass
+    can leave, and a level test would call the whole clip audible as soon as one
+    of those is present.
+    """
+    import numpy as np
+
+    mono = np.abs(values)
+    while mono.ndim > 1:
+        mono = mono.max(axis=0)
+    mono = np.asarray(mono, dtype=np.float32)
+    limit_samples = max(1, int(limit_seconds * sample_rate))
+    if not mono.size:
+        return 0, 0
+    window = max(2, int(0.02 * sample_rate))
+    frames = mono.size // window
+    if frames < 2:
+        return 0, min(mono.size, limit_samples)
+    block = mono[:frames * window].reshape(frames, window)
+    levels = np.abs(block - block.mean(axis=1, keepdims=True)).max(axis=1)
+    loudest = float(levels.max())
+    if loudest <= 0:
+        return 0, min(mono.size, limit_samples)
+    audible = np.nonzero(levels >= max(1e-4, loudest * 0.03))[0]
+    edge = max(1, int(0.05 * sample_rate))
+    start = max(0, int(audible[0]) * window - edge)
+    end = min(
+        int(audible[-1] + 1) * window + edge,
+        start + limit_samples,
+        mono.size,
+    )
+    return start, max(start + 1, end)
+
+
+def _normalize_voice(audio, limit_seconds=None):
+    """Cut a generated voice down to its spoken span and make it audible.
+
+    The pass samples a trained H3 clip length, so the speech sits somewhere
+    inside a longer file; the reference keeps that span (up to the pass that
+    produced it) instead of the leading silence.
+
+    A clip that never rises above VOICE_AUDIBILITY_FLOOR is a failed pass and is
+    left un-scaled: normalizing a near-silent pass would amplify its noise floor
+    into a loud, hissy reference, so it is reported instead. Anything above the
+    floor is peak-normalized, because a reference has to be audible at the
+    player's default volume.
+    """
+    import numpy as np
+
+    values = _voice_waveform(audio)
+    sample_rate = int(audio.get("sample_rate") or 44100)
+    passed = int(values.shape[-1])
+    limit = float(limit_seconds or VOICE_REFERENCE_SECONDS)
+    # The span is measured before the offset is removed: the cut has to describe
+    # the pass as it was decoded.
+    start, end = _audible_span(values, sample_rate, limit)
+    offset = 0.0
+    if values.ndim > 1 and values.shape[-1]:
+        # Only the moving part of a clip is audible. H3's audio VAE can leave a
+        # large offset on the pass, and that offset hides the speech from both
+        # the audibility check and the player, so it is measured and removed.
+        offset = float(np.mean(values))
+        values = values - values.mean(axis=-1, keepdims=True)
+    loudest = float(np.abs(values).max()) if values.size else 0.0
+    if not np.isfinite(loudest) or loudest < VOICE_AUDIBILITY_FLOOR:
+        decibels = "-inf" if loudest <= 0 else "%.1f" % (20.0 * float(np.log10(loudest)))
+        latent_max = float(audio.get("latent_abs_max") or 0.0)
+        initial_max = audio.get("latent_initial_abs_max")
+        if initial_max is not None:
+            if latent_max < 1e-6:
+                cause = ("; the pass's audio latent went %.3f -> %.3f, so its audio "
+                         "stream was never denoised" % (float(initial_max), latent_max))
+            else:
+                cause = ("; the pass's audio latent is sampled (%.3f -> %.3f) but its "
+                         "VAE decoded to a flat band" % (float(initial_max), latent_max))
+        elif "latent_abs_max" not in audio:
+            cause = ""
+        elif latent_max < 1e-6:
+            cause = ("; the pass left its audio latent at all zeros, so the audio "
+                     "stream was not sampled")
+        else:
+            cause = ("; the audio latent held signal (max %.3f) but its VAE decoded "
+                     "to a flat band" % latent_max)
+        raise ValueError(
+            "the AI voice pass returned no audible speech (%s dBFS peak%s); "
+            "generate it again" % (decibels, cause)
+        )
+    values = values[..., start:end]
+    # A take whose speech is still moving at the last sample was cut by the pass
+    # itself, so the reference would ship a half sentence. The test is movement,
+    # not level: a quiet constant tail must not read as speech.
+    tail = max(1, int(0.1 * sample_rate))
+    tail_values = values[..., -tail:]
+    tail_swing = (
+        float(np.abs(tail_values - tail_values.mean(axis=-1, keepdims=True)).max())
+        if tail_values.size else 0.0
+    )
+    clipped = bool(end >= passed and tail_swing > 0.25 * loudest)
+    values = (values / loudest * VOICE_PEAK).astype(np.float32)
+    info = {
+        "peak": loudest,
+        "offset": round(offset, 4),
+        "latent_abs_max": float(audio.get("latent_abs_max") or 0.0),
+        "decoded_std": float(audio.get("decoded_std") or 0.0),
+        "pass_seconds": round(passed / float(max(1, sample_rate)), 3),
+        "reference_seconds": round(float(values.shape[-1]) / float(max(1, sample_rate)), 3),
+        "clipped": clipped,
+    }
+    return {"waveform": values, "sample_rate": sample_rate}, info
+
+
+def _voice_file_path(value):
+    """Resolve a voice file, but only one this node could have written."""
+    path = _asset_path({"file": value})
+    if not path or not os.path.isfile(path):
+        return ""
+    if _allowed_project_file(path):
+        return path
+    try:
+        import folder_paths
+        output = os.path.realpath(folder_paths.get_output_directory())
+        relative = os.path.relpath(os.path.realpath(path), output).replace("\\", "/")
+    except Exception:
+        return ""
+    if relative.startswith("..") or "film_auteur_studio" not in relative.split("/"):
+        return ""
+    return path
+
+
+def _discard_character_voice(asset, *sources):
+    """Delete a character's locked voice and forget every trace of it."""
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        path = _voice_file_path(source.get("voice_file"))
+        if not path:
+            continue
+        try:
+            os.remove(path)
+            print("[FilmAuteurStudio] character voice removed: %s" % os.path.basename(path))
+        except OSError as error:
+            print("[FilmAuteurStudio] could not remove voice %s: %s" % (path, error))
+    for field in VOICE_ASSET_FIELDS:
+        asset.pop(field, None)
+    asset.pop("voice_attempt", None)
+    asset.pop("voice_error", None)
+
+
+def _discard_unused_voices(assets):
+    """Drop voices whose character no longer uses the AI reference."""
+    characters = assets.get("character_list") if isinstance(assets, dict) else None
+    if not isinstance(characters, list):
+        return
+    for asset in characters:
+        if not isinstance(asset, dict):
+            continue
+        if str(asset.get("audio_ref") or "none") != "none":
+            continue
+        if any(field in asset for field in VOICE_ASSET_FIELDS) or asset.get("voice_attempt"):
+            _discard_character_voice(asset, asset)
+
+
+def _wav_has_signal(path):
+    """True when a saved shot WAV carries sound rather than a flat band.
+
+    A decode with a large DC offset used to be written as one constant band: the
+    file exists, but it is not audio. Reading the band here keeps an old silent
+    clip from counting as finished, so its next render records real sound, and a
+    pass that really came back flat still spends only its one retry.
+    """
+    import numpy as np
+    import wave as wav_file
+
+    try:
+        with wav_file.open(path, "rb") as handle:
+            if handle.getsampwidth() != 2 or handle.getnchannels() < 1:
+                return True
+            samples = np.frombuffer(
+                handle.readframes(handle.getnframes()), dtype="<i2",
+            ).astype(np.float32) / 32768.0
+    except Exception:
+        # A file this node cannot read is left alone: the missing-file check
+        # below already covers the case that costs the shot its sound.
+        return True
+    return bool(samples.size) and float(samples.std()) > 1e-4
+
+
+def _shot_audio_present(shot):
+    """True when a rendered clip still has audible audio on disk.
+
+    The timeline and the export read the shot's saved WAV, so a shot whose file
+    is missing -- or whose file is a flat band left by a silent decode -- is as
+    silent as one that never saved it.
+    """
+    path = _asset_path({"file": (shot or {}).get("audio_file")})
+    return bool(path) and os.path.isfile(path) and _wav_has_signal(path)
+
+
+#: Version of the shot audio decode recorded with a spent attempt. The shot pass
+#: used to hand its video latent to the audio decode, so every shot marked its
+#: one attempt spent without ever saving sound; version 2 lets those clips try
+#: once more with the corrected decode while a genuinely flat pass still costs
+#: only that one retry.
+SHOT_AUDIO_ATTEMPT_VERSION = 2
+
+
+def _shot_audio_attempt_key(digest):
+    """The marker a shot stores once its one audio attempt is spent."""
+    return "audio-v%d|%s" % (SHOT_AUDIO_ATTEMPT_VERSION, digest)
+
+
+def _shot_audio_arrays(shots):
+    """Load the saved audio of rendered shots in timeline order.
+
+    Missing audio files are skipped: a video-only shot still exports, and the
+    audio lane simply stays empty until there is something to draw.
+    """
+    import numpy as np
+
+    chunks = []
+    sample_rate = 0
+    for shot in shots:
+        if not isinstance(shot, dict):
+            chunks.append(None)
+            continue
+        path = _asset_path({"file": shot.get("audio_file")})
+        if not path or not os.path.isfile(path):
+            chunks.append(None)
+            continue
+        try:
+            audio = _load_audio_file(path)
+        except Exception as error:
+            print("[FilmAuteurStudio] cannot load shot audio %s: %s" % (path, error))
+            chunks.append(None)
+            continue
+        waveform = audio.get("waveform") if isinstance(audio, dict) else None
+        if waveform is None:
+            chunks.append(None)
+            continue
+        if hasattr(waveform, "detach"):
+            waveform = waveform.detach().float().cpu().numpy()
+        waveform = np.asarray(waveform, dtype=np.float32)
+        if waveform.ndim == 3:
+            waveform = waveform[0]
+        if waveform.ndim == 1:
+            waveform = waveform[None, :]
+        if waveform.ndim != 2 or waveform.shape[1] < 1:
+            chunks.append(None)
+            continue
+        rate = int(audio.get("sample_rate") or 44100)
+        if not sample_rate:
+            sample_rate = rate
+        elif rate != sample_rate:
+            length = max(1, round(waveform.shape[1] * sample_rate / rate))
+            positions = np.linspace(0, waveform.shape[1] - 1, length)
+            waveform = np.stack([
+                np.interp(positions, np.arange(waveform.shape[1]), channel)
+                for channel in waveform
+            ], axis=0)
+        # A clip plays the part of its audio its trims leave, not the whole
+        # recorded take, using the same clamped plan the renderer uses so the
+        # export cannot show a different window than the render used. Material
+        # it still owes has no audio yet, so the kept window is stretched to the
+        # slot until the extension is generated.
+        plan = _shot_edge_plan(shot)
+        try:
+            target_duration = float(shot.get("duration") or 0)
+        except (TypeError, ValueError):
+            target_duration = 0.0
+        if plan["media"] > 0 and target_duration > 0:
+            start = min(waveform.shape[1],
+                        max(0, int(round(plan["trim_in"] * sample_rate))))
+            keep = max(1, int(round(
+                (plan["media"] - plan["trim_in"] - plan["trim_out"]) * sample_rate
+            )))
+            if start or keep < waveform.shape[1]:
+                waveform = waveform[:, start:start + keep]
+            target_samples = max(1, round(target_duration * sample_rate))
+            if target_samples != waveform.shape[1] and waveform.shape[1] > 0:
+                positions = np.linspace(0, waveform.shape[1] - 1, target_samples)
+                waveform = np.stack([
+                    np.interp(positions, np.arange(waveform.shape[1]), channel)
+                    for channel in waveform
+                ], axis=0)
+        gain = shot_volume(shot)
+        if abs(gain - 1.0) > 1e-6:
+            waveform = (waveform * gain).astype(np.float32, copy=False)
+        chunks.append(waveform)
+    return chunks, sample_rate
+
+
+def _shot_gaps(shots):
+    """Seconds of empty timeline before each shot, in play order.
+
+    A gap is a clip's start less the point the clip before it ends. Overlaps
+    clamp to zero, so a timeline without empty space reads as all zeroes and
+    joins exactly as it did before gaps existed.
+    """
+    gaps = []
+    cursor = 0.0
+    for shot in shots or []:
+        try:
+            start = max(0.0, float(shot.get("start") or 0.0))
+        except (TypeError, ValueError):
+            start = cursor
+        gaps.append(round(max(0.0, start - cursor), 3))
+        try:
+            duration = float(shot.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        cursor = max(cursor, start) + duration
+    return gaps
+
+
+def _export_join_steps(shots, fps, crossfade_frames=0):
+    """How each shot meets the one before it when the timeline is joined.
+
+    ``gap_frames`` is the black video the empty space needs; ``crossfade_in``
+    says the cut blends with the previous clip (never across empty space, where
+    there is nothing to blend with); ``buffer_tail`` holds this clip's last
+    frames back for the next cut when that one really crossfades.
+    """
+    shots = list(shots or [])
+    gaps = _shot_gaps(shots)
+    rate = max(1, int(fps or 24))
+    steps = []
+    for index in range(len(shots)):
+        gap_frames = max(0, int(round(gaps[index] * rate)))
+        falls_into_gap = not bool(crossfade_frames) or gap_frames > 0
+        steps.append({
+            "gap_frames": gap_frames,
+            "crossfade_in": bool(crossfade_frames) and index > 0 and not falls_into_gap,
+            "buffer_tail": (
+                bool(crossfade_frames)
+                and index + 1 < len(shots)
+                and gaps[index + 1] <= 0.0005
+            ),
+        })
+    return steps
+
+
+def _concat_shot_audio(shots, overlap_frames=0, fps=24):
+    """Return (channels x samples waveform, sample rate) for all rendered shots.
+
+    A positive ``overlap_frames`` crossfades the audio at each cut by the same
+    duration as the video transition instead of hard-splicing it. Empty space
+    between clips becomes silence of the same length, and a cut across empty
+    space is not crossfaded: there is nothing on the other side to blend with.
+    """
+    import numpy as np
+
+    shots = list(shots or [])
+    chunks, sample_rate = _shot_audio_arrays(shots)
+    if not chunks or not sample_rate or all(chunk is None for chunk in chunks):
+        return None, 0
+    gaps = _shot_gaps(shots)
+    channels = max(int(chunk.shape[0]) for chunk in chunks if chunk is not None)
+    normalized = []
+    for shot, chunk in zip(shots, chunks):
+        if chunk is None:
+            # Keep a missing shot's silence in place so later audio does not slide
+            # forward under the wrong part of the timeline.
+            samples = max(0, round(float(shot.get("duration") or 0.0) * sample_rate))
+            chunk = np.zeros((channels, samples), dtype=np.float32)
+        elif chunk.shape[0] < channels:
+            padding = np.repeat(chunk[-1:], channels - chunk.shape[0], axis=0)
+            chunk = np.concatenate((chunk, padding), axis=0)
+        normalized.append(chunk[:channels])
+    overlap_samples = max(0, round(float(overlap_frames) / max(1.0, float(fps)) * sample_rate))
+    output = normalized[0]
+    leading_samples = max(0, int(round(gaps[0] * sample_rate)))
+    if leading_samples:
+        # Empty space before the first clip is silence, like any other gap.
+        output = np.concatenate((
+            np.zeros((channels, leading_samples), dtype=np.float32), output,
+        ), axis=1)
+    for index, chunk in enumerate(normalized[1:], 1):
+        gap_samples = max(0, int(round(gaps[index] * sample_rate)))
+        if gap_samples > 0:
+            silence = np.zeros((channels, gap_samples), dtype=np.float32)
+            output = np.concatenate((output, silence, chunk), axis=1)
+            continue
+        count = min(overlap_samples, output.shape[1], chunk.shape[1])
+        if count > 0:
+            fade = np.linspace(0.0, 1.0, count, dtype=np.float32)
+            mixed = output[:, -count:] * (1.0 - fade) + chunk[:, :count] * fade
+            output = np.concatenate((output[:, :-count], mixed, chunk[:, count:]), axis=1)
+        else:
+            output = np.concatenate((output, chunk), axis=1)
+    return output, sample_rate
+
+
+def _project_audio(shots, fps=24):
+    """The film's timeline audio as a ComfyUI AUDIO value, or None when it has none.
+
+    The node's ``audio`` output carries the mix the export muxes: every
+    rendered shot's saved WAV, placed at its start, trimmed and gained exactly
+    as the export reads it. The socket used to be handed None on every run, so
+    the film had no audio outside the browser.
+    """
+    waveform, sample_rate = _concat_shot_audio(shots, fps=fps)
+    if waveform is None or not sample_rate:
+        return None
+    import numpy as np
+    import torch
+
+    return {
+        "waveform": torch.from_numpy(
+            np.ascontiguousarray(waveform, dtype=np.float32)
+        ).unsqueeze(0),
+        "sample_rate": int(sample_rate),
+    }
+
+
+def _refresh_audio_waveform(assets, shots, buckets=480, overlap_frames=0, fps=24,
+                            prepared=None):
+    """Store a compact waveform for the timeline's audio lane.
+
+    ``prepared`` lets a caller that already joined the audio hand its
+    ``(waveform, sample_rate)`` over instead of decoding the shots twice.
+    """
+    import numpy as np
+
+    if prepared is None:
+        waveform, sample_rate = _concat_shot_audio(
+            shots, overlap_frames=overlap_frames, fps=fps,
+        )
+    else:
+        waveform, sample_rate = prepared
+    if waveform is None:
+        assets.pop("audio_waveform", None)
+        return None
+    mono = np.mean(np.abs(waveform), axis=0)
+    buckets = min(int(buckets), max(1, int(mono.size)))
+    edges = np.linspace(0, mono.size, buckets + 1, dtype=int)
+    peaks = []
+    for index in range(buckets):
+        start, end = int(edges[index]), int(edges[index + 1])
+        peaks.append(round(float(mono[start:end].max()) if end > start else 0.0, 4))
+    info = {
+        "peaks": peaks,
+        "duration": round(float(mono.size) / sample_rate, 3),
+        "sample_rate": int(sample_rate),
+        "buckets": len(peaks),
+    }
+    assets["audio_waveform"] = info
+    return info
+
+
+def _audio_level(waveform):
+    """Peak level of a decoded waveform with its DC offset removed."""
+    import torch
+
+    values = waveform.detach().float()
+    dims = tuple(range(1, values.dim()))
+    if not dims:
+        return 0.0
+    values = values - values.mean(dim=dims, keepdim=True)
+    return float(values.abs().max())
+
+
+#: Peak level at or below which a clip carries no audible signal (-60 dBFS).
+#: A silent voice reference teaches H3 to render silence, and a decode at
+#: this level needs the VAE self-test to tell a broken decode from a silent
+#: model.
+AUDIO_SILENT_PEAK = 10.0 ** (-60.0 / 20.0)
+
+
+def _audio_dbfs_label(level):
+    """A peak level as dBFS for a log line."""
+    import math
+
+    if level is None or level <= 0.0:
+        return "-inf"
+    return "%.1f" % (20.0 * math.log10(level))
+
+
+def _audio_vae_self_test(audio_vae, sample_rate=32000):
+    """Encode and decode a short tone, to tell a broken VAE from a silent model.
+
+    A sampled audio latent with a healthy level that decodes to near-silence
+    is either the model's silence latent or a VAE that cannot decode at all.
+    Running one tone through the same encode/decode pair answers that: a tone
+    that comes back audible means the VAE is fine and the sampled latent is
+    silence. The result is cached on the VAE, so a render pays for it once.
+    """
+    import math
+
+    import torch
+
+    cached = getattr(audio_vae, "_film_auteur_audio_self_test", None)
+    if cached is not None:
+        return cached
+    result = {"ok": False, "dbfs": None, "latent_std": None, "note": ""}
+    try:
+        rate = int(sample_rate or 32000)
+        samples = max(1, rate)
+        time = torch.arange(samples, dtype=torch.float32) / float(rate)
+        tone = (torch.sin(2.0 * math.pi * 440.0 * time) * 0.5).view(1, 1, -1)
+        tone = tone.expand(1, 2, samples).contiguous()
+        latent = audio_vae.encode(tone.movedim(1, -1))
+        if isinstance(latent, dict):
+            latent = latent.get("samples")
+        result["latent_std"] = round(float(latent.std()), 6)
+        waveform, note = _decode_audio_waveform(audio_vae, latent)
+        result["note"] = note
+        if waveform is not None:
+            level = _audio_level(waveform)
+            result["dbfs"] = (
+                20.0 * math.log10(level) if level > 0.0 else float("-inf")
+            )
+            result["ok"] = level > AUDIO_SILENT_PEAK
+    except Exception as error:
+        result["note"] = "self-test failed: %s" % error
+    try:
+        audio_vae._film_auteur_audio_self_test = result
+    except Exception:
+        pass
+    return result
+
+
+def _report_audio_vae_self_test(audio_vae, sample_rate=32000):
+    """Log whether the audio VAE itself can produce sound from a known tone."""
+    result = _audio_vae_self_test(audio_vae, sample_rate)
+    if getattr(audio_vae, "_film_auteur_audio_self_test_reported", False):
+        return result
+    dbfs = result.get("dbfs")
+    level = "-inf" if dbfs is None or dbfs <= -120.0 else "%.1f" % dbfs
+    latent_std = result.get("latent_std")
+    print(
+        "[FilmAuteurStudio] audio VAE self-test: 1.00s 440 Hz tone -> %s dBFS%s"
+        % (level, "" if latent_std is None else " (latent std %s)" % latent_std)
+    )
+    if result.get("ok"):
+        print(
+            "[FilmAuteurStudio] audio VAE self-test: the VAE decodes a tone "
+            "correctly, so the sampled latent is the model's silence latent"
+        )
+    elif dbfs is not None:
+        print(
+            "[FilmAuteurStudio] audio VAE self-test: the VAE's own decode of a "
+            "tone is silent too, so the audio VAE is at fault"
+        )
+    else:
+        print(
+            "[FilmAuteurStudio] audio VAE self-test: %s"
+            % (result.get("note") or "failed")
+        )
+    try:
+        audio_vae._film_auteur_audio_self_test_reported = True
+    except Exception:
+        pass
+    return result
+
+
+def _frame_axis_correlation(values, axis):
+    """Correlation between neighbouring frames along one axis of a latent."""
+    import torch
+
+    values = values.detach().float()
+    if values.dim() < 2 or axis >= values.dim() or axis < -values.dim():
+        return None
+    if values.shape[axis] < 3:
+        return None
+    head = values.narrow(axis, 0, values.shape[axis] - 1).reshape(-1)
+    tail = values.narrow(axis, 1, values.shape[axis] - 1).reshape(-1)
+    head = head - head.mean()
+    tail = tail - tail.mean()
+    spread = float(torch.linalg.vector_norm(head) * torch.linalg.vector_norm(tail))
+    if spread <= 0:
+        return None
+    return round(float(torch.dot(head, tail)) / spread, 4)
+
+
+def _audio_latent_time_correlation(audio):
+    """How strongly neighbouring audio frames agree along the frame axis.
+
+    H3's audio stream is [B, 32, 2, T] with the frame axis last, so that is the
+    only axis measured: a denoised speech latent changes smoothly from frame to
+    frame, while one that was set to a constant or left at noise does not.
+    """
+    return _frame_axis_correlation(audio, audio.dim() - 1 if audio.dim() >= 3 else -1)
+
+
+def _decode_audio_waveform(audio_vae, latent):
+    """One decode attempt: (B, C, samples) waveform or None, plus a note."""
+    import math
+
+    import torch
+
+    try:
+        waveform = audio_vae.decode(latent)
+    except Exception as error:
+        return None, "decode failed: %s" % error
+    if isinstance(waveform, dict):
+        waveform = waveform.get("waveform")
+    if not torch.is_tensor(waveform):
+        return None, "no waveform"
+    waveform = waveform.detach().float().cpu().movedim(-1, 1)
+    if waveform.dim() == 2:
+        waveform = waveform.unsqueeze(0)
+    if waveform.dim() != 3:
+        return None, "waveform shape %s" % (tuple(waveform.shape),)
+    # H3's audio VAE decodes to an arbitrary scale, and ComfyUI's own
+    # VAEDecodeAudio divides it by 5x the clip's standard deviation (never
+    # below 1). Without that step the raw decode sits far outside +/-1, so the
+    # WAV writer clamps every sample and the clip becomes a flat band of DC.
+    # The raw offset, offset-free signal and deviation are measured before that
+    # scaling and reported, so a quiet decode can be read without guessing.
+    offset_peak = float(waveform.mean(dim=[1, 2], keepdim=True).abs().max())
+    signal_peak = float((waveform - waveform.mean(dim=[1, 2], keepdim=True)).abs().max())
+    signal_std = float(torch.std(waveform, dim=[1, 2], keepdim=True).max())
+    # H3's audio VAE can leave a large offset on the decoded clip. The WAV
+    # writer clamps every sample, so an offset that survives the scaling below
+    # flattens the whole clip into one constant band: the shot's audio file is
+    # written, but it carries no sound. The offset is measured above, then
+    # removed here, exactly as the locked character voices remove it before
+    # they are saved.
+    waveform = waveform - waveform.mean(dim=[1, 2], keepdim=True)
+    scale = torch.std(waveform, dim=[1, 2], keepdim=True) * 5.0
+    scale = torch.nan_to_num(scale, nan=1.0, posinf=1.0, neginf=1.0)
+    scale[scale < 1.0] = 1.0
+    waveform = waveform / scale
+    level = _audio_level(waveform)
+    return waveform, "%s dBFS (offset %+.3f, signal %.4f, std %.4f)" % (
+        "-inf" if level <= 0 else "%.1f" % (20.0 * math.log10(level)),
+        offset_peak, signal_peak, signal_std,
+    )
+
+
+def _decode_audio_latent(audio_vae, sampled, label=""):
+    """Decode the audio stream of one sampled H3 AV latent into an AUDIO dict.
+
+    Every caller logs the same measurement, so a silent voice take can be
+    compared with a normal shot pass that went through this same decode.
+    """
+    import torch
+    samples = sampled.get("samples") if isinstance(sampled, dict) else sampled
+    if samples is None:
+        return None
+    shape = tuple(getattr(samples, "shape", ()) or ())
+    if getattr(samples, "is_nested", False):
+        try:
+            streams = samples.unbind()
+        except Exception:
+            return None
+        if not streams:
+            return None
+        # H3's AV latent normally stores video first and audio last. The audio
+        # stream is [B, 32, 2, T] with its frame axis last: this pack's own
+        # guide helpers read audio time as shape[-1]. It is picked by that
+        # shape rather than by position, because handing the video stream to
+        # the audio VAE decoded to a flat band with no sound in it.
+        audio = next(
+            (
+                stream.detach() for stream in reversed(streams)
+                if stream.dim() == 4 and int(stream.shape[1]) == 32
+            ),
+            streams[-1].detach(),
+        )
+    elif len(shape) == 4 and int(shape[1]) == 32 and callable(
+        getattr(samples, "detach", None)
+    ):
+        # A bare H3 audio latent, [B, 32, 2, T], handed over without the AV
+        # wrapper.
+        audio = samples.detach()
+    else:
+        # A plain video latent used to reach this point: it was unbound along
+        # its batch axis, its last slice was handed to the audio VAE, and the
+        # decode returned nothing without saying why. A shot then saved no
+        # audio and the log stayed silent about it. Name the missing stream.
+        print(
+            "[FilmAuteurStudio] audio decode %s: the sampled latent carries no "
+            "audio stream (%s)"
+            % (label or "pass",
+               "x".join(str(int(value)) for value in shape) or "unknown shape")
+        )
+        return None
+    if audio.dim() not in (2, 3, 4):
+        return None
+    # The sampled audio latent's own level tells a silent pass from a decode
+    # problem: all zeros means the pass never sampled its audio stream.
+    latent_stats = {
+        "latent_abs_max": round(float(audio.abs().max()), 6),
+        "latent_std": round(float(audio.std()), 6),
+        "latent_shape": "x".join(str(int(value)) for value in audio.shape),
+    }
+    correlation = _audio_latent_time_correlation(audio)
+    if correlation is not None:
+        latent_stats["latent_time_corr"] = correlation
+    sample_rate = (
+        getattr(audio_vae, "audio_sample_rate_output", None)
+        or getattr(audio_vae, "audio_sample_rate", None)
+        or getattr(audio_vae, "output_sample_rate", None)
+        or getattr(audio_vae, "sample_rate", None)
+    )
+    if not sample_rate:
+        first_stage = getattr(audio_vae, "first_stage_model", None)
+        sample_rate = (
+            getattr(first_stage, "output_sample_rate", None)
+            or getattr(first_stage, "sample_rate", None)
+            or 44100
+        )
+    sample_rate = int(sample_rate)
+    waveform, note = _decode_audio_waveform(audio_vae, audio)
+    if waveform is None:
+        print("[FilmAuteurStudio] audio decode %s: no audio (%s)"
+              % (label or "pass", note))
+        return None
+    # One line per decode, for both shot and voice passes, so the two can be
+    # read against each other without guessing which path is silent.
+    print(
+        "[FilmAuteurStudio] audio decode %s: %s, %.2fs at %d Hz "
+        "(latent %s, abs max %s, std %s, time corr %s)"
+        % (label or "pass", note, waveform.shape[-1] / float(sample_rate), sample_rate,
+           latent_stats["latent_shape"], latent_stats["latent_abs_max"],
+           latent_stats["latent_std"], latent_stats.get("latent_time_corr"))
+    )
+    # A silent decode with a healthy latent is either a broken VAE or the
+    # model's silence latent. The tone round-trip says which, once per VAE.
+    if _audio_level(waveform) <= AUDIO_SILENT_PEAK:
+        _report_audio_vae_self_test(audio_vae, sample_rate)
+    return {
+        "waveform": waveform,
+        "sample_rate": sample_rate,
+        "decoded_std": round(float(waveform.std()), 6),
+        **latent_stats,
+    }
+
+
+def _audio_input_signature(audio):
+    if not isinstance(audio, dict):
+        return "none"
+    waveform = audio.get("waveform")
+    if waveform is None:
+        return "empty"
+    try:
+        shape = tuple(int(value) for value in waveform.shape)
+        sample = waveform.detach().float().cpu().reshape(-1)[:128].numpy()
+    except Exception:
+        return "bad-audio"
+    return _hash_text("%s|%s|%s" % (
+        shape, audio.get("sample_rate"), sample.tobytes().hex(),
+    ))
+
+
+def _character_audio_signature(assets):
+    parts = []
+    for asset in assets.get("character_list", []):
+        if not isinstance(asset, dict):
+            continue
+        choice = str(asset.get("audio_ref") or "none")
+        if choice == CHARACTER_AUDIO_AI:
+            parts.append("%s|ai|%s|%s" % (
+                asset.get("name"), asset.get("voice_hash"), asset.get("voice_file"),
+            ))
+        elif choice != "none":
+            path = _input_audio_path(choice)
+            stat = os.stat(path) if path else None
+            parts.append("%s|%s|%s|%s" % (
+                asset.get("name"), choice,
+                int(stat.st_size) if stat else 0,
+                int(stat.st_mtime) if stat else 0,
+            ))
+    return _hash_text("|".join(parts))
+
+
+def _load_character_audio_refs(assets):
+    """Per-character voice references for H3, in character order."""
+    refs = {}
+    for index, asset in enumerate(assets.get("character_list", []), 1):
+        if not isinstance(asset, dict):
+            continue
+        choice = str(asset.get("audio_ref") or "none")
+        if choice == "none":
+            continue
+        try:
+            if choice == CHARACTER_AUDIO_AI:
+                path = _asset_path({"file": asset.get("voice_file")})
+            else:
+                path = _input_audio_path(choice)
+            audio = _load_audio_file(path)
+            level = _audio_level(audio.get("waveform"))
+            if level <= AUDIO_SILENT_PEAK:
+                # A silent reference teaches H3 to render silence: a voice
+                # that produced no sound is worse than no voice reference.
+                print(
+                    "[FilmAuteurStudio] character voice for %s is silent "
+                    "(%s dBFS); not used as an H3 audio reference"
+                    % (asset.get("name"), _audio_dbfs_label(level))
+                )
+                continue
+            refs["ref_audio_%d" % index] = audio
+        except Exception as error:
+            print("[FilmAuteurStudio] cannot load voice for %s: %s" % (asset.get("name"), error))
+    return refs or None
+
+
+def _save_video_asset(node_id, frames, category, index, name, reference_batch=None,
+                      fps=24, crf=18, created_files=None, project_path="",
+                      audio=None, write_poster=True):
+    import numpy as np
+    try:
+        import av
+    except Exception as error:
+        raise RuntimeError("writing a location reference video needs PyAV (av)") from error
+    from PIL import Image
+
+    def batch_array(value, label):
+        if hasattr(value, "detach"):
+            value = value.detach().float().cpu().numpy()
+        value = np.asarray(value, dtype=np.float32)
+        if value.ndim != 4 or value.shape[0] < 1:
+            raise ValueError("%s must be NxHxWxC; received %s" % (label, tuple(value.shape)))
+        return np.clip(value, 0.0, 1.0)
+
+    def prepare_audio(container, clip_audio, seconds):
+        """Add the AAC track for a clip's own audio and return what to mux."""
+        import numpy as np
+
+        waveform = (clip_audio.get("waveform") if isinstance(clip_audio, dict)
+                    else getattr(clip_audio, "waveform", None))
+        if waveform is None:
+            return None, None
+        if hasattr(waveform, "detach"):
+            waveform = waveform.detach().float().cpu().numpy()
+        waveform = np.asarray(waveform, dtype=np.float32)
+        if waveform.ndim == 3:
+            waveform = waveform[0]
+        if waveform.ndim == 1:
+            waveform = waveform[None, :]
+        if waveform.ndim != 2 or waveform.shape[-1] < 1:
+            return None, None
+        rate = int((clip_audio.get("sample_rate") if isinstance(clip_audio, dict) else 0)
+                   or 32000)
+        # Match the picture: a shorter decode is padded, a longer one is cut
+        # at the last frame, so the MP4 has one duration for both streams.
+        needed = max(1, int(round(float(seconds) * rate)))
+        if waveform.shape[-1] > needed:
+            waveform = waveform[:, :needed]
+        elif waveform.shape[-1] < needed:
+            waveform = np.pad(waveform, ((0, 0), (0, needed - waveform.shape[-1])))
+        channels = min(2, int(waveform.shape[0]))
+        layout = "mono" if channels == 1 else "stereo"
+        stream = container.add_stream("aac", rate=rate, layout=layout)
+        return stream, (waveform[:channels], rate, layout)
+
+    def write_audio(container, stream, payload):
+        import numpy as np
+        from fractions import Fraction
+
+        waveform, rate, layout = payload
+        pcm = np.clip(waveform.T, -1.0, 1.0)
+        pcm = (pcm * 32767.0).round().astype(np.int16)
+        for offset in range(0, pcm.shape[0], 1024):
+            chunk = pcm[offset:offset + 1024].reshape(1, -1)
+            audio_frame = av.AudioFrame.from_ndarray(
+                chunk, format="s16", layout=layout,
+            )
+            audio_frame.sample_rate = rate
+            audio_frame.time_base = Fraction(1, rate)
+            audio_frame.pts = offset
+            for packet in stream.encode(audio_frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+    def write_clip(batch, path, width, height, clip_audio=None):
+        container = av.open(path, "w", format="mp4")
+        try:
+            stream = container.add_stream(
+                "libx264", rate=max(1, int(fps)),
+                options={"crf": str(max(0, min(51, int(crf)))), "preset": "veryfast"},
+            )
+            stream.width = width
+            stream.height = height
+            # 4:2:0 needs both sides even. An odd frame size makes x264 refuse to open, and
+            # PyAV reports that as "Generic error in an external library" with no mention of
+            # size, so pick the 4:4:4 profile that holds it instead.
+            stream.pix_fmt = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
+            audio_stream = audio_payload = None
+            if clip_audio is not None:
+                audio_stream, audio_payload = prepare_audio(
+                    container, clip_audio, batch.shape[0] / float(fps),
+                )
+            for frame in batch:
+                av_frame = av.VideoFrame.from_ndarray(
+                    (frame * 255.0).round().astype("uint8"), format="rgb24",
+                )
+                for packet in stream.encode(av_frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+            if audio_stream is not None:
+                write_audio(container, audio_stream, audio_payload)
+        finally:
+            container.close()
+
+    frames = batch_array(frames, "a location reference video")
+    directory, subfolder = _output_paths(node_id, category, project_path)
+    stem = "%02d_%s" % (int(index), _safe_component(name, "location"))
+    filename = "%s.mp4" % stem
+    poster_name = "%s_poster.jpg" % stem
+    poster_thumb_name = "%s_poster_thumb.jpg" % stem
+    ref_filename = "%s_ref.mp4" % stem
+    video_path = os.path.join(directory, filename)
+    poster_path = os.path.join(directory, poster_name) if write_poster else ""
+    poster_thumb_path = os.path.join(directory, poster_thumb_name) if write_poster else ""
+    reference_path = os.path.join(directory, ref_filename) if reference_batch is not None else ""
+    paths = [video_path] + ([poster_path, poster_thumb_path] if poster_path else []) + (
+        [reference_path] if reference_path else []
+    )
+    if created_files is not None:
+        prepare = getattr(created_files, "prepare", None)
+        if prepare is not None:
+            prepare(paths)
+    existed = {path: os.path.exists(path) for path in paths}
+    height, width = int(frames.shape[1]), int(frames.shape[2])
+    try:
+        write_clip(frames, video_path, width, height, clip_audio=audio)
+        video_record = _asset_record(directory, filename, subfolder)
+        poster_record = None
+        thumb_fields = {"thumb": "", "thumb_file": ""}
+        if write_poster:
+            poster = Image.fromarray((frames[0] * 255.0).round().astype("uint8"), "RGB")
+            poster.save(poster_path, "JPEG", quality=90)
+            poster_record = _asset_record(directory, poster_name, subfolder)
+            try:
+                thumb_fields, _thumb_path = _thumbnail_record(
+                    directory, poster_name, subfolder, _square_crop(poster),
+                )
+            except Exception as error:
+                # A thumbnail is only a list convenience; the poster still saves.
+                print("[FilmAuteurStudio] could not thumbnail %s: %s" % (poster_name, error))
+        asset = {
+            "name": str(name),
+            "kind": "video",
+            "url": poster_record["url"] if poster_record else video_record["url"],
+            "video_url": video_record["url"],
+            "file": video_record["file"],
+            "frames": int(frames.shape[0]),
+            "width": width,
+            "height": height,
+        }
+        if poster_record:
+            asset["poster"] = poster_record["file"]
+            asset.update(thumb_fields)
+        if reference_batch is not None:
+            reference = batch_array(reference_batch, "a filtered location reference")
+            write_clip(reference, reference_path, width, height)
+            reference_record = _asset_record(directory, ref_filename, subfolder)
+            asset["reference_file"] = reference_record["file"]
+            asset["reference_video_url"] = reference_record["url"]
+            asset["reference_frames"] = int(reference.shape[0])
+        return asset
+    finally:
+        if created_files is not None:
+            for path, was_present in existed.items():
+                if not was_present and os.path.exists(path):
+                    created_files.add(os.path.abspath(path))
+
+
+def _decode_video_latent(vae, latent):
+    from .nodes_film import safe_vae_decode
+    pixels = safe_vae_decode(vae, latent)
+    if isinstance(pixels, dict):
+        pixels = pixels.get("samples", pixels)
+    if hasattr(pixels, "detach"):
+        pixels = pixels.detach().float().cpu()
+    if pixels.ndim == 5:
+        if pixels.shape[1] in (1, 3, 4) and pixels.shape[-1] not in (1, 3, 4):
+            pixels = pixels.permute(0, 2, 3, 4, 1)
+        pixels = pixels.reshape(-1, pixels.shape[-3], pixels.shape[-2], pixels.shape[-1])
+    elif pixels.ndim == 4 and pixels.shape[1] in (1, 3, 4) and pixels.shape[-1] not in (1, 3, 4):
+        pixels = pixels.permute(0, 2, 3, 1)
+    if pixels.ndim != 4 or pixels.shape[-1] < 3:
+        raise ValueError(
+            "an H3 video decode must return an image sequence; received %s"
+            % (tuple(pixels.shape),)
+        )
+    return pixels[..., :3].clamp(0.0, 1.0).cpu()
+
+
+def _filter_location_frames(frames):
+    """Image Batch Selector semantics, fixed by the node: skip 0, keep every 6th."""
+    return frames[
+        LOCATION_REFERENCE_SKIP_FIRST_IMAGES::LOCATION_REFERENCE_SELECT_EVERY_NTH
+    ]
+
+
+def _safe_reference_alpha(alpha):
+    """Generated refs are RGB; H3's off mode tokenizes their full-size originals."""
+    return "white" if str(alpha or "off").strip().lower() == "off" else str(alpha)
+
+
+def _reference_token_short_edge(refs):
+    """Keep many refs from exhausting the vision-token causal mask."""
+    try:
+        count = int(refs.shape[0])
+    except (AttributeError, TypeError, ValueError):
+        return 0
+    return REFERENCE_TOKEN_SHORT_EDGE if count > REFERENCE_TOKEN_MAX_REFS else 0
+
+
+def _downscale_reference_batch(refs, short_edge):
+    """Fit a reference batch's short edge to the vision-token budget.
+
+    Downscale only: a batch already at or below the edge is returned as it is.
+    The fitted size snaps to H3's 32-pixel grid so the patch grid stays whole.
+    """
+    try:
+        height, width = int(refs.shape[1]), int(refs.shape[2])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return refs
+    edge = min(height, width)
+    if int(short_edge or 0) <= 0 or edge <= int(short_edge):
+        return refs
+    import torch.nn.functional as F
+
+    scale = int(short_edge) / float(edge)
+    target_h = max(32, int(round(height * scale / 32.0)) * 32)
+    target_w = max(32, int(round(width * scale / 32.0)) * 32)
+    if (target_h, target_w) == (height, width):
+        return refs
+    return F.interpolate(
+        refs.movedim(-1, 1), size=(target_h, target_w), mode="area",
+    ).movedim(1, -1).contiguous()
+
+
+def _run_image_pass(*, model, clip, vae, audio_vae, prompt, mode, refs,
+                    seed, steps, sampler_name, scheduler, aspect_ratio, megapixels,
+                    ref_image_size="mixed", ref_alpha="white"):
+    from .nodes_film import H3FilmEngine
+    ref_alpha = _safe_reference_alpha(ref_alpha)
+    ref_token_short_edge = _reference_token_short_edge(refs)
+    result = H3FilmEngine.execute(
+        model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+        prompt=prompt,
+        aspect_ratio=aspect_ratio,
+        megapixels=megapixels,
+        ref_image_size=ref_image_size,
+        ref_alpha=ref_alpha,
+        ref_token_short_edge=ref_token_short_edge,
+        length_seconds=1,
+        seed=int(seed),
+        steps=int(steps),
+        sampler_name=sampler_name,
+        scheduler=scheduler,
+        denoise=1.0,
+        window_frames=124,
+        overlap_frames=39,
+        sliding_windows=False,
+        output_mode="image",
+        mode=mode,
+        keyframes=None,
+        ref_image_batch=refs,
+        ref_videos=None,
+        ref_video_audios=None,
+        ref_audios=None,
+        story_beats="",
+        shot_lengths=None,
+    )
+    images = result.args[3]
+    if images is None or int(images.shape[0]) < 1:
+        raise RuntimeError("[FilmAuteurStudio] the H3 image pass returned no image")
+    positives = result.args[0]
+    if not positives:
+        raise RuntimeError("[FilmAuteurStudio] the H3 image pass returned no conditioning")
+    return images, positives[0]
+
+
+def _resolution_fix_size(aspect_ratio, megapixels, multiple=32):
+    """Resolution Fix: aspect ratio + megapixel budget -> (width, height).
+
+    Uses ComfyUI's convention (1 MP = 1024x1024) and snaps both axes to the
+    H3 canvas grid, exactly like the image graph's Resolution Fix node.
+    """
+    import math
+
+    match = re.match(r"\s*(\d+)\s*:\s*(\d+)", str(aspect_ratio or ""))
+    if not match:
+        raise ValueError("Resolution Fix needs an aspect ratio like 21:9")
+    ratio_w, ratio_h = int(match.group(1)), int(match.group(2))
+    total_pixels = float(megapixels) * 1024 * 1024
+    scale = math.sqrt(total_pixels / (ratio_w * ratio_h))
+    width = max(multiple, int(round(ratio_w * scale / multiple)) * multiple)
+    height = max(multiple, int(round(ratio_h * scale / multiple)) * multiple)
+    return width, height
+
+
+def _resize_and_pad_image(images, width, height, padding_color="white",
+                          interpolation="area"):
+    """Fit an H3 IMAGE batch inside width x height, then pad the leftover.
+
+    Resize And Pad Image semantics: the aspect ratio is kept, the fitted image
+    is centred and the rest is filled with the padding colour.
+    """
+    import torch.nn.functional as F
+
+    width, height = int(width), int(height)
+    if width <= 0 or height <= 0:
+        raise ValueError("Resize And Pad Image needs a positive target size")
+    if images.ndim != 4:
+        raise ValueError("Resize And Pad Image needs an IMAGE batch")
+    source_h, source_w = int(images.shape[1]), int(images.shape[2])
+    scale = min(width / float(source_w), height / float(source_h))
+    fit_w = max(1, min(width, int(round(source_w * scale))))
+    fit_h = max(1, min(height, int(round(source_h * scale))))
+    pixels = images[..., :3]
+    mode = str(interpolation or "area").strip().lower()
+    if mode not in ("area", "bilinear", "bicubic", "nearest", "nearest-exact"):
+        mode = "area"
+    if (fit_w, fit_h) != (source_w, source_h):
+        pixels = F.interpolate(
+            pixels.movedim(-1, 1), size=(fit_h, fit_w), mode=mode,
+        ).movedim(1, -1)
+    pad_top = (height - fit_h) // 2
+    pad_bottom = height - fit_h - pad_top
+    pad_left = (width - fit_w) // 2
+    pad_right = width - fit_w - pad_left
+    if any((pad_top, pad_bottom, pad_left, pad_right)):
+        fill = {"white": 1.0, "black": 0.0, "gray": 0.5, "grey": 0.5}.get(
+            str(padding_color or "white").strip().lower(), 1.0,
+        )
+        pixels = F.pad(
+            pixels.movedim(-1, 1),
+            (pad_left, pad_right, pad_top, pad_bottom),
+            mode="constant", value=fill,
+        ).movedim(1, -1)
+    return pixels.clamp(0.0, 1.0)
+
+
+def _h3_image_dlss_settings(settings=None):
+    """The image graph's DLSS5 group, with its fixed values taking precedence."""
+    merged = dict(settings if isinstance(settings, dict) else {})
+    merged.update(H3_IMAGE_DLSS_SETTINGS)
+    return merged
+
+
+#: One note per session, so a machine that cannot run DLSS 5 (macOS, Linux or
+#: any build without the NVIDIA D3D12 runtime) explains the missing pass once
+#: instead of repeating it for every reference, storyboard and shot.
+_DLSS5_HINT_SHOWN = False
+
+
+def _dlss5_unavailable(runtime_dir=""):
+    """Why the DLSS5 pass cannot run here, or "" when it can.
+
+    The image graph always ends in a 1x (DLAA) pass and the shot polish renders
+    through a DLSS5 size selection, but both drive NVIDIA's D3D12 runtime
+    through the optional ``dlss5`` package. Either the package or the runtime
+    can be absent, and every frame is still usable without the pass.
+    ``runtime_dir`` is the folder the pass itself would use: the image graph
+    always asks for the default runtime, the shot polish honours the Models
+    tab's custom one.
+    """
+    if not DLSS5_AVAILABLE:
+        return (
+            "the optional dlss5 package is not installed beside this node pack"
+        )
+    try:
+        from .dlss5 import find_runtime
+
+        find_runtime(str(runtime_dir or "").strip() or None)
+    except Exception as error:  # the runtime itself is a separate download
+        return str(error) or "the DLSS 5 runtime was not found"
+    return ""
+
+
+def _note_dlss5_unavailable(reason):
+    """Say once per session why DLSS5 is skipped, shared by every render path."""
+    global _DLSS5_HINT_SHOWN
+    if _DLSS5_HINT_SHOWN:
+        return
+    _DLSS5_HINT_SHOWN = True
+    print(
+        "[FilmAuteurStudio] DLSS5 is unavailable (%s); stills and shot polish "
+        "keep their pre-DLSS frames without the neural-rendering pass. This "
+        "note prints once per session." % reason
+    )
+
+
+def _dlss5_enhance_still(images, settings=None):
+    """The image graph's closing 1x DLAA pass, skipped when DLSS 5 is missing.
+
+    Every reference, storyboard keyframe and location still comes through here,
+    so a missing package or runtime must not fail the render: the frame is
+    returned as Resize And Pad left it and the reason is printed once.
+    """
+    reason = _dlss5_unavailable(
+        _h3_image_dlss_settings(settings).get("runtime_dir")
+    )
+    if reason:
+        _note_dlss5_unavailable(reason)
+        return images
+    return _dlss5_enhance_images(images, settings)
+
+
+def _dlss5_enhance_images(images, settings=None):
+    """DLSS5 Enhance Images on its own: no H3 upscale, diffusion or face pass.
+
+    The H3 image graph goes straight from Resize And Pad Image to a 1x DLAA
+    pass, so this mirrors only that node's session loop.
+    """
+    import torch
+
+    from .dlss5 import DlssOptions, DlssSession, find_runtime
+    from .dlss5.imaging import fit_frame, rgba_to_tensor, tensor_to_rgba
+    from .dlss5.motion import TemporalGuide
+    from .dlss_nodes.common import confirm_feature_18
+    from .nodes_film import dlss_upscaling_mode
+
+    values = _h3_image_dlss_settings(settings)
+    layout = find_runtime(str(values.get("runtime_dir") or "").strip() or None)
+    count, height, width, channels = images.shape
+    keep_alpha = channels == 4
+    options = DlssOptions.create(
+        upscaling_mode=dlss_upscaling_mode(1.0),
+        nr_preset=str(values["nr_preset"]),
+        nr_style=str(values["nr_style"]),
+        nr_intensity=float(values["nr_intensity"]),
+        local_tone_strength=float(values["local_tone_strength"]),
+        local_structure_strength=float(values["local_structure_strength"]),
+        skin_structure_strength=float(values["skin_structure_strength"]),
+        automatic_mask=bool(values["automatic_mask"]),
+        dlss_model_preset=str(values["dlss_model_preset"]),
+        motion_mode=str(values["motion"]),
+        scene_change_threshold=float(values["scene_change_threshold"]),
+        warmup_frames=int(values["warmup_frames"]),
+    )
+    with DlssSession(
+        layout, options,
+        input_width=width, input_height=height, frame_count=count,
+    ) as session:
+        guide = TemporalGuide(
+            session.render_width,
+            session.render_height,
+            flow_width=options.flow_width,
+            scene_change_threshold=options.scene_change_threshold,
+            enabled=options.wants_motion(count),
+        )
+        result = torch.empty(
+            (count, session.output_height, session.output_width,
+             4 if keep_alpha else 3),
+            dtype=torch.float32,
+            device=images.device,
+        )
+        for index in range(count):
+            rgba = fit_frame(
+                tensor_to_rgba(images[index]),
+                session.render_width,
+                session.render_height,
+            )
+            motion_data = guide.process(rgba)
+            enhanced, _pts = session.submit(
+                index=index,
+                rgba=rgba,
+                motion=motion_data.motion,
+                reset=motion_data.reset,
+                pts=index,
+            )
+            result[index] = rgba_to_tensor(
+                enhanced, keep_alpha=keep_alpha,
+            ).to(images.device)
+    confirm_feature_18(session, bool(values["verify_neural_rendering"]))
+    print(
+        "[FilmAuteurStudio] H3 image DLSS5: %d frame(s) at %dx%d (%s)"
+        % (result.shape[0], int(result.shape[2]), int(result.shape[1]),
+           dlss_upscaling_mode(1.0))
+    )
+    return result
+
+
+def _random_h3_image_seed():
+    """A fresh 64-bit seed for one H3 Image still (the graph randomizes)."""
+    return secrets.randbits(64)
+
+
+def _h3_image_still_digest(base, seed):
+    """The cache key of one H3 Image still: its settings base plus its seed."""
+    return _hash_text("%s|seed=%d" % (base, int(seed)))
+
+
+def _saved_seed(asset, key):
+    """A seed saved with an asset, or None when it has none."""
+    if not isinstance(asset, dict):
+        return None
+    try:
+        seed = int(asset.get(key))
+    except (TypeError, ValueError):
+        return None
+    return seed if seed >= 0 else None
+
+
+def _shot_seed_offset(shot_id):
+    """A stable per-shot offset, so two shots can never share a derived seed.
+
+    A storyboard seed used to come from the shot's index alone. Two shots in
+    the same section can share both their index and their section text (a
+    missing index reads as 0), and would have been handed identical keyframes.
+    The shot id is unique, so it is what tells them apart.
+    """
+    return int(_hash_text("storyboard-seed|%s" % (str(shot_id or ""))), 16)
+
+
+def _reference_pass_seed(*, cached, key, regenerate, derived):
+    """The seed of one cached reference pass.
+
+    An ordinary run reuses the seed saved with the asset, so the pass keeps its
+    digest and its file; an asset saved before the seed was recorded falls back
+    to the seed derived from the node seed and the attempt counter. An explicit
+    regenerate always draws a new random seed, so the ↻ button can never
+    reproduce the image already on screen, whatever the workflow seed or the
+    attempt counter says. The caller saves the returned seed with the asset.
+    """
+    saved = _saved_seed(cached, key)
+    if not regenerate:
+        return derived if saved is None else saved
+    seed = secrets.randbits(63)
+    if seed == saved:
+        seed = (seed + 1) % (1 << 63)
+    return seed
+
+
+_SHEET_PROFILE_COLUMNS = 256
+_SHEET_PROFILE_ROWS = 96
+
+
+def _sheet_profile(plane, rows, columns):
+    """Block-average a height x width plane down to about rows x columns."""
+    import numpy as np
+    height, width = plane.shape
+    block_h = max(1, int(height) // max(1, min(int(rows), int(height))))
+    block_w = max(1, int(width) // max(1, min(int(columns), int(width))))
+    rows = int(height) // block_h
+    columns = int(width) // block_w
+    cropped = plane[:rows * block_h, :columns * block_w]
+    return cropped.reshape(rows, block_h, columns, block_w).mean(axis=(1, 3))
+
+
+def _column_runs(active, merge_gap):
+    """Index the runs of True in a mask, merging gaps no wider than merge_gap."""
+    runs = []
+    start = None
+    for index, flag in enumerate(active):
+        if flag and start is None:
+            start = index
+        elif not flag and start is not None:
+            runs.append([start, index - 1])
+            start = None
+    if start is not None:
+        runs.append([start, len(active) - 1])
+    merged = []
+    for first, last in runs:
+        if merged and first - merged[-1][1] - 1 <= merge_gap:
+            merged[-1][1] = last
+        else:
+            merged.append([first, last])
+    return merged
+
+
+#: How wide a window of columns finds the backdrop a bar sits on, as a fraction
+#: of the frame width. Wider than a few bars together, narrower than a panel.
+_SHEET_BAR_WINDOW = 0.13
+#: A bar is a thin line: anything wider than this fraction of the width is part
+#: of a view, not a divider.
+_SHEET_BAR_WIDTH_MAX = 0.025
+#: How far a bar has to stand above the other columns, as a fraction of the
+#: strongest line in the frame, to count as a divider.
+_SHEET_BAR_CONTRAST = 0.35
+#: The strongest line must stand at least this far from the backdrop before the
+#: frame is measured at all; below it the frame is flat, or only grain.
+_SHEET_BAR_MIN_CONTRAST = 0.06
+
+
+def _local_median(values, window):
+    """The median of a window around every entry, with the ends clamped."""
+    import numpy as np
+    half = max(1, int(window) // 2)
+    count = int(values.shape[0])
+    out = np.empty(count, dtype=np.float32)
+    for index in range(count):
+        low = max(0, index - half)
+        high = min(count, index + half + 1)
+        out[index] = np.median(values[low:high])
+    return out
+
+
+def _sheet_bar_runs(profile):
+    """The vertical bars that divide the sheet, as runs of columns.
+
+    A bar is the one element the layout draws the same way in every sheet: it
+    reaches the top and bottom edges with a colour of its own, while a body
+    stands on the backdrop and leaves the backdrop showing at the edges. The top
+    and bottom rows are each compared with the median of the columns around
+    them, so a gradient or a vignette across the backdrop, a shadowed bar and a
+    dark garment all read the same.
+    """
+    import numpy as np
+    columns = int(profile.shape[1])
+    if columns < 32 or profile.shape[0] < 2:
+        return []
+    top = profile[0]
+    bottom = profile[-1]
+    window = max(3, int(round(columns * _SHEET_BAR_WINDOW)) | 1)
+    top_backdrop = _local_median(top, window)
+    bottom_backdrop = _local_median(bottom, window)
+    # A line that reaches both edges with a colour of its own. A body stands on
+    # the backdrop, so at least one edge shows the backdrop behind it.
+    line = np.minimum(
+        np.abs(top - top_backdrop), np.abs(bottom - bottom_backdrop),
+    )
+    strength = float(np.percentile(line, 99.5))
+    wobble = float(np.median(line))
+    if strength <= max(_SHEET_BAR_MIN_CONTRAST, 6.0 * wobble):
+        return []            # a flat or noise-only frame: no line to measure
+    bars = line >= _SHEET_BAR_CONTRAST * strength
+    widest = max(2, int(round(columns * _SHEET_BAR_WIDTH_MAX)))
+    # Anti-aliasing can leave a bar two or three columns wide with a hole at its
+    # middle; a gap of one column is the same bar.
+    return [
+        run for run in _column_runs(bars, 1)
+        if run[1] - run[0] + 1 <= widest
+    ]
+
+
+def _sheet_panel_count(images):
+    """How many panels a generated character sheet actually contains.
+
+    The sheet is divided by full-height vertical bars, so the count is the bars
+    plus one. That is the only part of the layout the model draws the same way
+    every time: bodies are shaded however the render likes, and a body used to
+    be measured by how much its columns varied from top to bottom, which read a
+    flat garment as an empty column (one panel counted twice) and a shaded bar
+    as a body (two panels counted once). Bars do not care how a figure is lit.
+
+    Returns the count, or None when no bar can be measured, so an unmeasurable
+    still is kept instead of being rendered again.
+    """
+    import numpy as np
+    # A real still is 7392x3168; a strided view is all this needs, so the
+    # profile never materializes a full float copy of the frame.
+    probe = images
+    shape = getattr(images, "shape", None)
+    if shape is not None and len(shape) == 4 and shape[-1] in (1, 3, 4):
+        step_h = max(1, int(shape[1]) // (_SHEET_PROFILE_ROWS * 4))
+        step_w = max(1, int(shape[2]) // (_SHEET_PROFILE_COLUMNS * 4))
+        if step_h > 1 or step_w > 1:
+            try:
+                probe = images[:1, ::step_h, ::step_w]
+            except Exception:
+                probe = images
+    try:
+        array = _first_image_array(probe)
+    except Exception:
+        return None
+    height, width = int(array.shape[0]), int(array.shape[1])
+    if width < 64 or height < 16:
+        return None
+    grey = np.asarray(array.mean(axis=2), dtype=np.float32)
+    profile = _sheet_profile(grey, _SHEET_PROFILE_ROWS, _SHEET_PROFILE_COLUMNS)
+    if not np.all(np.isfinite(profile)):
+        return None
+    bars = _sheet_bar_runs(profile)
+    if not bars:
+        return None
+    return len(bars) + 1
+
+
+def _h3_image_digest(*, cached, force, prompt, settings_signature, project_path,
+                     extra="", legacy_signatures=()):
+    """Cache key for one H3 Image still, plus the seed that produced it.
+
+    A still that is actually rendered always gets a fresh random seed (the
+    image graph's RandomNoise is set to randomize). The seed is recorded with
+    the asset and folded into the key, so an unchanged still is reused with the
+    exact seed it was generated from while a changed or forced still draws a
+    new one.
+
+    ``legacy_signatures`` are the signatures earlier key versions used. A saved
+    still that reproduces one of them is reused under its saved base, seed and
+    digest: nothing is rendered again and nothing is re-keyed, so only a newly
+    rendered still carries the current key.
+    """
+    def base_for(signature):
+        return _hash_text("|".join((
+            str(prompt), H3_IMAGE_PIPELINE_SIGNATURE, str(signature),
+            _hash_text(project_path), str(extra),
+        )))
+
+    base = base_for(settings_signature)
+    bases = [base] + [base_for(signature) for signature in legacy_signatures]
+    seed = None
+    if not force and isinstance(cached, dict):
+        saved_base = cached.get("h3_image_base")
+        if saved_base in bases and _asset_exists(cached):
+            try:
+                seed = int(cached.get("h3_image_seed"))
+            except (TypeError, ValueError):
+                seed = None
+            if seed is not None and seed >= 0:
+                base = saved_base
+    if seed is None or seed < 0:
+        seed = _random_h3_image_seed()
+    return _h3_image_still_digest(base, seed), seed, base
+
+
+#: Input names an installed MiniMax H3 Image Conditioning node may use for a
+#: per-reference weight or denoise. The node's own schema decides which, if
+#: any, is passed; a build without one keeps its default behaviour.
+_H3_IMAGE_REFERENCE_WEIGHT_INPUTS = (
+    "reference_weight", "ref_weight", "reference_strength",
+    "image_reference_weight", "ref_image_weight", "reference_denoise",
+)
+_H3_IMAGE_REFERENCE_WEIGHT_WARNED = False
+
+
+def _h3_image_reference_weight_input(node):
+    """The installed conditioning node's reference-weight input name, or ""."""
+    declared = {}
+    try:
+        declared = node.INPUT_TYPES() or {}
+    except Exception:
+        declared = {}
+    for group in ("required", "optional"):
+        values = declared.get(group) if isinstance(declared, dict) else None
+        if isinstance(values, dict):
+            for name in values:
+                if name in _H3_IMAGE_REFERENCE_WEIGHT_INPUTS:
+                    return name
+    try:
+        parameters = inspect.signature(node.execute).parameters
+    except (TypeError, ValueError):
+        return ""
+    for name in parameters:
+        if name in _H3_IMAGE_REFERENCE_WEIGHT_INPUTS:
+            return name
+    return ""
+
+
+def _warn_h3_image_reference_weight():
+    global _H3_IMAGE_REFERENCE_WEIGHT_WARNED
+    if _H3_IMAGE_REFERENCE_WEIGHT_WARNED:
+        return
+    _H3_IMAGE_REFERENCE_WEIGHT_WARNED = True
+    print(
+        "[FilmAuteurStudio] the installed MiniMax H3 Image Conditioning node "
+        "has no reference weight, so h3_image_reference_weight is ignored"
+    )
+
+
+def _h3_image_reference_weight(settings):
+    """The configured reference weight, or None to leave the node's own default."""
+    try:
+        value = float((settings or {}).get("h3_image_reference_weight"))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0.0 else None
+
+
+def _run_h3_image_pass(*, model, clip, vae, prompt, refs=None, seed=H3_IMAGE_SEED,
+                       settings=None, aspect_ratio=H3_IMAGE_ASPECT,
+                       reference_weight=None, size=None, dlss=True):
+    """Render one still with MiniMax H3 Image, following the image graph.
+
+    Resolution Fix -> MiniMax H3 Image Conditioning -> BasicScheduler (simple,
+    6 steps) -> SamplerCustomAdvanced (BasicGuider + RandomNoise + SamplerLCM)
+    -> image VAE decode -> Resize And Pad Image -> DLSS5 Enhance Images at 1x
+    (DLAA / native). The H3 upscaler, tile diffusion and face detailer are not
+    part of this path. The reference pictures, when given, are the conditioning
+    node's <Picture n> slots in order. ``reference_weight`` is passed to that
+    node only when the installed build declares such an input, and is otherwise
+    ignored, so the node's own default stays in charge. The closing DLSS5 pass
+    is skipped when the optional package or its runtime is missing, and is
+    skipped outright when ``dlss`` is false: a storyboard panel gets its own
+    passes after the sheet is composed, so the still leaves here as it is.
+    """
+    from comfy_extras.nodes_advanced_samplers import SamplerLCM
+    from comfy_extras.nodes_custom_sampler import (
+        BasicGuider,
+        BasicScheduler,
+        RandomNoise,
+        SamplerCustomAdvanced,
+    )
+    from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
+
+    if size is None:
+        width, height = _resolution_fix_size(aspect_ratio, H3_IMAGE_MEGAPIXELS)
+        # Resize And Pad keeps the pixel budget of the fixed 21:9 target, so a
+        # project in another aspect gets that aspect instead of white bars.
+        final_width, final_height = _resolution_fix_size(
+            aspect_ratio, H3_IMAGE_FINAL_MEGAPIXELS,
+        )
+    else:
+        # A storyboard panel is cut at fixed pixel boundaries, so its size
+        # is exact instead of a megapixel budget.
+        width, height = int(size[0]), int(size[1])
+        final_width, final_height = width, height
+    pictures = None
+    if refs is not None and int(getattr(refs, "shape", (0,))[0]) > 0:
+        # A reel with many references can exhaust the vision-token mask; the
+        # same token guard the video image pass uses applies here.
+        refs = _downscale_reference_batch(refs, _reference_token_short_edge(refs))
+        pictures = {
+            "image_%d" % (index + 1): refs[index:index + 1]
+            for index in range(int(refs.shape[0]))
+        }
+    kwargs = {
+        "clip": clip, "prompt": prompt, "width": width, "height": height,
+        "vae": vae, "images": pictures,
+    }
+    if pictures is not None and reference_weight is not None:
+        weight_input = _h3_image_reference_weight_input(
+            MiniMaxH3ImageConditioning,
+        )
+        if weight_input:
+            kwargs[weight_input] = float(reference_weight)
+        else:
+            _warn_h3_image_reference_weight()
+    positive, latent = MiniMaxH3ImageConditioning.execute(**kwargs).args
+    guider = BasicGuider.execute(model, positive).args[0]
+    sigmas = BasicScheduler.execute(
+        model, H3_IMAGE_SCHEDULER, H3_IMAGE_STEPS, H3_IMAGE_DENOISE,
+    ).args[0]
+    noise = RandomNoise.execute(int(seed) % (1 << 64)).args[0]
+    sampler = SamplerLCM.execute(
+        H3_IMAGE_S_NOISE, H3_IMAGE_S_NOISE_END, H3_IMAGE_NOISE_CLIP_STD,
+    ).args[0]
+    sampled = SamplerCustomAdvanced.execute(
+        noise, guider, sampler, sigmas, latent,
+    ).args[0]
+    pixels = _decode_video_latent(vae, sampled["samples"])
+    images = _resize_and_pad_image(
+        pixels, final_width, final_height,
+        H3_IMAGE_PADDING_COLOR, H3_IMAGE_INTERPOLATION,
+    )
+    print(
+        "[FilmAuteurStudio] H3 image: %s %dx%d -> %dx%d "
+        "(%d step %s, seed %d)"
+        % (aspect_ratio, width, height, final_width, final_height,
+           H3_IMAGE_STEPS, H3_IMAGE_SCHEDULER, int(seed))
+    )
+    if not dlss:
+        # A panel gets its own 1.5x pass afterwards, so the still leaves
+        # here exactly as Resize And Pad left it.
+        return images
+    return _dlss5_enhance_still(images, settings)
+
+
+def _run_video_pass(*, model, clip, vae, audio_vae, prompt, mode, refs,
+                    seed, steps, sampler_name, scheduler, aspect_ratio, megapixels,
+                    ref_image_size="mixed", ref_alpha="white", keyframes=None):
+    from .nodes_film import H3FilmEngine
+    # A keyframe-only pass has no reference images attached. Strip the
+    # reference-only prompt sections so H3 does not chase <Picture N> labels
+    # that were deliberately not injected into this video pass.
+    if keyframes is not None and refs is None:
+        try:
+            from .nodes_film import _text_only_prompt
+        except ImportError:
+            _text_only_prompt = None
+        if _text_only_prompt is not None:
+            try:
+                prompt = _text_only_prompt(prompt)
+            except Exception:
+                pass
+    ref_alpha = _safe_reference_alpha(ref_alpha)
+    ref_token_short_edge = _reference_token_short_edge(refs)
+    result = H3FilmEngine.execute(
+        model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+        prompt=prompt,
+        aspect_ratio=aspect_ratio,
+        megapixels=megapixels,
+        length_seconds=LOCATION_REFERENCE_SECONDS,
+        seed=int(seed),
+        steps=int(steps),
+        sampler_name=sampler_name,
+        scheduler=scheduler,
+        denoise=1.0,
+        window_frames=124,
+        overlap_frames=39,
+        window_frames_mode="automatic",
+        sliding_windows=True,
+        output_mode="video",
+        mode=mode,
+        keyframes=keyframes,
+        ref_image_size=ref_image_size,
+        ref_alpha=ref_alpha,
+        ref_token_short_edge=ref_token_short_edge,
+        ref_image_batch=refs,
+        ref_videos=None,
+        ref_video_audios=None,
+        ref_audios=None,
+        story_beats="",
+        shot_lengths=None,
+        cross_shot_context=False,
+        enforce_cuts=False,
+        audio_drive=False,
+    )
+    sampled = result.args[1]
+    if not sampled:
+        raise RuntimeError("[FilmAuteurStudio] the H3 video pass returned no latent")
+    latent = sampled[0]["samples"].tensors[0]
+    return _decode_video_latent(vae, latent)
+
+
+def _require_generation_inputs(model, clip, vae, audio_vae):
+    missing = [
+        name for name, value in (
+            ("image_model", model), ("clip", clip),
+            ("video_vae", vae), ("audio_vae", audio_vae),
+        ) if value is None
+    ]
+    if missing:
+        raise ValueError(
+            "reference/storyboard generation needs " + ", ".join(missing)
+            + " connected to the node"
+        )
+
+
+def _reference_hash(assets, keys=("character_list", "prop_list")):
+    parts = []
+    for key in keys:
+        for asset in assets.get(key, []):
+            if isinstance(asset, dict) and _asset_exists(asset):
+                parts.append("%s:%s" % (asset.get("name"), asset.get("hash")))
+    return _hash_text("|".join(parts))
+
+
+def _pass_signature(seed, steps, sampler_name, scheduler, aspect_ratio, megapixels):
+    """Everything that changes the pixels of one cached H3 pass."""
+    return "%s|%s|%s|%s|%s|%s" % (
+        int(seed), int(steps), sampler_name, scheduler, aspect_ratio, megapixels,
+    )
+
+
+#: Seeds and their control mode move on their own: ComfyUI's control widget
+#: rewrites the seed after every queue. A different seed changes what a fresh
+#: pass would draw, but never what an already saved file is, so these stay out
+#: of every reuse key and a stopped run still resumes.
+_VOLATILE_POLISH_KEYS = ("upscale_seed", "upscale_control_after_generate")
+
+_POLISH_SETTING_KEYS = (
+    "upscale_seed", "upscale_control_after_generate", "upscale_steps",
+    "upscale_sampler_name", "upscale_scheduler", "upscale_denoise",
+    "tile_width", "tile_height", "tile_padding", "diffusion_mix",
+    "edge_protect", "detail_retention", "latent_noise_offset", "redraw_only",
+    "align_to_source", "locks_follow_denoise", "same_face", "face_denoise",
+    "face_padding", "face_size", "face_detector", "face_detector_model",
+    "face_confidence", "manual_face_boxes", "sam3_prompt", "reference_strength",
+    "reference_pose_match", "reference_flow_align", "face_structure_lock",
+    "face_chroma_lock", "face_seamless_blend", "frontal_only_threshold",
+    "face_detect_stride", "nr_preset", "nr_style", "nr_intensity",
+    "local_tone_strength", "local_structure_strength", "skin_structure_strength",
+    "automatic_mask", "dlss_model_preset", "motion", "scene_change_threshold",
+    "warmup_frames", "runtime_dir", "verify_neural_rendering",
+)
+
+_COLOR_SETTING_KEYS = (
+    "enable_color_correction", "enable_lut_processing", "enable_enhancements",
+    "enable_blur_effects", "enable_stylistic_effects", "tone_lock", "chroma_lock",
+    "hdr_intensity", "shadow_intensity", "highlight_intensity", "gamma",
+    "brightness", "contrast", "saturation", "enhance_color", "lut_name",
+    "lut_strength", "lut_log_process", "sharpness", "edge_enhance_strength",
+    "detail_enhance_strength", "blur_radius", "gaussian_blur_radius",
+    "radial_blur_strength", "radial_blur_center_x", "radial_blur_center_y",
+    "radial_blur_focus_spread", "radial_blur_steps", "chromatic_aberration_r_x",
+    "chromatic_aberration_r_y", "chromatic_aberration_b_x",
+    "chromatic_aberration_b_y", "chromatic_blur_amount",
+    "simple_film_grain_intensity", "simple_film_grain_monochrome",
+    "scanline_intensity", "vignette_intensity", "vignette_center_x",
+    "vignette_center_y", "soft_light_opacity", "soft_light_blur_radius",
+)
+
+# Reference stills get a fixed grade: every Color FX group except Blur Effects
+# and Stylistic Effects, with the node's default values. The two excluded
+# groups stay off, so changing the shot grade cannot make the next reference
+# silently different. Storyboard panels take no Color FX pass: their grade is
+# the sheet's own.
+_GENERATED_IMAGE_COLOR_SETTINGS = {
+    "enable_color_correction": True,
+    "enable_lut_processing": True,
+    "enable_enhancements": True,
+    "enable_blur_effects": False,
+    "enable_stylistic_effects": False,
+    "tone_lock": 1.0,
+    "chroma_lock": 1.0,
+    "hdr_intensity": 2.5,
+    "shadow_intensity": 0.10,
+    "highlight_intensity": 0.20,
+    "gamma": 1.00,
+    "brightness": 0.90,
+    "contrast": 1.00,
+    "saturation": 0.90,
+    "enhance_color": 1.00,
+    "lut_name": "None",
+    "lut_strength": 0.5,
+    "lut_log_process": True,
+    "sharpness": 3.0,
+    "edge_enhance_strength": 0.10,
+    "detail_enhance_strength": 0.20,
+    "blur_radius": 0,
+    "gaussian_blur_radius": 0.5,
+    "radial_blur_strength": 32.0,
+    "radial_blur_center_x": 0.50,
+    "radial_blur_center_y": 0.50,
+    "radial_blur_focus_spread": 3.0,
+    "radial_blur_steps": 10,
+    "chromatic_aberration_r_x": 2.0,
+    "chromatic_aberration_r_y": 0.0,
+    "chromatic_aberration_b_x": -2.0,
+    "chromatic_aberration_b_y": 0.0,
+    "chromatic_blur_amount": 1.0,
+    "simple_film_grain_intensity": 0.02,
+    "simple_film_grain_monochrome": True,
+    "scanline_intensity": 0.0,
+    "vignette_intensity": 0.40,
+    "vignette_center_x": 0.50,
+    "vignette_center_y": 0.50,
+    "soft_light_opacity": 0.30,
+    "soft_light_blur_radius": 10.0,
+}
+_GENERATED_IMAGE_COLOR_SIGNATURE = "generated-colorfx-v1"
+
+
+def _generated_image_settings(settings):
+    """Settings for reference/storyboard polish; references take the fixed grade."""
+    merged = dict(settings if isinstance(settings, dict) else {})
+    merged.update(_GENERATED_IMAGE_COLOR_SETTINGS)
+    return merged
+
+
+def _polish_signature(settings, volatile=False):
+    """The reference-image upscale/DLSS/face settings, for cache invalidation.
+
+    The volatile seed keys are left out: a seed that moved on its own must not
+    throw away a file the earlier run already finished. ``volatile`` rebuilds
+    the signature stills were keyed with before the key version marker, which
+    did include them, so those saved stills can still be matched.
+    """
+    settings = settings if isinstance(settings, dict) else {}
+    values = [
+        ("upscale_megapixels", REFERENCE_UPSCALE_MEGAPIXELS),
+        ("dlss_scale", REFERENCE_DLSS_SCALE),
+        ("generated_image_color", _GENERATED_IMAGE_COLOR_SIGNATURE),
+    ]
+    values.extend(
+        (key, settings.get(key))
+        for key in _POLISH_SETTING_KEYS
+        if volatile or key not in _VOLATILE_POLISH_KEYS
+    )
+    return "|".join("%s=%s" % (key, value) for key, value in values)
+
+
+def _dlss_mode_for_scale(scale):
+    """The DLSS 5 size selection closest to a fixed upscale factor (the polish chain's 1.5x)."""
+    return dlss_size_label(
+        scale, list(DLSS_UPSCALING_LABELS) or [H3_IMAGE_UPSCALING_MODE],
+    )
+
+
+def _upscale_images(images, positive, model, vae, settings, *,
+                    scale_megapixels, dlss_mode, latent=None, denoise=None,
+                    enable_dlss5=True, enable_face_detailer=True,
+                    enable_colorfx=False, reference_face=None, face_mask=None,
+                    upscale_model=None, label="image", upscale_mode=None,
+                    apply_upscale_mode=False):
+    """Run an image batch through the H3 Upscale, face, DLSS and Color FX stages.
+
+    The shot renderer and the still generators share this so the settings have
+    one implementation. References use the fixed still grade, storyboard
+    panels take no Color FX pass, and shots use the node's Color FX switches.
+    """
+    from .nodes_film import H3UpscaleEngine
+    settings = settings if isinstance(settings, dict) else {}
+    if enable_dlss5:
+        # The chain normally renders through a DLSS5 size selection. Without
+        # the package or its runtime the upscaled frame is kept as it is,
+        # instead of failing the shot, and the reason is said once.
+        reason = _dlss5_unavailable(settings.get("runtime_dir"))
+        if reason:
+            _note_dlss5_unavailable(reason)
+            enable_dlss5 = False
+    color_values = {key: settings[key] for key in _COLOR_SETTING_KEYS if key in settings}
+    latent_model = str(settings.get("latent_upscale_model") or "None")
+    pixel_model = str(settings.get("pixel_upscale_model") or "None")
+    has_latent_model = latent_model.strip().casefold() not in ("", "none")
+    if apply_upscale_mode:
+        # The shot renderer follows the node's Upscale Mode widget.
+        mode = str(settings.get("upscale_mode") or "Latent").strip().lower()
+        if mode not in ("off", "latent", "pixel", "both"):
+            mode = "latent"
+    else:
+        # References and storyboards keep the chain they were built with: the
+        # latent resizer when one is set, the pixel pass otherwise. The shot
+        # upscale widget never redirects them.
+        mode = str(upscale_mode or "").strip().lower()
+        if mode not in ("off", "latent", "pixel", "both"):
+            # A reference or storyboard stills chain has no latent to resize,
+            # so it keeps the pixel pass it always ran unless a latent is
+            # handed over with a model to resize it.
+            mode = "latent" if (latent is not None and has_latent_model) else "pixel"
+    use_latent = latent is not None and has_latent_model and mode in ("latent", "both")
+    if mode in ("latent", "both") and not use_latent:
+        print(
+            "[FilmAuteurStudio] %s upscale: %s needs a latent upscale model; %s"
+            % (label, mode,
+               "running the pixel pass only" if mode == "both" else "skipping the upscale")
+        )
+        mode = "pixel" if mode == "both" else "off"
+    # The pixel upscale model is a shot setting; the reference and storyboard
+    # chains keep their own fixed pass.
+    pixel_model = pixel_model if apply_upscale_mode else "None"
+    # The dedicated upscale diffusion model is used only by the latent pass;
+    # every pixel pass samples the primary model.
+    upscale_pass_model = (
+        upscale_model if mode in ("latent", "both") and upscale_model is not None
+        else model
+    )
+
+    def run(engine_mode, engine_image, engine_latent=None, pixel_pass_model="None",
+            dlss=None, face=None, color=None):
+        result = H3UpscaleEngine().upscale(
+            model=upscale_pass_model if engine_mode == "latent" else model,
+            positive=positive,
+            vae=vae,
+            image=engine_image,
+            latent=engine_latent,
+            h3_upscale_mode=engine_mode,
+            upscale_model=pixel_pass_model,
+            latent_upscale_model=latent_model if engine_mode == "latent" else "None",
+            scale_to_megapixels=float(scale_megapixels),
+            tile_width=int(settings.get("tile_width", 8192) or 8192),
+            tile_height=int(settings.get("tile_height", 8192) or 8192),
+            tile_padding=int(settings.get("tile_padding", 32) or 0),
+            seam_fix_width=64,
+            seam_fix_denoise=1.0,
+            seam_fix_padding=16,
+            seed=int(settings.get("upscale_seed", 45) or 0),
+            steps=int(settings.get("upscale_steps", 4) or 4),
+            sampler_name=str(settings.get("upscale_sampler_name") or "euler"),
+            scheduler=str(settings.get("upscale_scheduler") or "simple"),
+            denoise=float(settings.get("upscale_denoise", 0.25) or 0.0) if denoise is None else float(denoise),
+            diffusion_mix=float(settings.get("diffusion_mix", 1.0) or 0.0),
+            edge_protect=float(settings.get("edge_protect", 0.85) or 0.0),
+            detail_retention=float(settings.get("detail_retention", 0.6) or 0.0),
+            latent_noise_offset=float(settings.get("latent_noise_offset", 0.0) or 0.0),
+            redraw_only=bool(settings.get("redraw_only", True)),
+            align_to_source=bool(settings.get("align_to_source", False)),
+            locks_follow_denoise=bool(settings.get("locks_follow_denoise", True)),
+            enable_refiner=False,
+            enable_dlss5=bool(enable_dlss5 if dlss is None else dlss),
+            upscaling_mode=str(dlss_mode or DLSS_UPSCALING_LABELS[0]),
+            nr_preset=str(settings.get("nr_preset") or "Default"),
+            nr_style=str(settings.get("nr_style") or "Default"),
+            nr_intensity=float(settings.get("nr_intensity", 2.0) or 0.0),
+            local_tone_strength=float(settings.get("local_tone_strength", 2.0) or 0.0),
+            local_structure_strength=float(settings.get("local_structure_strength", 2.0) or 0.0),
+            skin_structure_strength=float(settings.get("skin_structure_strength", 2.0) or 0.0),
+            automatic_mask=bool(settings.get("automatic_mask", True)),
+            dlss_model_preset=str(settings.get("dlss_model_preset") or "M"),
+            motion=str(settings.get("motion") or "auto"),
+            scene_change_threshold=float(settings.get("scene_change_threshold", 0.24) or 0.0),
+            warmup_frames=int(settings.get("warmup_frames", 0) or 0),
+            runtime_dir=str(settings.get("runtime_dir") or ""),
+            verify_neural_rendering=bool(settings.get("verify_neural_rendering", True)),
+            enable_face_detailer=bool(enable_face_detailer if face is None else face),
+            same_face=bool(settings.get("same_face", False)),
+            face_denoise=float(settings.get("face_denoise", 0.25) or 0.0),
+            face_padding=float(settings.get("face_padding", 0.25) or 0.0),
+            face_size=int(settings.get("face_size", 1024) or 512),
+            face_detector=str(settings.get("face_detector") or "sam3"),
+            face_detector_model=str(settings.get("face_detector_model") or "None"),
+            face_confidence=float(settings.get("face_confidence", 0.35) or 0.0),
+            manual_face_boxes=str(settings.get("manual_face_boxes") or ""),
+            sam3_prompt=str(settings.get("sam3_prompt") or "face"),
+            reference_strength=float(settings.get("reference_strength", 1.0) or 0.0),
+            reference_pose_match=bool(settings.get("reference_pose_match", True)),
+            reference_flow_align=bool(settings.get("reference_flow_align", True)),
+            face_structure_lock=float(settings.get("face_structure_lock", 0.8) or 0.0),
+            face_chroma_lock=float(settings.get("face_chroma_lock", 0.9) or 0.0),
+            face_seamless_blend=bool(settings.get("face_seamless_blend", True)),
+            frontal_only_threshold=float(settings.get("frontal_only_threshold", 0.75) or 0.0),
+            face_detect_stride=str(settings.get("face_detect_stride") or "auto"),
+            reference_face=reference_face,
+            face_mask=face_mask,
+            enable_colorfx=bool(enable_colorfx if color is None else color),
+            **color_values
+        )
+        polished = result[0] if isinstance(result, (tuple, list)) else result
+        if polished is None or int(polished.shape[0]) < 1:
+            raise RuntimeError("[FilmAuteurStudio] %s polish returned no image" % label)
+        return polished
+
+    if mode == "both":
+        # Both: the learned latent resize first, then a second pass with the
+        # pixel upscale, and only then the face, DLSS and Color FX stages.
+        latent_frames = run(
+            "latent", images, engine_latent=latent,
+            dlss=False, face=False, color=False,
+        )
+        pixel_frames = run(
+            "pixel", latent_frames, pixel_pass_model=pixel_model,
+            dlss=False, face=False, color=False,
+        )
+        polished = run("off", pixel_frames)
+    elif mode == "latent":
+        polished = run("latent", images, engine_latent=latent)
+    elif mode == "pixel":
+        polished = run("pixel", images, pixel_pass_model=pixel_model)
+    else:
+        polished = run("off", images)
+    print(
+        "[FilmAuteurStudio] %s polish: %d image(s) at %dx%d"
+        % (label, int(polished.shape[0]), int(polished.shape[2]), int(polished.shape[1]))
+    )
+    return polished
+
+
+def _polish_reference_image(images, positive, model, vae, settings):
+    """Upscale 1792x768 to 4928x2112, face-detail, then DLSS5 1.5x to 7392x3168."""
+    polish_settings = _generated_image_settings(settings)
+    return _upscale_images(
+        images, positive, model, vae, polish_settings,
+        scale_megapixels=REFERENCE_UPSCALE_MEGAPIXELS,
+        dlss_mode=_dlss_mode_for_scale(REFERENCE_DLSS_SCALE),
+        enable_dlss5=True,
+        enable_face_detailer=True,
+        enable_colorfx=True,
+        label="reference",
+    )
+
+
+def _polish_storyboard_image(images, positive, model, vae, settings,
+                             reference_face=None, clip=None, prompt=""):
+    """A storyboard's polish: DLSS5 at 1x, then the face detailer.
+
+    The storyboard is already generated at its full 10752x4608 size, so there
+    is no upscale stage: the frame is reduced to exactly 7392x3168, DLSS5 runs
+    at 1x (DLAA) on it, and the face detailer takes that DLSS frame as it is.
+    The shared polish (shots and references) runs the face detailer before
+    DLSS5, so the storyboard chain is two calls over the same settings. No
+    Color FX pass runs: a storyboard's grade is the film's own.
+
+    DLSS's tile diffusion samples the image model, so it needs conditioning,
+    which the storyboard's own prompt builds: a storyboard is its own render,
+    not a crop of another frame. The result is grade-locked back to the
+    7392x3168 frame the passes started from, so DLSS and the face detailer
+    cannot shift its grade.
+    """
+    images = _storyboard_final_frame(images)
+    if positive is None:
+        positive = _storyboard_panel_conditioning(clip, vae, prompt)
+    polish_settings = _generated_image_settings(settings)
+    dlss_mode = _dlss_mode_for_scale(STORYBOARD_DLSS_SCALE)
+    dlssed = _upscale_images(
+        images, positive, model, vae, polish_settings,
+        scale_megapixels=STORYBOARD_FINAL_MEGAPIXELS,
+        dlss_mode=dlss_mode,
+        enable_dlss5=True,
+        enable_face_detailer=False,
+        enable_colorfx=False,
+        upscale_mode="off",
+        label="storyboard dlss",
+    )
+    polished = _upscale_images(
+        dlssed, positive, model, vae, polish_settings,
+        scale_megapixels=STORYBOARD_FINAL_MEGAPIXELS,
+        dlss_mode=dlss_mode,
+        enable_dlss5=False,
+        enable_face_detailer=True,
+        enable_colorfx=False,
+        reference_face=reference_face,
+        upscale_mode="off",
+        label="storyboard face",
+    )
+    # DLSS5's size selection is a label, not a guarantee: its 1x entry can
+    # resolve to another size, so the polished frame is fitted to exactly the
+    # keyframe size before it is graded, saved or handed on as a reference.
+    polished = _storyboard_final_frame(polished)
+    # The frame the passes start from is the grade this keyframe has to keep:
+    # every pass above redrew it, so the result is locked back to it.
+    return _storyboard_grade_lock(polished, images)
+
+
+def _storyboard_panel_conditioning(clip, vae, prompt):
+    """Text conditioning for a panel's pixel upscale.
+
+    The panel is upscaled by the H3 upscale pass, whose tile diffusion samples
+    the image model and so needs the same conditioning shape the image pass
+    builds. A panel is its own render, so its own prompt is the text that
+    describes what the frame contains.
+
+    The node is called exactly the way the image pass calls it, ``images=None``
+    included, so the two cannot drift apart into a signature mismatch. A panel
+    upscale cannot sample without a conditioning, so a missing clip fails here
+    with a message that names the problem instead of sampling with None.
+    """
+    if clip is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] a storyboard's DLSS pass needs a CONDITIONING, "
+            "and none was supplied: the clip input is not connected, so the "
+            "conditioning the image model samples with cannot be built. Connect "
+            "the clip used for the still renders and run the storyboards again."
+        )
+    from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
+
+    from .nodes_film import aspect_megapixel_size
+
+    # The conditioning is asked for at the size the storyboard is polished to:
+    # 21:9 at 23.4 MP is exactly 7392x3168.
+    width, height = aspect_megapixel_size(
+        STORYBOARD_SHEET_ASPECT, STORYBOARD_FINAL_MEGAPIXELS,
+    )
+    positive, _latent = MiniMaxH3ImageConditioning.execute(
+        clip=clip, prompt=str(prompt or ""), width=width, height=height,
+        vae=vae, images=None,
+    ).args
+    if not positive:
+        raise RuntimeError(
+            "[FilmAuteurStudio] the H3 image conditioning node returned no "
+            "conditioning for a storyboard panel, so its upscale cannot sample. "
+            "The clip cannot encode this model's prompt."
+        )
+    return positive
+
+
+def _storyboard_polish_signature(settings, aspect_ratio, volatile=False):
+    """The storyboard size/DLSS/face/color settings, for cache invalidation."""
+    return "|".join((
+        "aspect_ratio=%s" % aspect_ratio,
+        "render=%dx%d" % (STORYBOARD_PANEL_WIDTH, STORYBOARD_PANEL_HEIGHT),
+        "final=%dx%d" % (STORYBOARD_FINAL_WIDTH, STORYBOARD_FINAL_HEIGHT),
+        "dlss_scale=%s" % STORYBOARD_DLSS_SCALE,
+        # A storyboard is generated full size, reduced, then DLSS -> face,
+        # which is not the shared chain's order, so the chain is part of its key.
+        "storyboard_chain=reduce-dlss-face",
+        _polish_signature(settings, volatile=volatile),
+    ))
+
+
+#: Storyboards are generated one at a time as full frames. Shots are read in
+#: batches only for the seed layout and the continuity chain, and nothing is
+#: composed: every storyboard is its own saved image.
+STORYBOARD_BATCH_SIZE = 36
+#: A storyboard is generated at exactly this size: the full resolution of the
+#: whole old 6x6 sheet, so one storyboard carries as much architecture as a
+#: sheet's cells did.
+STORYBOARD_PANEL_WIDTH = 10752
+STORYBOARD_PANEL_HEIGHT = 4608
+#: ...and is then reduced to exactly this size before DLSS5 at 1x and the face
+#: detailer, which is the size every storyboard keyframe is saved at.
+STORYBOARD_FINAL_WIDTH = 7392
+STORYBOARD_FINAL_HEIGHT = 3168
+STORYBOARD_SHEET_ASPECT = "21:9 (Ultrawide)"
+#: Panel re-renders allowed when a panel shows more faces than the people its
+#: own line names. One more draw recovers a cloned or extra person; further
+#: rounds only spent GPU time, because the prompt never changed between them.
+#: The last render is kept, so the guard can never stop a film from being
+#: storyboarded.
+STORYBOARD_FACE_ATTEMPTS = 1
+#: Version 6 renders every storyboard on its own at full resolution, reduces
+#: it to 7392x3168, polishes it there, draws it at its own camera beat and
+#: grades it with whole-frame statistics instead of a spatial match.
+STORYBOARD_SHEET_KEY_VERSION = 6
+
+STORYBOARD_PANEL_INTRO = (
+    "A single cinematic storyboard frame: one complete, full-frame 21:9 "
+    "widescreen picture. No border, no frame within the frame, no "
+    "letterboxing, no split screen, no grid and no second image inside it: "
+    "this picture is one shot and nothing else."
+)
+#: A storyboard is told who is in it, by name and by count. Every storyboard used to
+#: carry the whole character list as a style anchor, so the model drew the
+#: rest of the cast into shots that named none of it, and the face guard then
+#: rejected a cast no shot had asked for.
+STORYBOARD_PANEL_CAST_HEADER = "CAST IN THIS SHOT:"
+STORYBOARD_PANEL_CAST_RULE = (
+    "This frame shows exactly these people, once each, and nobody else: no "
+    "extra character, no background figures, no crowd. Each named person is "
+    "one figure, in one place, in one pose: never the same person walking and "
+    "again crouching, never two of them at two distances, never a second "
+    "version further back or further along the street, and never twins, "
+    "doubles, clones, reflections, portraits, posters, statues or background "
+    "copies of a named character."
+)
+#: Appended to a storyboard's prompt when the face guard caught a clone: the
+#: retry is told what the detector counted, so it is not asked to draw the
+#: same count again from the same words and the same seed family.
+STORYBOARD_PANEL_RETRY_RULE = (
+    "CORRECTION FOR THIS RENDER: the previous attempt at this frame showed %d "
+    "faces for the %d named person(s). Draw each named person exactly once, "
+    "as one figure in one place, and nobody else in the frame."
+)
+STORYBOARD_PANEL_ANONYMOUS_CAST = (
+    "No recurring character is in this shot: draw only the people its own "
+    "description names, and never a named character from the rest of the film."
+)
+#: A character entry is written for a four-panel sheet on a studio
+#: backdrop and a place entry for an empty, locked-off still. Their
+#: identity and material words belong in a storyboard; the picture they
+#: were written to render does not, so the prompt says so outright.
+STORYBOARD_PANEL_FRAME_RULE = (
+    "These cast and setting descriptions say who is in the frame and "
+    "what the place is made of; they are never this picture's pose, "
+    "background, lighting or camera. Draw the named people inside the "
+    "named place, in this storyboard's own camera and light, acting the "
+    "shot: never a character reference sheet, a turnaround or a row of "
+    "figures, never one figure centred on a plain studio backdrop, and "
+    "never an empty or locked-off set."
+)
+STORYBOARD_PANEL_SETTING_HEADER = "SETTING IN THIS SHOT:"
+STORYBOARD_PANEL_ANONYMOUS_SETTING = (
+    "No recurring location is named by this shot: draw the place its own "
+    "description names, with the film's consistent architecture and weather."
+)
+STORYBOARD_SHEET_REFERENCE_INTRO = (
+    "ATTACHED REFERENCE PICTURES (identity and place only, never the layout):"
+)
+STORYBOARD_SHEET_REFERENCE_GUARD = (
+    "Follow the attached pictures exactly for identity, wardrobe, prop and "
+    "place, with no redesign. They are references, never shots: never copy a "
+    "picture's own framing, borders, lettering, plain studio backdrop or "
+    "panel layout into the frame, and never draw a character reference "
+    "sheet, a turnaround, several views of one person or a row of figures. "
+    "A setting picture is this film's only version of that place: keep its "
+    "architecture, windows, doors, driveway, planting and materials "
+    "unchanged, and change only the camera and the people. A place picture "
+    "taken from an earlier storyboard has its people cropped away: use its "
+    "set and its light, never a figure from it, and never its framing -- the "
+    "camera has moved since that storyboard, so its sky, ground and planting "
+    "may not land in the same part of this frame they occupied there. A "
+    "place picture is a sample of materials and light, never a camera "
+    "position: its axis, its horizon, its distance and the size and screen "
+    "position of its roofline, doors, driveway and planting belong to the "
+    "storyboard it came from. Draw "
+    "each subject once, only when this shot's description names it, even when "
+    "its picture shows it from several angles."
+)
+#: The camera setups a batch walks through, one per storyboard. Two
+#: storyboards in one place must not look like the same setup twice: the place
+#: plate keeps the architecture, and these keep the camera moving, so a
+#: location is covered from different distances and different sides.
+#: Each beat is a setup, the three moves it makes off the storyboard before it
+#: (a change of side, of camera height and of distance), and the same three
+#: dimensions stated outright for the first storyboard in a place, which has no
+#: frame before it: "lower the camera" is a move, "put the camera low" is a
+#: camera, and the first storyboard gets the camera. The setup is only the
+#: frame's camera when the shot line writes none of its own; a line that writes
+#: a distance ("Wide shot") keeps that distance and has the beat move the
+#: height and the side, and a line that writes an angle ("Low angle") keeps
+#: that angle and has it move the distance and the side. A beat never
+#: contradicts the camera the script asked for, and every other dimension still
+#: moves, so nine lines that all read "Wide shot" are nine different cameras.
+STORYBOARD_CAMERA_BEATS = (
+    (
+        "an extreme wide establishing shot from far off, the whole set small "
+        "across the frame with a lot of sky above it and the action a figure "
+        "in the middle distance",
+        "stand off to the left end of the set rather than head-on to it",
+        "lower the camera and keep it level, a long way off, with a lot of "
+        "sky above the set",
+        "stand much further back, so the whole set is small in the frame",
+        (
+            "stand at the left end of the set, off its centre line and not "
+            "head-on to it",
+            "put the camera low and level, a long way off, with a lot of sky "
+            "above the set",
+            "work from a long way back, so the whole set is small in the frame",
+        ),
+    ),
+    (
+        "a medium shot from a high three-quarter angle at one end of the "
+        "space, looking down the set so its roofs stack up and the ground is "
+        "visible beyond the action",
+        "work from the right end of the space, on the other side of the "
+        "action",
+        "raise the camera high and come at the set from three-quarters, so "
+        "the roofs stack up and the ground shows beyond the action",
+        "come much closer, so the action fills the middle of the frame",
+        (
+            "stand at the right end of the space, off the action's centre line",
+            "put the camera high, looking down the set from three-quarters, "
+            "so the roofs stack up and the ground shows beyond the action",
+            "work from close in, so the action fills the middle of the frame",
+        ),
+    ),
+    (
+        "a low wide-angle shot from close to the ground across the action, "
+        "tilted up so the set rises and leans over it",
+        "work from the opposite side of the action",
+        "put the camera low to the ground and tilt it up, so the set rises "
+        "and leans over the action",
+        "move right in close to the action",
+        (
+            "stand across the action from the set's frontage, the action "
+            "between the camera and the set",
+            "place the camera low to the ground and tilt it up, so the set "
+            "rises and leans over the action",
+            "work from close to the action",
+        ),
+    ),
+    (
+        "a long-lens medium close shot from far back along the set's back "
+        "edge, the background compressed flat behind the action and the set "
+        "stacked up in layers",
+        "work from the far side of the space, along the far edge of the set",
+        "keep the camera level and square on, with a long lens, so the "
+        "background compresses flat behind the action",
+        "stay far back and use a longer lens",
+        (
+            "work from the set's back edge, so the set runs away from the "
+            "camera",
+            "set the camera level and square on, with a long lens, so the "
+            "background compresses flat behind the action",
+            "work from far back with a long lens",
+        ),
+    ),
+    (
+        "a steep overhead shot looking almost straight down on the action, "
+        "the ground filling the frame and the set cut off at its roofline",
+        "work from the far side of the action, above the set",
+        "put the camera high above the action, looking almost straight down "
+        "on it",
+        "go much higher and closer over the action",
+        (
+            "work from above the set's back edge, over the action",
+            "place the camera high above the action, looking almost straight "
+            "down on it",
+            "work from high and close over the action",
+        ),
+    ),
+    (
+        "an off-centre wide frame from a diagonal, the action pushed to one "
+        "edge of the picture and the set running away in strong perspective",
+        "put the action at one edge of the frame, the set running away to "
+        "the other",
+        "set the camera at waist height on a diagonal, so the action sits "
+        "off-centre and the set runs away in perspective",
+        "step back for a wider view of the set",
+        (
+            "place the action at one edge of the frame, with the set running "
+            "away to the other",
+            "set the camera at waist height on a diagonal, so the action sits "
+            "off-centre and the set runs away in perspective",
+            "work from a wide distance that takes in the whole set",
+        ),
+    ),
+    (
+        "a three-quarter shot from beyond the action, looking back past it at "
+        "the set",
+        "cross to the far side and look back past the action",
+        "set the camera beyond the action at shoulder height, looking back "
+        "past it at the set",
+        "come closer to the action from the far side",
+        (
+            "stand beyond the action, across it from the set, and look back "
+            "past it",
+            "set the camera beyond the action at shoulder height, looking "
+            "back past it at the set",
+            "work close to the action from beyond it",
+        ),
+    ),
+    (
+        "a very tight close shot on the action and the surface immediately "
+        "around it, the set lost behind the subject",
+        "reframe sideways so the action sits off-centre in the picture",
+        "put the camera at the height of the action itself, so the set is "
+        "lost behind it",
+        "come right in until the set is lost behind the subject",
+        (
+            "frame the action off-centre, with open space beside it in the "
+            "picture",
+            "set the camera at the height of the action itself, so the set is "
+            "lost behind it",
+            "work in tight until the set is lost behind the subject",
+        ),
+    ),
+    (
+        "a level profile shot from the side, the camera parallel to the "
+        "set, the action crossing the frame and the set flat behind it",
+        "stand side-on to the set, parallel to it",
+        "set the camera level and side-on to the set, parallel to it, at "
+        "the height of the action",
+        "pull back to a medium distance along the set",
+        (
+            "stand side-on to the set, on a line parallel to it",
+            "set the camera level and side-on to the set, at the height of "
+            "the action",
+            "work from a medium distance along the set",
+        ),
+    ),
+)
+
+STORYBOARD_PANEL_STATE_HEADER = "WHERE EVERYTHING STANDS AT THIS SHOT'S FIRST FRAME:"
+STORYBOARD_PANEL_STATE_RULE = (
+    "Stage this frame on exactly that arrangement: every person, prop and piece "
+    "of the set stands where these lines put them, in relation to each other, "
+    "and nothing in the picture contradicts them. This is the shot's first "
+    "frame, never its last."
+)
+STORYBOARD_PANEL_STATE_PREVIOUS = (
+    "- The shot before this one ended with: %s. This frame opens on exactly "
+    "that arrangement."
+)
+STORYBOARD_PANEL_STATE_START = "- At this shot's first frame: %s"
+#: The template for a shot that carries on in the place the shot before it
+#: ended in: the arrangement is inherited whole, and only the camera is new.
+#: This is what makes the previous last frame a placement reference and
+#: never a framing one.
+STORYBOARD_PANEL_STATE_INHERITED = (
+    "- At this shot's first frame, carrying the shot before this one's last "
+    "frame: %s. Every person, prop and piece of the set is exactly where "
+    "that shot left them; the camera is the only thing that has moved."
+)
+STORYBOARD_PANEL_STATE_JUMP_CARRIED = (
+    "- At this shot's first frame, carrying the shot before the jump's last "
+    "frame: %s. Every person, prop and piece of the set is where that shot "
+    "left them unless this shot changes it; the camera and the hour are this "
+    "scene's own."
+)
+
+#: The template the storyboards use when a place is reframed across a cut: the
+#: set, the cast, the wardrobe and the light are held exactly, and only the
+#: camera position, angle and focus may change. It is the same instruction a
+#: reference-driven reframe prompt gives, split into slots the storyboard can
+#: fill from its own shot, place and cast.
+STORYBOARD_PANEL_REFRAME_HEADER = (
+    "REFRAME ACROSS THE CUT (keep the exact place, cast and light; change only "
+    "the camera):"
+)
+STORYBOARD_PANEL_REFRAME_KEEP = (
+    "- Keep the exact architecture, materials, dressing, time of day, lighting "
+    "and grade of the storyboard before this one, and every cast member's face, "
+    "build, wardrobe, prop and object in hand exactly as that frame shows them."
+)
+STORYBOARD_PANEL_REFRAME_CHANGE = (
+    "- Change only the camera position, the camera angle and the focus: %s."
+)
+STORYBOARD_PANEL_REFRAME_POSITION = (
+    "- Name the new camera's place in the set's own terms -- beside a named "
+    "pillar, at a doorway, along a wall, past a corner -- say which feature "
+    "fills the near foreground and which way the set recedes behind it, and "
+    "put each subject where that vantage sees them: near or far, left or right, "
+    "profile or three-quarter. The position is a vantage on this place, never "
+    "a distance measured from the old frame."
+)
+STORYBOARD_PANEL_REFRAME_FOCUS = (
+    "- Let the nearest plane of the new setup fall into soft shallow focus "
+    "while the subject stays crisp, and keep the palette, the grade and the "
+    "wide aspect exactly as the storyboard before it has them."
+)
+STORYBOARD_PANEL_REFRAME_NEGATIVE = (
+    "- Do not repeat the previous storyboard's camera position, height, side or "
+    "angle, and do not copy its composition."
+)
+
+STORYBOARD_PANEL_CAMERA_HEADER = (
+    "CAMERA IN THIS STORYBOARD (a new setup, not the camera of any picture "
+    "attached):"
+)
+STORYBOARD_PANEL_CAMERA_SCRIPT_HEADER = (
+    "CAMERA IN THIS STORYBOARD (the shot's own camera wins, and it is not the "
+    "camera of any picture attached):"
+)
+STORYBOARD_PANEL_CAMERA_SCRIPT_RULE = (
+    "Change everything the script leaves free. A written distance fixes the "
+    "distance and nothing else: the height, the axis and the side still move. "
+    "A written angle fixes the angle and nothing else: the distance, the axis "
+    "and the side still move. The side of the space always moves. Never the "
+    "same setup twice, and never the framing of an attached place picture."
+)
+
+STORYBOARD_PANEL_CAMERA_RULE = (
+    "Change the camera from the storyboard before this one: a different "
+    "distance and a different angle, and never the framing of an attached "
+    "place picture. Push in, pull back, reframe, raise or lower the camera, or "
+    "move round to another side of the space, and stage the action for that "
+    "new setup."
+)
+#: Both camera forms end on the same prohibition: the place plate is the
+#: storyboard before this one, and a picture is copied more readily than a
+#: sentence is obeyed, so the frame is told by name what it must not repeat.
+STORYBOARD_PANEL_CAMERA_SHIFT_RULE = (
+    "This frame is not the storyboard before it: not its distance, not its "
+    "camera height, not its side of the space and not its axis. A different "
+    "camera is a different picture, not the last one regraded."
+)
+#: The camera is stated at the top of the prompt and again as its last line,
+#: so the style, cast and reference sections in between cannot bury it.
+STORYBOARD_PANEL_CAMERA_LOCK = (
+    "THE CAMERA IN THIS FRAME, said once more: %s. If the picture is "
+    "starting to look like the storyboard before it, the camera has not "
+    "moved far enough."
+)
+#: The first storyboard in a place has no storyboard there before it: there
+#: is no frame to move off and no predecessor to forbid by name, so its
+#: camera is stated outright. Only from the second storyboard in a place does
+#: the relative wording apply.
+STORYBOARD_PANEL_CAMERA_FIRST_RULE = (
+    "Set this camera outright and stage the action for it: its distance, its "
+    "height and the side of the space it is on are this storyboard's own. "
+    "This is the first storyboard in this place, so there is no earlier frame "
+    "here to match or to move off."
+)
+STORYBOARD_PANEL_CAMERA_SCRIPT_FIRST_RULE = (
+    "Draw exactly what the script names, and choose plainly what it leaves "
+    "free: a written distance leaves the height and the side, a written angle "
+    "leaves the distance and the side. This is the first storyboard in this "
+    "place, so state that camera outright, with no earlier frame here to "
+    "match or to move off."
+)
+STORYBOARD_PANEL_CAMERA_FIRST_SHIFT_RULE = (
+    "Nothing in this frame's camera is inherited: not its distance, not its "
+    "camera height, not its side of the space and not its axis. This is the "
+    "first storyboard in this place, so that camera is set here, not carried "
+    "in from another picture."
+)
+STORYBOARD_PANEL_CAMERA_FIRST_LOCK = (
+    "THE CAMERA IN THIS FRAME, said once more: %s. Hold it for the whole "
+    "frame: this is the first storyboard in this place, so this is the camera "
+    "the place is established from."
+)
+#: A deliberate time jump with its own written opening is a new scene in a
+#: place the film has already storyboarded. There is an earlier frame there,
+#: but it belongs to another hour and the jump supplies a new arrangement, so
+#: the panel sets its camera and staging outright instead of being told to
+#: hold the earlier frame and change only its camera. A jump with no opening
+#: uses the carry wording below instead.
+STORYBOARD_PANEL_CAMERA_JUMP_RULE = (
+    "Set this camera and stage the action for it: the clock has jumped to a "
+    "new scene in this place, so its distance, height, side and the "
+    "arrangement of the set and cast are this storyboard's own. Do not carry "
+    "the earlier scene's staging or camera into this frame, and do not reframe "
+    "the storyboard before the jump."
+)
+STORYBOARD_PANEL_CAMERA_SCRIPT_JUMP_RULE = (
+    "Draw exactly what the script names, and choose plainly what it leaves "
+    "free: a written distance leaves the height and the side, a written angle "
+    "leaves the distance and the side. This storyboard opens a new scene after "
+    "a time jump, so state that camera and this scene's own arrangement "
+    "outright; nothing here is inherited from the scene before the jump."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_SHIFT_RULE = (
+    "This frame is not a continuation of the storyboard before the jump: its "
+    "camera, its distance, its height, its side, its axis and the arrangement "
+    "of its cast and set belong to this new scene. A time jump is a new "
+    "picture, not the earlier one regraded."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_LOCK = (
+    "THE CAMERA IN THIS FRAME, said once more: %s. Hold it for this new scene: "
+    "the clock has jumped, so this frame's camera and staging are its own, not "
+    "the storyboard before the jump."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_MOVE = (
+    "- The rest of the camera, set for this new scene: %s."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_SUBJECT = (
+    "%s, with the rest of the camera set for this new scene: %s"
+)
+#: A jump with no written opening carries the same-place arrangement, but the
+#: hour is still its own: the camera moves and the light changes without the
+#: blocking being reset.
+STORYBOARD_PANEL_CAMERA_JUMP_CARRY_KEEP = (
+    "- Keep the arrangement the shot before the jump ended with: every person, "
+    "prop and piece of the set stays where that shot left them unless this "
+    "shot changes it. This scene's hour is its own: light and shadow are not "
+    "held from the earlier hour."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_CARRY_RULE = (
+    "Change the camera from the storyboard before the jump: a different "
+    "distance and a different angle, and never the framing of an attached "
+    "place picture. The blocking carries; the camera and the light are this "
+    "scene's own."
+)
+STORYBOARD_PANEL_CAMERA_SCRIPT_JUMP_CARRY_RULE = (
+    "Draw exactly what the script names, and let everything it leaves free "
+    "change: the blocking carries from the scene before the jump; the camera "
+    "and the light are this scene's own."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_CARRY_SHIFT_RULE = (
+    "This frame continues the arrangement before the jump, not its camera or "
+    "its light: the people and set stay where they were, while the camera and "
+    "the hour are new."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_CARRY_LOCK = (
+    "THE CAMERA IN THIS FRAME, said once more: %s. Hold it for this scene after "
+    "the jump; the blocking carries, the camera and the light do not."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_CARRY_MOVE = (
+    "- The rest of the camera, set for this scene after the jump: %s."
+)
+STORYBOARD_PANEL_CAMERA_JUMP_CARRY_SUBJECT = (
+    "%s, with the rest of the camera set for this scene after the jump: %s"
+)
+#: What the beat adds beside a written camera when there is no predecessor.
+STORYBOARD_PANEL_CAMERA_FIRST_MOVE = "- The rest of the camera, set outright: %s."
+STORYBOARD_PANEL_CAMERA_FIRST_SUBJECT = (
+    "%s, with the rest of the camera set outright: %s"
+)
+#: The name a place plate carries in a storyboard prompt.
+STORYBOARD_PLACE_PLATE_NAME = (
+    "the place from an earlier storyboard in this location, with its people "
+    "cropped away"
+)
+#: A panel is grade-locked to the panel before it, with the same two locks
+#: the shot pipeline applies after DLSS: the predecessor's low-frequency
+#: tone and colour are matched onto the new panel, so grade, key light and
+#: wardrobe palette carry from cell to cell without a single pixel of its
+#: people. A polished panel is then locked back to its own pre-upscale
+#: frame, so the upscale, DLSS and face passes cannot shift the grade.
+STORYBOARD_TONE_LOCK = 0.6
+STORYBOARD_CHROMA_LOCK = 0.8
+STORYBOARD_SHEET_SECTION_STOPS = (
+    "subject_definitions", "retention_analysis", "overall_soundscape",
+    "non_diegetic_music", "shot_definitions",
+)
+_STORYBOARD_SHEET_SHOT_RE = re.compile(r"\[\s*shot\s+\d+\s*\]\s*", re.IGNORECASE)
+
+
+def _storyboard_shot_prompts(shots, sections, values):
+    """Each shot with the section prompt its own shot line is read from."""
+    counts = {}
+    prompts = []
+    scene_times = _storyboard_scene_times(shots)
+    for shot in shots or []:
+        section_no = int(shot.get("section") or 1)
+        counts[section_no] = counts.get(section_no, 0) + 1
+        section_text = (
+            sections[section_no - 1]
+            if 0 < section_no <= len(sections)
+            else str(values.get("prompt") or "")
+        )
+        line = _shot_prompt(section_text, counts[section_no])
+        edited = _edited_shot_line(shot, counts[section_no])
+        if edited:
+            line = _replace_shot_line(line, edited)
+        locked = scene_times.get(shot.get("id"), "")
+        if locked:
+            line = _lock_shot_heading_time(line, locked)
+        elif _shot_time_jump(shot):
+            # A bare "LATER" names no hour yet; the panel still should not
+            # read it as one. The next shot in the run names the new hour.
+            line = _strip_shot_heading_time(line)
+        prompts.append((shot, line))
+    return prompts
+
+
+_SPATIAL_SENTENCE_RE = re.compile(
+    r"(?is)\s*Spatial continuity:\s*at the first frame.*$"
+)
+
+
+def _storyboard_panel_text(shot, prompt):
+    """One panel's description: the shot's camera, then the action it frames.
+
+    The spatial sentence a shot line carries is left out here: the panel's own
+    start/end block states the arrangement once, in its own section.
+    """
+    cleaned = _clean_prompt_references(prompt, []) if prompt else ""
+    camera = action = ""
+    for line in str(cleaned).splitlines():
+        marker = _STORYBOARD_SHEET_SHOT_RE.search(line)
+        if marker is None:
+            continue
+        camera, action = split_shot_camera(line[marker.end():])
+        camera = " ".join(str(camera or "").split())
+        action = _SPATIAL_SENTENCE_RE.sub("", str(action or ""))
+        action = " ".join(action.split())
+        break
+    if not camera:
+        camera = " ".join(_storyboard_camera_phrase(shot, "").split())
+    if not action:
+        action = " ".join(str((shot or {}).get("action") or "").split())
+    parts = [
+        part for part in (camera.strip(" .,;:"), action.strip(" .,;:")) if part
+    ]
+    text = ". ".join(parts)
+    if text and text[-1] not in ".!?":
+        text += "."
+    return text or "the action this shot describes"
+
+
+def _storyboard_sheet_excerpt(text, limit=420):
+    """One anchor's text, collapsed to a single line of at most ``limit``."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return cut + "..."
+
+
+def _storyboard_sheet_style(prompt):
+    """The film's style opening: the paragraph before its first shot line."""
+    body = str(prompt or "").split("integrated_multimodal_description:", 1)[-1]
+    lines = []
+    for line in body.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        low = text.casefold()
+        if any(low.startswith(stop) for stop in STORYBOARD_SHEET_SECTION_STOPS):
+            break
+        if _STORYBOARD_SHEET_SHOT_RE.search(text):
+            break
+        lines.append(text)
+    return _storyboard_sheet_excerpt(" ".join(lines))
+
+
+def _storyboard_sheet_anchors(values, aspect_ratio):
+    """The five continuity anchors every panel of a sheet shares."""
+    values = values or {}
+    return {
+        "style": _storyboard_sheet_style(values.get("prompt")) or (
+            "the film's own visual style, exactly as the shot descriptions "
+            "establish it"
+        ),
+        "palette": _storyboard_sheet_excerpt(values.get("color_palette")) or (
+            "one consistent grade and lighting mood, the same in every shot"
+        ),
+        "camera": (
+            "One consistent film grade and a coherent depth of field across "
+            "every panel, each framed for %s widescreen."
+            % (aspect_ratio or STORYBOARD_SHEET_ASPECT)
+        ),
+    }
+
+
+def _storyboard_sheet_reference_line(pictures, plate=False):
+    """One line naming every attached picture's subject, in slot order."""
+    parts = []
+    index = 0
+    if plate:
+        index += 1
+        parts.append(
+            "<Picture %d> is %s" % (index, STORYBOARD_PLACE_PLATE_NAME)
+        )
+    for asset in pictures or ():
+        index += 1
+        name = " ".join(str(asset.get("name") or "").split()) or "reference"
+        if asset.get("storyboard_role") == "setting":
+            parts.append("<Picture %d> is the setting, %s" % (index, name))
+        else:
+            parts.append("<Picture %d> is %s" % (index, name))
+    return "; ".join(parts) + "."
+
+
+def _storyboard_panel_settings(texts, values, shots=None):
+    """Each storyboard's own places, carrying the last named place forward.
+
+    With ``shots`` supplied, a panel's place is read from that shot's place
+    key -- its recorded location or scene heading -- rather than from names
+    anywhere in the rendered panel text, so a street shot that mentions a
+    house in passing cannot attach the house plate. A shot whose place key is
+    empty is still in the place the storyboard before it was in: the last place
+    named continues until another one is named. Without ``shots`` the older
+    text-only citation is kept for callers that already hold a panel line.
+    """
+    settings = []
+    carried = []
+    for index, text in enumerate(texts or ()):
+        cited = []
+        if shots is not None:
+            shot = shots[index] if index < len(shots) else None
+            key = _shot_place_key(shot) if isinstance(shot, dict) else ""
+            if key:
+                cited = _storyboard_panel_locations(key, values)
+        else:
+            cited = _storyboard_panel_locations(text, values)
+        if cited:
+            carried = cited
+        settings.append(cited or carried)
+    return settings
+
+
+def _storyboard_setting_stills(assets, staged=None):
+    """Each location's own still, by name, for the storyboards set in it.
+
+    A location's saved file is its orbit video; the picture a storyboard needs
+    is the still that video started from, so that is what is attached. A
+    still generated in this run is not committed yet, so the staged lists are
+    read too, and the later list's still wins.
+    """
+    grouped = {}
+    for source in (assets, staged or {}):
+        for asset in (source or {}).get("location_list") or ():
+            if not isinstance(asset, dict):
+                continue
+            name = " ".join(str(asset.get("name") or "").split())
+            file = asset.get("image_file")
+            if not name or not file:
+                continue
+            still = {
+                "name": name,
+                "file": file,
+                "image_file": file,
+                "url": asset.get("image_url") or "",
+                "hash": asset.get("hash") or file,
+                "aliases": asset.get("aliases"),
+                "time_of_day": _reference_time_of_day(asset),
+                "storyboard_role": "setting",
+            }
+            grouped.setdefault(_normalise_reference_name(name), []).append(still)
+    stills = {}
+    for name, variants in grouped.items():
+        # The last still stays the default for a caller with no scene hour;
+        # the variants let a panel pick the plate made at its own hour.
+        primary = dict(variants[-1])
+        primary["variants"] = variants
+        stills[name] = primary
+    return stills
+
+
+def _storyboard_still_for_time(still, time_of_day):
+    """The variant of a place still made at this hour, or None.
+
+    A night scene must not attach the daylight plate: when every variant names
+    a different hour, there is no picture to attach and the prompt carries the
+    setting text alone. A variant with no recorded hour may still be used, so
+    projects saved before the hour was recorded keep their stills.
+    """
+    if not isinstance(still, dict):
+        return None
+    wanted = _normalise_time_of_day(time_of_day)
+    if not wanted:
+        return still
+    variants = [v for v in (still.get("variants") or ()) if isinstance(v, dict)]
+    if not variants:
+        variants = [still]
+    exact = [v for v in variants
+             if _normalise_time_of_day(v.get("time_of_day")) == wanted]
+    if exact:
+        return exact[-1]
+    unknown = [v for v in variants
+               if not _normalise_time_of_day(v.get("time_of_day"))]
+    return unknown[-1] if unknown else None
+
+
+def _storyboard_panel_pictures(panel_texts, references, settings=(), stills=None,
+                               times=None):
+    """Each storyboard's own pictures, in slot order: its place, then its cast.
+
+    A storyboard attaches the still of the place it is in and only the cast and
+    prop pictures its own line names, so a shot of one character never carries
+    the rest of the cast into its render and every shot in a location shows the
+    same set. ``times`` is the locked hour per panel: a place is attached only
+    when its plate was made at that hour.
+    """
+    stills = stills or {}
+    pictures = []
+    for index, text in enumerate(panel_texts or ()):
+        time_of_day = (times[index] if times and index < len(times) else "")
+        places = []
+        for name, _body in (settings[index] if index < len(settings) else ()):
+            still = _storyboard_still_for_time(
+                stills.get(_normalise_reference_name(name)), time_of_day,
+            )
+            if still is not None and still not in places:
+                places.append(still)
+        pictures.append(places + [
+            asset for asset in references or ()
+            if _storyboard_sheet_cites_pictures(text, asset)
+        ])
+    return pictures
+
+
+#: A list entry is written to render its own reference picture: a character as
+#: a four-panel sheet on a studio backdrop, a place as an empty, locked-off
+#: still. A storyboard quotes those entries for who is in the frame and what
+#: the place is made of, and when the reference's own picture words came with
+#: them the storyboard was asked to draw that picture instead of the shot:
+#: every storyboard came back as a character turnaround on a bare mid-grey
+#: backdrop, dead-on at eye level, with no set in the frame. These are the
+#: sentences a storyboard never inherits.
+_STORYBOARD_REFERENCE_ONLY_RE = re.compile(
+    r"character reference sheet|four[-\s]panel|four panels|vertical bars|"
+    r"synchroni[sz]ed panels|panel layout|each view contains|"
+    r"identical in every panel|the identical subject|"
+    r"full[-\s]body (?:front|side|rear)|"
+    r"side profile|frontal view|rear view|"
+    r"close[-\s]up of the (?:subject's )?face|"
+    r"studio backdrop|mid[-\s]grey|neutral gr[ae]y|seamless [^.]*backdrop|"
+    r"neutral standing pose|standing pose|soft even (?:studio )?lighting|"
+    r"lit flat and evenly|both hands (?:are )?(?:visible and )?empty|"
+    r"the subject stands alone|zero background clutter|"
+    r"no people, animals|nothing but the subject and (?:their|the) wardrobe|"
+    r"frozen still frame|camera (?:is )?locked off|"
+    r"nothing in the frame moves|empty set|"
+    r"clean character concept design|hyper[-\s]detailed texture",
+    re.IGNORECASE,
+)
+#: A sentence that is only the reference's own camera, which a storyboard
+#: replaces with its own.
+_STORYBOARD_REFERENCE_CAMERA_RE = re.compile(
+    r"^(?:the\s+)?(?:camera|shot)\b", re.IGNORECASE,
+)
+#: The camera lead of an otherwise descriptive sentence: "A locked-off,
+#: eye-level wide shot frames ..." describes the set through that reference's
+#: lens, and the storyboard's own camera frames it instead.
+_STORYBOARD_REFERENCE_CAMERA_LEAD_RE = re.compile(
+    r"^(?:an?|the)\s+(?:[\w'-]+,?\s+){0,6}?\b(?:shot|view)\b\s+"
+    r"(?:frames?|captures?|shows?|looks? at|holds? on)\s+",
+    re.IGNORECASE,
+)
+
+
+def _storyboard_sentence_case(text):
+    """Capitalise a trimmed sentence, keeping a leading article lower.
+
+    Stripping "A locked-off, eye-level wide shot frames" leaves "a
+    rain-soaked alley ...", which is a clause after the place name, not a
+    new sentence, so its article stays lower case.
+    """
+    word = str(text or "").split(" ", 1)[0]
+    if word in ("a", "an", "the", "its", "their"):
+        return text[:1].lower() + text[1:]
+    return text[:1].upper() + text[1:]
+
+
+def _storyboard_reference_prose(text, limit=320):
+    """Identity, wardrobe and materials of a list entry, never its own render.
+
+    A ``character_list`` entry is a prompt for a four-panel character sheet on
+    a studio backdrop, and a ``location_list`` entry for an empty, locked-off
+    still of a set. Quoted whole into a storyboard they asked for exactly that
+    picture, so the film's storyboards came back as character turnarounds on a
+    bare backdrop. Only the sentences that say who a person is, what they wear
+    and what a place is made of are kept: the panel layout, the studio
+    backdrop and pose, the empty-set and still-frame sentences and the
+    reference's own camera are dropped, and with them the film's style prefix,
+    which the storyboard already carries as its own style and camera anchors.
+    """
+    text = str(text or "")
+    marker = re.search(r"\[\s*shot\s+\d+\s*\]", text, re.IGNORECASE)
+    if marker:
+        text = text[marker.end():]
+    text = re.split(
+        r"\b(?:subject_definitions|retention_analysis|overall_soundscape|"
+        r"non_diegetic_music|shot_definitions)\s*:",
+        text, flags=re.IGNORECASE,
+    )[0]
+    kept = []
+    for sentence in re.split(r"(?<=[.!?])\s+", " ".join(text.split())):
+        sentence = sentence.strip(" |")
+        if not sentence:
+            continue
+        if _STORYBOARD_REFERENCE_ONLY_RE.search(sentence):
+            continue
+        if _STORYBOARD_REFERENCE_CAMERA_RE.match(sentence):
+            continue
+        lead = _STORYBOARD_REFERENCE_CAMERA_LEAD_RE.match(sentence)
+        if lead:
+            sentence = sentence[lead.end():].strip()
+            if not sentence:
+                continue
+            sentence = _storyboard_sentence_case(sentence)
+        kept.append(sentence)
+    prose = _storyboard_sheet_excerpt(" ".join(kept), limit)
+    if prose.endswith(".") and not prose.endswith("..."):
+        prose = prose[:-1]
+    return prose
+
+
+def _storyboard_panel_citations(text, values, key):
+    """The entries of one registered list that a panel line names.
+
+    Only the entries the line itself cites are returned, so a shot of one
+    person in one place is written as that, not as the whole film's cast and
+    every location it has.
+    """
+    cited = []
+    normalised = _normalise_reference_name(text)
+    for entry in _list_entries((values or {}).get(key)):
+        names = [entry.get("name")]
+        aliases = entry.get("aliases")
+        if isinstance(aliases, (list, tuple)):
+            names.extend(aliases)
+        name = next(
+            (
+                " ".join(str(candidate or "").split())
+                for candidate in names
+                if _storyboard_sheet_cites(normalised, candidate)
+            ),
+            "",
+        )
+        if not name:
+            continue
+        # A list entry's prompt keeps its leading marker; a prompt line is
+        # written with the definition only.
+        body = _storyboard_reference_prose(
+            entry.get("prompt") or entry.get("legacy_name") or "",
+        )
+        cited.append((name, body.lstrip("|").strip()))
+    return cited
+
+
+def _storyboard_citation_names(cited):
+    """A panel's own cited entries, as name-and-definition phrases."""
+    parts = []
+    for name, body in cited:
+        if not body or body.casefold().startswith(name.casefold()):
+            parts.append(body or name)
+        else:
+            parts.append("%s, %s" % (name, body))
+    return "; ".join(parts)
+
+
+def _storyboard_panel_cast(text, values):
+    """The registered characters one panel line names, with their definitions.
+
+    The number returned is the same number the face guard holds the render to.
+    """
+    return _storyboard_panel_citations(text, values, "character_list")
+
+
+def _storyboard_panel_locations(text, values):
+    """The registered locations one panel line names, with their definitions."""
+    return _storyboard_panel_citations(text, values, "location_list")
+
+
+def _storyboard_cast_line(cast):
+    """One panel's cast, as the exact count and names its prompt states."""
+    if not cast:
+        return STORYBOARD_PANEL_ANONYMOUS_CAST
+    return "Exactly %d person%s in this frame: %s." % (
+        len(cast), "" if len(cast) == 1 else "s",
+        _storyboard_citation_names(cast),
+    )
+
+
+def _storyboard_setting_line(locations):
+    """One panel's setting: only the places its own line names."""
+    if not locations:
+        return STORYBOARD_PANEL_ANONYMOUS_SETTING
+    return _storyboard_citation_names(locations) + "."
+
+
+def _storyboard_panel_camera(cell):
+    """The camera setup one storyboard is drawn at.
+
+    The beats are walked one storyboard at a time, so two neighbours in a
+    location never share a distance or an angle, and the choice is a pure
+    function of the storyboard's place in the batch: no random state, and the
+    same storyboard is drawn at the same setup on every run. A shot line that
+    writes its own camera keeps it; this setup is then replaced by the beat's
+    move, which still moves the height, the distance and the side, or by the
+    beat's absolute phrasing when the storyboard is the first in its place.
+    """
+    beats = STORYBOARD_CAMERA_BEATS
+    if not beats:
+        return ""
+    return beats[int(cell) % len(beats)][0]
+
+
+#: The camera words a shot line can fix. A written distance ("Wide shot") is a
+#: distance the beat must keep; a written angle ("Low angle") is an angle it
+#: must keep, and only the other dimension is then free to move.
+_STORYBOARD_CAMERA_DISTANCE_WORDS = (
+    "wide", "establishing", "medium", "mid", "close", "tight", "detail",
+    "insert", "macro", "two-shot", "two shot", "full shot", "long shot",
+    "cowboy",
+)
+_STORYBOARD_CAMERA_ANGLE_WORDS = (
+    "angle", "overhead", "top-down", "top down", "aerial", "bird's-eye",
+    "worm's-eye", "dutch", "low", "high", "level", "eye-level", "eye level",
+    "ground", "profile", "side-on", "side on", "reverse", "frontal",
+    "straight-on", "three-quarter", "three quarter", "tilt",
+)
+
+
+def _storyboard_script_camera_kind(camera):
+    """What a written camera fixes: (distance, angle), as booleans.
+
+    "Wide shot" fixes a distance, "Low angle" an angle, "Low wide angle" both.
+    The beat may then move only what the line leaves free.
+    """
+    text = " ".join(str(camera or "").lower().split())
+    if not text:
+        return False, False
+
+    def fixes(words):
+        return any(
+            re.search(r"\b%s\b" % re.escape(word), text) for word in words
+        )
+
+    return (
+        fixes(_STORYBOARD_CAMERA_DISTANCE_WORDS),
+        fixes(_STORYBOARD_CAMERA_ANGLE_WORDS),
+    )
+
+
+def _storyboard_state_lines(start_state, previous_end_state="", inherited=False,
+                            jump=False):
+    """The arrangement one storyboard is staged on: where its frame opens.
+
+    A storyboard is a single frame -- this shot's first -- so the shot's own
+    last-frame field is never drawn into the picture. That text is the placement
+    reference the next shot's storyboard inherits (see
+    `_storyboard_continuity_states`), while the shot render still states both
+    ends so H3 animates from one to the other. ``inherited`` marks an
+    arrangement that is the previous shot's own last frame: it is stated as
+    this frame's placement, with the camera as the only thing that moved, so
+    the blocking carries across the cut and the old framing does not.
+    """
+    def clean(value):
+        return " ".join(str(value or "").split()).strip(" .;,")
+
+    start, previous = clean(start_state), clean(previous_end_state)
+    if not (start or previous):
+        return []
+    lines = [STORYBOARD_PANEL_STATE_HEADER]
+    if inherited and start:
+        lines.append(
+            (STORYBOARD_PANEL_STATE_JUMP_CARRIED if jump
+             else STORYBOARD_PANEL_STATE_INHERITED) % start
+        )
+    else:
+        if previous:
+            lines.append(STORYBOARD_PANEL_STATE_PREVIOUS % previous)
+        if start:
+            lines.append(STORYBOARD_PANEL_STATE_START % start)
+    lines.append(STORYBOARD_PANEL_STATE_RULE)
+    return lines
+
+
+def _storyboard_reframe_lines(change):
+    """The keep-the-set / move-only-the-camera block for a later frame in a place."""
+    lines = [STORYBOARD_PANEL_REFRAME_HEADER, STORYBOARD_PANEL_REFRAME_KEEP]
+    change = " ".join(str(change or "").split()).strip(" .;,")
+    if change:
+        lines.append(STORYBOARD_PANEL_REFRAME_CHANGE % change)
+    lines.extend([
+        STORYBOARD_PANEL_REFRAME_POSITION,
+        STORYBOARD_PANEL_REFRAME_FOCUS,
+        STORYBOARD_PANEL_REFRAME_NEGATIVE,
+    ])
+    return lines
+
+
+#: The scene heading a shot line opens with, read back for a shot that
+#: carries no place field of its own.
+_PLACE_HEADING_RE = re.compile(
+    r"^\s*((?:INT\.|EXT\.|INT\./EXT\.|EXT\./INT\.|I/E\.|EST\.)[^.]{0,80}?"
+    r"(?:DAY|NIGHT|DAWN|DUSK|CONTINUOUS|LATER|MORNING|AFTERNOON|EVENING|"
+    r"MIDNIGHT|MAGIC HOUR))",
+    re.IGNORECASE,
+)
+
+
+#: The time of day a scene heading ends with. The place a shot plays in is the
+#: heading without it: "EXT. HOUSE - NIGHT" and "EXT. HOUSE - DAY" are one set,
+#: and a time change between them is not a cut to another place.
+_SCENE_TIME_SUFFIX_RE = re.compile(
+    r"\s*[-\u2013\u2014]\s*(?:DAY|NIGHT|DAWN|DUSK|CONTINUOUS|LATER|MORNING|"
+    r"AFTERNOON|EVENING|MIDNIGHT|MAGIC HOUR)\s*$",
+    re.IGNORECASE,
+)
+#: Only a real hour can be locked across a run: "LATER" and "CONTINUOUS"
+#: say when a scene follows, not what light it plays in.
+_SCENE_TIME_OF_DAY_RE = re.compile(
+    r"[-\u2013\u2014]\s*(DAY|NIGHT|DAWN|DUSK|MORNING|AFTERNOON|EVENING|"
+    r"MIDNIGHT|MAGIC HOUR)\s*$",
+    re.IGNORECASE,
+)
+#: An explicit time jump in a heading ("- LATER", "- NEXT MORNING", ...).
+#: Unlike a bare hour change in one place, this is the writer saying the clock
+#: moved, so it starts a new time run instead of being locked to the hour
+#: before it.
+_TIME_WORD = r"(?:MORNING|AFTERNOON|EVENING|NIGHT|DAY|DAWN|DUSK)"
+_TIME_JUMP_PHRASE = (
+    r"(?:(?:THE\s+)?(?:NEXT|FOLLOWING)\s+%s"
+    r"|(?:A\s+)?(?:MOMENTS?\s+)?LATER(?:\s+THAT\s+(?:SAME\s+)?%s)?)"
+    % (_TIME_WORD, _TIME_WORD)
+)
+_SCENE_TIME_JUMP_RE = re.compile(
+    r"\s*[-\u2013\u2014]\s*(?P<jump>%s)\s*$" % _TIME_JUMP_PHRASE,
+    re.IGNORECASE,
+)
+#: The same jump as a bare slug at the start of a shot line ("LATER. ...").
+_LEADING_TIME_JUMP_RE = re.compile(
+    r"^\s*(?P<jump>%s)\s*(?=[.:]|$)" % _TIME_JUMP_PHRASE,
+    re.IGNORECASE,
+)
+
+
+def _place_without_time(value):
+    """A heading's place, with its time-of-day or jump suffix removed.
+
+    A deliberate jump ("- LATER", "- NEXT MORNING") is part of the time, not
+    the place, so the shots either side of it still compare as the same set.
+    """
+    text = " ".join(str(value or "").split())
+    while text:
+        stripped = _SCENE_TIME_SUFFIX_RE.sub(
+            "", _SCENE_TIME_JUMP_RE.sub("", text)
+        ).strip()
+        if stripped == text:
+            break
+        text = stripped
+    return text
+
+
+def _shot_place_key(shot):
+    """The place a shot plays in, as text two shots can be compared on.
+
+    The breakdown records a location and the planner keeps the scene heading
+    each shot line opened with; either one names the place. The heading's time
+    of day is not part of the place: the same set at night and at day is the
+    same place, so continuity applies across an hour that changes between cuts.
+    A shot with no place at all is "unknown", never "elsewhere": continuity only
+    acts on two known places.
+    """
+    if not isinstance(shot, dict):
+        return ""
+    for field in ("location", "heading"):
+        value = " ".join(str(shot.get(field) or "").split()).upper()
+        if value:
+            return _place_without_time(value).upper()
+    for field in ("action", "description", "prompt"):
+        found = _PLACE_HEADING_RE.match(str(shot.get(field) or ""))
+        if found:
+            return _place_without_time(found.group(1)).upper()
+    return ""
+
+
+def _jump_time_of_day(found):
+    """The hour a "NEXT MORNING"-style jump names, or "" for a bare "LATER"."""
+    words = str(found.group("jump") or "").upper().split()
+    for word in ("MORNING", "AFTERNOON", "EVENING", "NIGHT", "DAY", "DAWN", "DUSK"):
+        if word in words:
+            return word
+    return ""
+
+
+def _shot_time_of_day(shot):
+    """The time of day a shot's scene heading names, or ""."""
+    if not isinstance(shot, dict):
+        return ""
+    for field in ("heading", "action", "description"):
+        value = str(shot.get(field) or "")
+        heading, _rest = split_scene_heading(value)
+        if heading:
+            jumped = _SCENE_TIME_JUMP_RE.search(heading)
+            if jumped is not None:
+                implied = _jump_time_of_day(jumped)
+                if implied:
+                    return implied
+            found = _SCENE_TIME_OF_DAY_RE.search(heading)
+            if found is not None:
+                return found.group(1).upper()
+            continue
+        leading = _LEADING_TIME_JUMP_RE.match(value)
+        if leading is not None:
+            implied = _jump_time_of_day(leading)
+            if implied:
+                return implied
+    return ""
+
+
+def _shot_time_jump(shot):
+    """True when a shot explicitly moves the clock to a later scene."""
+    if not isinstance(shot, dict):
+        return False
+    for field in ("heading", "action", "description"):
+        value = str(shot.get(field) or "")
+        heading, _rest = split_scene_heading(value)
+        if heading:
+            if _SCENE_TIME_JUMP_RE.search(heading) is not None:
+                return True
+        elif _LEADING_TIME_JUMP_RE.match(value) is not None:
+            return True
+    return False
+
+
+#: The hours a saved location plate can say it was made at, normalised so a
+#: daylight plate and a day heading compare as the same hour.
+_TIME_OF_DAY_ALIASES = {
+    "DAY": "DAY", "DAYLIGHT": "DAY", "SUNLIGHT": "DAY",
+    "NIGHT": "NIGHT", "NIGHTTIME": "NIGHT", "MOONLIGHT": "NIGHT",
+    "DAWN": "DAWN", "DUSK": "DUSK", "MORNING": "MORNING",
+    "AFTERNOON": "AFTERNOON", "EVENING": "EVENING",
+    "MIDNIGHT": "MIDNIGHT", "MAGIC HOUR": "MAGIC HOUR",
+}
+_REFERENCE_TIME_WORD_RE = re.compile(
+    r"\b(DAYLIGHT|SUNLIGHT|NIGHTTIME|MOONLIGHT|NIGHT|DAY|DAWN|DUSK|MORNING|"
+    r"AFTERNOON|EVENING|MIDNIGHT|MAGIC HOUR)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalise_time_of_day(value):
+    """One canonical hour for a heading, a saved plate or its words."""
+    text = " ".join(str(value or "").split()).upper()
+    return _TIME_OF_DAY_ALIASES.get(text, "")
+
+
+def _reference_time_of_day(value):
+    """The hour a saved location reference was made at, when it says one."""
+    if isinstance(value, dict):
+        for field in ("time_of_day", "scene_time", "time"):
+            hour = _normalise_time_of_day(value.get(field))
+            if hour:
+                return hour
+        text = str(value.get("prompt") or value.get("name") or "")
+    else:
+        text = str(value or "")
+    heading, _rest = split_scene_heading(text)
+    if heading:
+        hour = _shot_time_of_day({"heading": heading})
+        if hour:
+            return hour
+    hours = {
+        _TIME_OF_DAY_ALIASES.get(match.group(1).upper(), "")
+        for match in _REFERENCE_TIME_WORD_RE.finditer(text)
+    }
+    hours.discard("")
+    return next(iter(hours)) if len(hours) == 1 else ""
+
+
+def _location_time_matches(asset_time, wanted):
+    """True when a plate may light a shot at ``wanted``; unknown plates pass."""
+    wanted = _normalise_time_of_day(wanted)
+    if not wanted:
+        return True
+    asset_time = _normalise_time_of_day(asset_time)
+    return not asset_time or asset_time == wanted
+
+
+def _locked_location_times(shots, scene_times, name, unique=True):
+    """Every locked hour the shots set in one place play at, in shot order.
+
+    Only the shot's place key counts: its recorded location or the scene
+    heading its line opens with. A place named in passing in the action or the
+    prompt does not put the shot there, so it must not add an hour -- or an
+    extra plate -- to the place's run.
+    """
+    key = _normalise_reference_name(name)
+    if not key:
+        return []
+    hours = []
+    for shot in shots or ():
+        if not isinstance(shot, dict):
+            continue
+        place = _normalise_reference_name(_shot_place_key(shot))
+        if not place or key not in place:
+            continue
+        hour = ((scene_times or {}).get(shot.get("id"))
+                or _shot_time_of_day(shot))
+        if hour:
+            hours.append(hour)
+    if unique:
+        return list(dict.fromkeys(hours))
+    return hours
+
+
+def _locked_location_time(shots, scene_times, name):
+    """The locked hour the shots in one place agree on, for its plate."""
+    hours = _locked_location_times(shots, scene_times, name, unique=False)
+    if not hours:
+        return ""
+    # The first time is the tie-breaker; this is the fallback for a caller
+    # that needs one hour, while generation makes a plate for every hour.
+    return max(dict.fromkeys(hours), key=hours.count)
+
+
+def _location_plate_entries(entries, shots, scene_times):
+    """One location entry per locked hour, so no run is left without a plate.
+
+    A place used at night and again at day is two plates of the same set, not
+    one plate at its majority hour. The entries keep the place's own name so
+    the storyboard and shot reference selectors can still match the place and
+    pick the variant made at the shot's hour.
+    """
+    plates = []
+    for entry in entries or ():
+        if not isinstance(entry, dict):
+            continue
+        if _normalise_time_of_day(entry.get("time_of_day")):
+            plates.append(entry)
+            continue
+        hours = _locked_location_times(shots, scene_times, entry.get("name"))
+        if not hours:
+            plates.append(entry)
+            continue
+        for hour in hours:
+            plate = dict(entry)
+            plate["time_of_day"] = hour
+            plates.append(plate)
+    return plates
+
+
+def _location_hour_label(entry):
+    """The hour suffix for a location log line, or ""."""
+    hour = _normalise_time_of_day(entry.get("time_of_day"))
+    return (" at %s" % hour) if hour else ""
+
+
+def _with_location_time(asset, time_of_day):
+    """Record the hour a saved location plate was made at."""
+    hour = _normalise_time_of_day(time_of_day)
+    if not isinstance(asset, dict) or not hour or asset.get("time_of_day"):
+        return asset
+    asset = dict(asset)
+    asset["time_of_day"] = hour
+    return asset
+
+
+def _location_time_prompt(prompt, time_of_day):
+    """Put the scene's locked hour into a location reference's own prompt."""
+    hour = _normalise_time_of_day(time_of_day)
+    if not hour:
+        return prompt
+    if hour == "NIGHT":
+        clause = (
+            "Time of day: NIGHT. The set is lit at night: no daylight is "
+            "present, the windows are dark unless lit from inside, and every "
+            "light and shadow belongs to the night."
+        )
+    elif hour == "DAY":
+        clause = (
+            "Time of day: DAY. The set is lit by daylight, with the sun's "
+            "direction and shadows reading as day."
+        )
+    else:
+        clause = (
+            "Time of day: %s. Every light, window and shadow in the set reads "
+            "as %s, never another hour." % (hour, hour)
+        )
+    text = str(prompt or "")
+    marker = ""
+    try:
+        from .nodes_writing import LOCATION_REFERENCE_CAMERA_SUFFIX
+        marker = str(LOCATION_REFERENCE_CAMERA_SUFFIX or "").strip()
+    except ImportError:
+        marker = ""
+    if marker and marker in text:
+        return text.replace(marker, clause + "\n\n" + marker, 1)
+    return text.rstrip() + "\n\n" + clause
+
+
+def _storyboard_scene_times(shots):
+    """The time of day each shot plays in, locked across a continuous place.
+
+    A shot that continues the place the one before it was in keeps that run's
+    first time of day, whatever its own heading says: otherwise a heading whose
+    hour changes between two cuts renders the same scene at night and then at
+    day. A change of place starts a new run; a shot with no known place is not
+    elsewhere, so it joins the run around it instead of resetting it. A heading
+    that says the clock jumps ("- LATER", "- NEXT MORNING") starts a new run at
+    the hour it names instead of keeping the earlier one.
+
+    A new prompt section ("|") is a clear scene boundary too: its first named
+    hour starts a fresh run, so a deliberate night-to-day cut can open a scene
+    even at the same set. An hour flip inside one section is still an accident
+    between continuous shots and stays locked.
+    """
+    times = {}
+    place = ""
+    locked = ""
+    previous_section = None
+    fresh_section = False
+    for shot in shots or ():
+        if not isinstance(shot, dict):
+            continue
+        section = shot.get("section")
+        try:
+            section = int(section)
+        except (TypeError, ValueError):
+            section = None
+        if (previous_section is not None and section is not None
+                and section != previous_section):
+            fresh_section = True
+        key = _shot_place_key(shot)
+        own = _shot_time_of_day(shot)
+        jumped = _shot_time_jump(shot)
+        # A named hour at the head of a new section is a clear new scene; a
+        # flip within one section is not.
+        reset = jumped or (fresh_section and bool(own))
+        if not key:
+            # An unknown place is not elsewhere: a close-up with no heading
+            # neither starts nor ends a run, so the place around it keeps its
+            # hour and the shot itself joins that hour. A jump named by the
+            # shot itself ("LATER. ...") still starts a new run.
+            if reset:
+                # The shot moves the clock without naming a set; the place
+                # around it is still the run that follows.
+                locked = own
+                if own:
+                    fresh_section = False
+            times[shot.get("id")] = locked or own
+        else:
+            if key != place or reset:
+                place = key
+                locked = own
+                if own:
+                    fresh_section = False
+            elif not locked:
+                locked = own
+            times[shot.get("id")] = locked or own
+        previous_section = section
+    return times
+
+
+def _storyboard_scene_breaks(shots, scene_times=None):
+    """Shots that open a new prompt section at a different hour.
+
+    A new "|" section is a scene boundary, but it is a full break only when its
+    first named hour differs from the hour the previous section was playing in:
+    a new section that stays at the same hour is still a continuous scene. The
+    break belongs to the shot that supplies the section's first named hour, so
+    a headingless opener does not hide it.
+    """
+    shots = [shot for shot in shots or () if isinstance(shot, dict)]
+    if scene_times is None:
+        scene_times = _storyboard_scene_times(shots)
+    breaks = set()
+    previous_section = None
+    previous_hour = ""
+    fresh_section = False
+    for shot in shots:
+        section = shot.get("section")
+        try:
+            section = int(section)
+        except (TypeError, ValueError):
+            section = None
+        if (previous_section is not None and section is not None
+                and section != previous_section):
+            fresh_section = True
+        own = _shot_time_of_day(shot)
+        hour = (scene_times or {}).get(shot.get("id"), "") or own
+        if fresh_section and own:
+            if previous_hour and own != previous_hour:
+                breaks.add(shot.get("id"))
+            fresh_section = False
+        if hour:
+            previous_hour = hour
+        previous_section = section
+    return breaks
+
+
+def _storyboard_hour_changes(shots, scene_times=None):
+    """Shots whose locked hour differs from the shot immediately before them."""
+    shots = [shot for shot in shots or () if isinstance(shot, dict)]
+    if scene_times is None:
+        scene_times = _storyboard_scene_times(shots)
+    changes = set()
+    previous_hour = ""
+    for shot in shots:
+        hour = ((scene_times or {}).get(shot.get("id"))
+                or _shot_time_of_day(shot))
+        if hour and previous_hour and hour != previous_hour:
+            changes.add(shot.get("id"))
+        if hour:
+            previous_hour = hour
+    return changes
+
+
+def _storyboard_continuity_states(shots, scene_breaks=None):
+    """Where each shot starts and ends, plus the arrangement it inherits.
+
+    A shot that continues in the place the previous shot ended in opens on that
+    shot's last-frame arrangement, whether or not it wrote an opening of its
+    own: the previous last frame is binding placement, and only the camera may
+    differ. A shot that cuts to another place keeps its own opening. A shot
+    whose place cannot be read is not elsewhere: a headingless close-up joins
+    the run it sits in, inherits the arrangement, and leaves the last known
+    place in place for the shot after it. A deliberate time jump only resets
+    the time run: it keeps the same-place arrangement unless it writes an
+    opening of its own. A new "|" section whose first named hour differs is a
+    full scene break, so it always keeps its own opening.
+    """
+    from .nodes_writing import _camera_angle, _without_frame_directions
+
+    def angle_of(shot):
+        camera = " ".join(str((shot or {}).get("camera") or "").split())
+        return _camera_angle(camera)[0] if camera else None
+
+    states = {}
+    previous_end = ""
+    previous_place = ""
+    previous_angle = None
+    shots = [shot for shot in shots or () if isinstance(shot, dict)]
+    if scene_breaks is None:
+        scene_breaks = _storyboard_scene_breaks(shots)
+    scene_breaks = set(scene_breaks or ())
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        start = " ".join(str(shot.get("start_state") or "").split())
+        end = " ".join(str(shot.get("end_state") or "").split())
+        place = _shot_place_key(shot)
+        jumped = _shot_time_jump(shot)
+        angle = angle_of(shot)
+        # An unknown place is not elsewhere: it belongs to the place run it
+        # sits in, so it inherits that run's arrangement and does not replace
+        # the last known place for the shot that follows it.
+        continued_place = place or previous_place
+        broke = shot.get("id") in scene_breaks
+        # A jump only moves the clock: its arrangement continues unless the
+        # shot writes its own opening. A full section break always resets.
+        jump_keeps_opening = not jumped or not start
+        inherited = bool(
+            previous_end and continued_place and previous_place
+            and continued_place == previous_place
+            and jump_keeps_opening and not broke
+        )
+        opening = previous_end if inherited else start
+        if (inherited and previous_angle is not None and angle is not None
+                and angle != previous_angle):
+            # The inherited last frame was shot from the previous camera, so
+            # its frame directions describe that camera, not this one. The
+            # blocking itself -- the set's anchors, distances and postures --
+            # carries whole; the new vantage supplies the screen directions.
+            opening = _without_frame_directions(opening)
+        states[shot.get("id")] = {
+            # The inherited arrangement replaces the shot's own opening text:
+            # two descriptions of the same frame only invite the model to pick
+            # the wrong one.
+            "start_state": opening,
+            "end_state": end,
+            "inherited": inherited,
+            "previous_end_state": (
+                previous_end
+                if (previous_end and not inherited and not start
+                    and not jumped and not broke)
+                else ""
+            ),
+        }
+        if end:
+            previous_end = end
+        previous_place = place or previous_place
+        previous_angle = angle
+    return states
+
+
+_SHOT_LINE_MARKER_RE = re.compile(r"\[\s*shot\s+\d+\s*\]", re.IGNORECASE)
+
+
+def _replace_shot_line(text, line):
+    """Swap the first ``[Shot N]`` line of a prompt for a rebuilt one.
+
+    A prompt with no shot line at all gets the rebuilt line appended, so an
+    edited description is never silently dropped.
+    """
+    text = str(text or "")
+    marker = _SHOT_LINE_MARKER_RE.search(text)
+    if marker is None:
+        return (text.rstrip() + "\n" + str(line)) if text.strip() else str(line)
+    end = text.find("\n", marker.end())
+    end = len(text) if end < 0 else end
+    return text[:marker.start()] + str(line) + text[end:]
+
+
+def _replace_spatial_continuity(prompt, start_state, end_state):
+    """Rewrite a shot line's spatial sentence from the authoritative arrangement."""
+    from .nodes_writing import _spatial_clause
+
+    clause = _spatial_clause({
+        "start_state": start_state,
+        "end_state": end_state,
+    })
+    if not clause:
+        return prompt
+    lines = str(prompt or "").splitlines()
+    for index, line in enumerate(lines):
+        marker = line.find("Spatial continuity:")
+        if marker < 0:
+            continue
+        head = line[:marker].rstrip()
+        lines[index] = ("%s %s" % (head, clause)) if head else clause
+        return "\n".join(lines)
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].strip():
+            lines[index] = "%s %s" % (lines[index].rstrip(), clause)
+            break
+    return "\n".join(lines)
+
+
+def _edited_shot_line(shot, local_number):
+    """One shot line rebuilt from the shot's own stored fields and its edit.
+
+    Returns "" when the shot's description was never edited, so the planned line
+    is left exactly as the writer wrote it.
+    """
+    if not isinstance(shot, dict) or not str(shot.get("description") or "").strip():
+        return ""
+    from .nodes_writing import (
+        _continuity_clause,
+        _lower_first,
+        _shot_prompt_line,
+        _spatial_clause,
+    )
+
+    description = str(shot.get("description") or "").strip()
+    # The Shot List's description line opens with the shot type, so a rewritten
+    # description can carry its own camera phrase. Only one without a camera
+    # takes the shot's planned camera, or the shot would be named twice.
+    camera = "" if split_shot_camera(description)[0] else str(shot.get("camera") or "")
+    line = _shot_prompt_line(
+        local_number,
+        camera,
+        description,
+        _continuity_clause(shot),
+        str(shot.get("heading") or ""),
+        _spatial_clause(shot),
+    )
+    # The formatter lowercases a sentence's first letter for H3's phrasing;
+    # this text is the user's own, so put its own capital back.
+    lowered = _lower_first(description)
+    if lowered != description and lowered in line:
+        line = line.replace(lowered, description, 1)
+    return line
+
+
+def _storyboard_camera_block(script_camera, camera, previous=True, jump=False):
+    """The camera section of one storyboard, and the line that closes it.
+
+    A written camera is the shot's own angle or move, and the beat then only
+    changes what the line leaves free; with no written camera the beat's setup
+    is the frame's camera. ``previous`` is False for the first storyboard in a
+    place: there is no storyboard there before it, so its camera is set
+    outright -- the beat's absolute phrasing, never its move -- instead of
+    being described as a move off a frame that was never drawn. From the second
+    storyboard in a place onward every form ends on the same prohibition,
+    because the storyboard before it is attached as a place plate and a
+    picture carries a camera more readily than a sentence does. ``jump`` is a
+    deliberate time jump: one that inherits the same-place arrangement carries
+    that arrangement while changing the camera and the light; one with its own
+    opening sets its stage outright. Neither is told to hold the earlier hour's
+    light or to change only the camera.
+    """
+    script = " ".join(str(script_camera or "").split())
+    setup = " ".join(str(camera or "").split())
+    if jump and previous:
+        rule = STORYBOARD_PANEL_CAMERA_JUMP_CARRY_RULE
+        script_rule = STORYBOARD_PANEL_CAMERA_SCRIPT_JUMP_CARRY_RULE
+        shift_rule = STORYBOARD_PANEL_CAMERA_JUMP_CARRY_SHIFT_RULE
+        lock = STORYBOARD_PANEL_CAMERA_JUMP_CARRY_LOCK
+    elif jump:
+        rule = STORYBOARD_PANEL_CAMERA_JUMP_RULE
+        script_rule = STORYBOARD_PANEL_CAMERA_SCRIPT_JUMP_RULE
+        shift_rule = STORYBOARD_PANEL_CAMERA_JUMP_SHIFT_RULE
+        lock = STORYBOARD_PANEL_CAMERA_JUMP_LOCK
+    else:
+        rule = (
+            STORYBOARD_PANEL_CAMERA_RULE if previous
+            else STORYBOARD_PANEL_CAMERA_FIRST_RULE
+        )
+        script_rule = (
+            STORYBOARD_PANEL_CAMERA_SCRIPT_RULE if previous
+            else STORYBOARD_PANEL_CAMERA_SCRIPT_FIRST_RULE
+        )
+        shift_rule = (
+            STORYBOARD_PANEL_CAMERA_SHIFT_RULE if previous
+            else STORYBOARD_PANEL_CAMERA_FIRST_SHIFT_RULE
+        )
+        lock = (
+            STORYBOARD_PANEL_CAMERA_LOCK if previous
+            else STORYBOARD_PANEL_CAMERA_FIRST_LOCK
+        )
+    if script:
+        change = _storyboard_camera_change(camera, script, previous)
+        lines = [
+            STORYBOARD_PANEL_CAMERA_SCRIPT_HEADER,
+            "- Script camera: %s. Draw exactly what it names -- that "
+            "distance, that angle and that move -- and let everything it "
+            "does not name change." % script,
+        ]
+        if jump and previous:
+            lines.append(STORYBOARD_PANEL_CAMERA_JUMP_CARRY_KEEP)
+        subject = script
+        if change:
+            if jump and previous:
+                lines.append(STORYBOARD_PANEL_CAMERA_JUMP_CARRY_MOVE % change)
+                subject = STORYBOARD_PANEL_CAMERA_JUMP_CARRY_SUBJECT % (
+                    script, change,
+                )
+            elif jump:
+                lines.append(STORYBOARD_PANEL_CAMERA_JUMP_MOVE % change)
+                subject = STORYBOARD_PANEL_CAMERA_JUMP_SUBJECT % (
+                    script, change,
+                )
+            elif previous:
+                lines.append(
+                    "- Moved off the previous storyboard: %s." % change
+                )
+                subject = "%s, and moved off the previous storyboard: %s" % (
+                    script, change,
+                )
+            else:
+                lines.append(STORYBOARD_PANEL_CAMERA_FIRST_MOVE % change)
+                subject = STORYBOARD_PANEL_CAMERA_FIRST_SUBJECT % (
+                    script, change,
+                )
+        lines.extend(["- %s" % script_rule, "- %s" % shift_rule])
+        if previous and not jump:
+            lines.extend(_storyboard_reframe_lines(change or script or setup))
+        return lines, lock % subject
+    if not setup:
+        return [], ""
+    lines = [
+        STORYBOARD_PANEL_CAMERA_HEADER,
+        "- Setup: %s." % setup,
+    ]
+    if jump and previous:
+        lines.append(STORYBOARD_PANEL_CAMERA_JUMP_CARRY_KEEP)
+    lines.extend(["- %s" % rule, "- %s" % shift_rule])
+    if previous and not jump:
+        lines.extend(_storyboard_reframe_lines(
+            _storyboard_camera_change(camera, "", True) or setup
+        ))
+    return lines, lock % setup
+
+
+def _storyboard_camera_change(camera, script_camera="", previous=True):
+    """How the beat behind a setup states the camera a shot leaves free.
+
+    A written camera keeps what it names and nothing else. A written distance
+    is not pushed in or pulled back, so the height and the side are free; a
+    written angle keeps its angle, so the distance and the side are free; a
+    line that writes neither gets all three. A line that writes both still
+    leaves the side of the space free, so something always moves: nine shots
+    that all read "Wide shot" are nine cameras, not one camera nine times.
+    ``previous`` is False for the first storyboard in a place, which has no
+    frame before it: the free dimensions are then stated as the camera that is
+    set, never as a move off a storyboard that was never drawn.
+    """
+    target = " ".join(str(camera or "").split())
+    for setup, side, height, distance, first in STORYBOARD_CAMERA_BEATS:
+        if setup != target:
+            continue
+        names_distance, names_angle = _storyboard_script_camera_kind(
+            script_camera,
+        )
+        if previous:
+            parts = []
+            if not names_distance:
+                parts.append(distance)
+            if not names_angle:
+                parts.append(height)
+            parts.append(side)
+            return "; ".join(parts)
+        first_side, first_height, first_distance = first
+        parts = []
+        if not names_distance:
+            parts.append(first_distance)
+        if not names_angle:
+            parts.append(first_height)
+        parts.append(first_side)
+        return "; ".join(parts)
+    return ""
+
+
+def _storyboard_script_camera(text):
+    """The camera a shot line writes for itself, or "" when it names none.
+
+    A written camera is the script's own instruction -- "Low angle." is not a
+    suggestion -- so the storyboard keeps it and the beat only moves the
+    distance and the side. Only a clause that heads a camera counts, the same
+    rule the shot pipeline and the client's shot splitter use.
+    """
+    camera, _action = split_shot_camera(str(text or ""))
+    return " ".join(str(camera or "").split()).strip(" .,;:")
+
+
+def _storyboard_panel_prompt(text, anchors, pictures=(), cast=(),
+                           locations=(), plate=False, camera="",
+                           previous=True, start_state="",
+                           previous_end_state="", inherited=False,
+                           time_of_day="", jump=False):
+    """One panel's prompt: a single frame, its own shot, cast and pictures.
+
+    A storyboard is never described as a cell of a grid: it is one full-frame
+    picture, and the prompt names only what that picture contains. ``cast``
+    and ``locations`` are that panel's own cited characters and places, so
+    neither the rest of the film's cast nor its other locations are named in a
+    shot that does not have them. ``pictures`` are attached in slot order;
+    ``camera`` is this storyboard's beat. A shot line that writes its own angle
+    or move keeps it and the beat moves whatever the line leaves free;
+    otherwise the beat's setup is the frame's camera. ``previous`` is False for
+    the first storyboard in a place, which has nothing there before it: that
+    one gets its camera set outright, and from the second storyboard in the
+    place onward the prompt forces a different distance and angle from the
+    storyboard before it, so a place plate carries the architecture and never
+    the framing. The grade the panel inherits is locked onto it after the
+    render, not asked for here.
+    """
+    pictures = [asset for asset in (pictures or ()) if isinstance(asset, dict)]
+    cast = list(cast or ())
+    locations = list(locations or ())
+    shot = " ".join(str(text or "").split())
+    camera_lines, camera_lock = _storyboard_camera_block(
+        _storyboard_script_camera(shot), camera, previous, jump=jump,
+    )
+    lines = [STORYBOARD_PANEL_INTRO, ""]
+    if camera_lines:
+        lines.extend(camera_lines + [""])
+    hour = _normalise_time_of_day(time_of_day)
+    setting_lines = [
+        STORYBOARD_PANEL_SETTING_HEADER,
+        _storyboard_setting_line(locations),
+    ]
+    if hour:
+        setting_lines.append(
+            "- Scene time: %s. Every light, window and shadow in this frame "
+            "reads as %s; any setting reference supplies architecture and "
+            "materials only, never its own hour." % (hour, hour)
+        )
+    lines.extend([
+        "GLOBAL CONTINUITY & STYLE ANCHORS:",
+        "- Visual Style: %s" % anchors["style"],
+        "- Lighting & Color Palette: %s" % anchors["palette"],
+        "- Camera Aesthetic: %s" % anchors["camera"],
+        "",
+    ] + setting_lines + [
+        "",
+        STORYBOARD_PANEL_CAST_HEADER,
+        _storyboard_cast_line(cast),
+    ])
+    if cast:
+        lines.append(STORYBOARD_PANEL_CAST_RULE)
+    if cast or locations:
+        lines.append(STORYBOARD_PANEL_FRAME_RULE)
+    if pictures or plate:
+        lines.extend([
+            "",
+            STORYBOARD_SHEET_REFERENCE_INTRO,
+            "- %s" % _storyboard_sheet_reference_line(pictures, plate=plate),
+            "- %s" % STORYBOARD_SHEET_REFERENCE_GUARD,
+        ])
+    lines.extend(["", "THE SHOT:", shot or "the action this shot describes"])
+    state_lines = _storyboard_state_lines(
+        start_state, previous_end_state, inherited=inherited, jump=jump,
+    )
+    if state_lines:
+        lines.extend([""] + state_lines)
+    if camera_lock:
+        lines.extend(["", camera_lock])
+    return "\n".join(lines)
+
+
+def _storyboard_sheet_cites_pictures(text, asset):
+    """True when a panel line names this picture's subject or an alias."""
+    if not isinstance(asset, dict):
+        return False
+    names = [asset.get("name")]
+    aliases = asset.get("aliases")
+    if isinstance(aliases, (list, tuple)):
+        names.extend(aliases)
+    normalised = _normalise_reference_name(text)
+    return any(_storyboard_sheet_cites(normalised, name) for name in names)
+
+
+def _storyboard_sheet_cites(text, name):
+    """True when a panel line names a reference, singular or plural."""
+    target = _normalise_reference_name(name)
+    if len(target) < 2:
+        return False
+    return re.search(r"\b%s(?:e?s)?\b" % re.escape(target), text) is not None
+
+
+def _storyboard_sheet_reference_assets(assets, panel_texts):
+    """The character and prop stills this sheet's own lines cite.
+
+    The stills of the places those lines are in are attached separately, from
+    each location's own saved picture.
+
+    The stills keep the generated list order, so a reference holds the same
+    picture slot on every sheet that attaches it instead of moving with the
+    batch that happens to cite it.
+    """
+    text = " ".join(
+        " ".join(str(part or "").split()) for part in panel_texts or ()
+    )
+    selected = []
+    for key in ("character_list", "prop_list"):
+        for asset in assets.get(key) or []:
+            if not isinstance(asset, dict) or not _asset_exists(asset):
+                continue
+            if _storyboard_sheet_cites_pictures(text, asset):
+                selected.append(asset)
+    return selected
+
+
+def _storyboard_sheet_reference_key(pictures, chain=None):
+    """What a sheet attaches, for its cache key."""
+    parts = [
+        "%s:%s" % (asset.get("name"), asset.get("hash") or asset.get("file"))
+        for asset in pictures or ()
+    ]
+    if isinstance(chain, dict):
+        parts.append("chain:%s:%s" % (
+            chain.get("shot_id") or chain.get("name"),
+            chain.get("hash") or chain.get("file"),
+        ))
+    return _hash_text("|".join(parts))
+
+
+def _storyboard_sheet_digest(prompt, aspect_ratio, attempt, project_path,
+                             reference_key=""):
+    """One sheet's key: its panel prompts, its size, its pictures, its round."""
+    return _hash_text("|".join((
+        "storyboard-batch-v%d" % STORYBOARD_SHEET_KEY_VERSION,
+        str(prompt),
+        "aspect=%s" % (aspect_ratio or STORYBOARD_SHEET_ASPECT),
+        "%dx%d" % (STORYBOARD_PANEL_WIDTH, STORYBOARD_PANEL_HEIGHT),
+        "refs=%s" % (reference_key or ""),
+        "attempt=%d" % int(attempt),
+        _hash_text(project_path),
+    )))
+
+
+def _storyboard_sheet_seed(sheet_hash):
+    """A sheet's seed, derived from its key so a rerun draws the same sheet."""
+    return int(_hash_text("seed|%s" % sheet_hash)[:16], 16) % (1 << 63)
+
+
+def _storyboard_panel_digest(sheet_hash, shot_id, cell, settings, aspect_ratio,
+                             project_path, plate_hash=""):
+    """One storyboard's key: its batch, its shot, its plate and its polish."""
+    return _hash_text("|".join((
+        "storyboard-v%d" % STORYBOARD_SHEET_KEY_VERSION,
+        str(sheet_hash),
+        str(shot_id),
+        "storyboard=%02d" % (int(cell) + 1),
+        _storyboard_polish_signature(settings, aspect_ratio),
+        "plate=%s" % (plate_hash or ""),
+        _hash_text(project_path),
+    )))
+
+
+def _storyboard_sheet_batch(batch, panel_texts, values, old, settings,
+                            aspect_ratio, project_path, force=False,
+                            regenerate_target="", references=(), chain=None,
+                            location_stills=None, covered=(), states=None,
+                            scene_times=None, scene_breaks=None):
+    """One batch of up to 36 shots: each storyboard's prompt, pictures and key.
+
+    ``covered`` is the set of place keys the run has already storyboarded: a
+    batch is split by shot count, not by place, so the batch that opens in a
+    place an earlier batch covered is not the first storyboard there, even
+    when no place plate could be cut for it.
+    """
+    attempt = 0
+    for shot in batch:
+        cached = old.get(shot.get("id"))
+        if isinstance(cached, dict):
+            attempt = max(attempt, int(
+                cached.get("storyboard_attempt")
+                or cached.get("sheet_attempt") or 0
+            ))
+    if force or (
+        regenerate_target
+        and regenerate_target in {shot.get("id") for shot in batch}
+    ):
+        attempt += 1
+    references = [
+        asset for asset in (references or ()) if isinstance(asset, dict)
+    ]
+    anchors = _storyboard_sheet_anchors(values, aspect_ratio)
+    texts = [str(text or "").strip() for text in panel_texts or ()]
+    if scene_times is None:
+        scene_times = _storyboard_scene_times(batch)
+    if scene_breaks is None:
+        scene_breaks = _storyboard_scene_breaks(batch, scene_times)
+    scene_breaks = set(scene_breaks or ())
+    times = [
+        (scene_times or {}).get(shot.get("id"), "") for shot in batch
+    ]
+    places = _storyboard_panel_settings(texts, values, batch)
+    pictures = _storyboard_panel_pictures(
+        texts, references, places, location_stills, times=times,
+    )
+    casts = [_storyboard_panel_cast(text, values) for text in texts]
+    # A storyboard has a predecessor when the run has already storyboarded its
+    # place, whether that was earlier in this batch or in a batch before it:
+    # only the first storyboard a place ever gets has no frame to move off, so
+    # only that one sets the camera outright.
+    prequels = []
+    seen_places = set(covered or ())
+    states = states if isinstance(states, dict) else {}
+    # A clock jump and a new section that opens at another hour both leave the
+    # normal previous-panel camera wording. A jump that carries its blocking
+    # still has a predecessor; one with its own opening, and a section break,
+    # do not.
+    jumps = [
+        bool(index < len(batch) and (
+            _shot_time_jump(batch[index])
+            or batch[index].get("id") in scene_breaks
+        ))
+        for index in range(len(places))
+    ]
+    for index, panel_places in enumerate(places):
+        key = _storyboard_place_key(panel_places)
+        if jumps[index]:
+            # A jump that inherits the same-place arrangement keeps the
+            # predecessor to carry it; one that writes its own opening, and a
+            # section break, set their own stage. The place is still covered
+            # for the shots that carry on after it either way.
+            state = states.get(batch[index].get("id")) or {}
+            prequels.append(bool(state.get("inherited")))
+            if key:
+                seen_places.add(key)
+            continue
+        if not key:
+            # A line that names no place is in the place the last one named,
+            # so once the run has covered any place this frame follows one.
+            prequels.append(index > 0 or bool(seen_places))
+            continue
+        prequels.append(key in seen_places)
+        seen_places.add(key)
+    prompts = []
+    for index, text in enumerate(texts):
+        state = states.get(batch[index].get("id")) or {}
+        prompts.append(_storyboard_panel_prompt(
+            text, anchors, pictures[index], casts[index], places[index],
+            camera=_storyboard_panel_camera(index),
+            previous=prequels[index],
+            start_state=state.get("start_state", ""),
+            previous_end_state=state.get("previous_end_state", ""),
+            inherited=bool(state.get("inherited")),
+            time_of_day=times[index],
+            jump=jumps[index],
+        ))
+    # Every picture the sheet attaches is part of its key, the stills of its
+    # places included: regenerating a location re-renders its storyboards.
+    attached = []
+    for group in pictures:
+        for asset in group:
+            if asset not in attached:
+                attached.append(asset)
+    digest = _storyboard_sheet_digest(
+        "\n\n".join(prompts), aspect_ratio, attempt, project_path,
+        _storyboard_sheet_reference_key(attached, chain),
+    )
+    return {
+        "prompts": prompts,
+        "anchors": anchors,
+        "places": places,
+        "pictures": pictures,
+        "panels": [
+            {
+                "text": text,
+                "cast": casts[index],
+                "places": places[index],
+                "pictures": pictures[index],
+                "previous": prequels[index],
+                "prompt": prompts[index],
+                "start_state": (states.get(batch[index].get("id")) or {}).get(
+                    "start_state", "",
+                ),
+                "end_state": (states.get(batch[index].get("id")) or {}).get(
+                    "end_state", "",
+                ),
+                "inherited": bool(
+                    (states.get(batch[index].get("id")) or {}).get("inherited")
+                ),
+                "previous_end_state": (
+                    states.get(batch[index].get("id")) or {}
+                ).get("previous_end_state", ""),
+            }
+            for index, text in enumerate(texts)
+        ],
+        "hash": digest,
+        "attempt": attempt,
+    }
+
+
+def _render_storyboard_panel(*, prompt, seed, image_model, clip, image_vae,
+                             audio_vae, steps, sampler_name, scheduler,
+                             settings, use_h3_image, refs=None):
+    """One shot as one storyboard, at exactly 10752x4608."""
+    if use_h3_image:
+        return _run_h3_image_pass(
+            model=image_model, clip=clip, vae=image_vae, prompt=prompt,
+            refs=refs, seed=seed, settings=settings,
+            aspect_ratio=STORYBOARD_SHEET_ASPECT,
+            size=(STORYBOARD_PANEL_WIDTH, STORYBOARD_PANEL_HEIGHT),
+            dlss=False,
+        )
+    images, _positive = _run_image_pass(
+        model=image_model, clip=clip, vae=image_vae, audio_vae=audio_vae,
+        prompt=prompt, mode="reference" if refs is not None else "text",
+        refs=refs, seed=seed, steps=steps,
+        sampler_name=sampler_name, scheduler=scheduler,
+        aspect_ratio=STORYBOARD_SHEET_ASPECT,
+        megapixels=STORYBOARD_IMAGE_MEGAPIXELS,
+    )
+    return _resize_and_pad_image(
+        images, STORYBOARD_PANEL_WIDTH, STORYBOARD_PANEL_HEIGHT,
+        "black", H3_IMAGE_INTERPOLATION,
+    )
+
+
+class _StoryboardReferenceCache:
+    """The pictures a batch's storyboards cite, decoded once for the batch.
+
+    Every storyboard asks for its own subset, so the batch differs per
+    storyboard; the stills behind it do not, and decoding the same file 36
+    times would cost more than the renders. The cache keeps the batch's own
+    picture dicts, so a storyboard asks for one by identity.
+    """
+
+    def __init__(self, pictures):
+        self._assets = []
+        seen = set()
+        for picture in pictures or ():
+            if not isinstance(picture, dict):
+                continue
+            key = (
+                picture.get("name"),
+                picture.get("file") or picture.get("hash"),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            self._assets.append(picture)
+        self._batch = None
+        self._loaded = False
+
+    def _load(self):
+        """Decode the batch's pictures once, on the first storyboard to ask."""
+        if self._loaded:
+            return self._batch
+        self._loaded = True
+        if not self._assets:
+            return None
+        import torch
+
+        tensors = []
+        for asset in self._assets:
+            tensor = _load_asset_tensor(asset)
+            tensors.append(
+                _downscale_reference_batch(tensor, REFERENCE_CANVAS_SHORT_EDGE)
+            )
+        self._batch = torch.cat(_unify_reference_batch(tensors), dim=0)
+        return self._batch
+
+    def batch_for(self, pictures):
+        """The IMAGE batch for one storyboard's own pictures, or None."""
+        batch = self._load()
+        if batch is None:
+            return None
+        positions = []
+        for picture in pictures or ():
+            for index, asset in enumerate(self._assets):
+                if asset is picture:
+                    positions.append(index)
+                    break
+        if not positions:
+            return None
+        if positions == list(range(len(self._assets))):
+            return batch
+        import torch
+        return torch.cat(
+            [batch[index:index + 1] for index in positions], dim=0,
+        )
+
+
+def _storyboard_grade_reference(asset):
+    """The saved storyboard the first of a batch is graded against."""
+    try:
+        tensor = _load_asset_tensor(asset)
+    except Exception as error:
+        raise RuntimeError(
+            "[FilmAuteurStudio] storyboard picture %s cannot be read: %s"
+            % (asset.get("name"), error)
+        )
+    return _downscale_reference_batch(tensor, REFERENCE_CANVAS_SHORT_EDGE)
+
+
+#: A frame is sampled on this coarse grid for its grade: only whole-frame
+#: statistics survive it, never a sky, a lawn or a wall at its own position.
+STORYBOARD_GRADE_SAMPLE_STEP = 16
+
+
+def _storyboard_grade_levels(frames):
+    """One frame's global grade: per-channel mean and spread, as floats.
+
+    The sample is a coarse stride over the frame rather than a blur, so the
+    measurement is the same wherever a thing sits in the picture: moving a
+    lawn from the left to the right of the frame does not change a level.
+    """
+    shape = tuple(int(value) for value in (getattr(frames, "shape", ()) or ()))
+    if len(shape) != 4:
+        return [], []
+    channels = shape[-1]
+    probe = frames[
+        ..., ::STORYBOARD_GRADE_SAMPLE_STEP, ::STORYBOARD_GRADE_SAMPLE_STEP, :
+    ]
+    flat = probe.reshape(-1, channels)
+    mean = flat.mean(dim=0)
+    spread = flat.std(dim=0, unbiased=False)
+    return (
+        [float(value) for value in mean],
+        [float(value) for value in spread],
+    )
+
+
+def _storyboard_grade_lock(panel, reference, tone=STORYBOARD_TONE_LOCK,
+                           chroma=STORYBOARD_CHROMA_LOCK):
+    """Match one panel's grade to the panel before it, globally.
+
+    Exposure, white balance and colour are matched as one gain and one offset
+    per channel, measured over the whole frame, so the grade, key light and
+    wardrobe palette carry from storyboard to storyboard while nothing of the
+    reference sits where it sat. A spatial low-frequency match -- the shot
+    chain's -- laid the predecessor's sky, lawn and pavement onto the new
+    frame at the same pixel positions, which ghosted one storyboard's ground
+    into the next and drained the colour the new frame actually had.
+
+    The spread ratio carries saturation and colour cast, the mean difference
+    carries exposure and white balance, and neither can move a pixel sideways.
+    A panel with no predecessor is returned as it is.
+    """
+    if panel is None or reference is None:
+        return panel
+    frame = panel[..., :3]
+    if (
+        int(reference.shape[1]), int(reference.shape[2]),
+    ) != (int(frame.shape[1]), int(frame.shape[2])):
+        reference = _resize_and_pad_image(
+            reference, int(frame.shape[2]), int(frame.shape[1]),
+            "black", "bilinear",
+        )
+    panel_mean, panel_spread = _storyboard_grade_levels(frame)
+    ref_mean, ref_spread = _storyboard_grade_levels(reference)
+    if not panel_mean or not ref_mean:
+        return panel
+    gains = []
+    offsets = []
+    for index, level in enumerate(panel_mean):
+        ratio = ref_spread[index] / max(panel_spread[index], 1e-4)
+        ratio = min(2.0, max(0.5, ratio))
+        gains.append(1.0 + (ratio - 1.0) * float(chroma))
+        offsets.append((ref_mean[index] - level) * float(tone))
+    import torch
+
+    def levels(values):
+        return torch.tensor(
+            values, dtype=frame.dtype, device=frame.device,
+        ).reshape(1, 1, 1, -1)
+
+    mean = levels(panel_mean)
+    locked = (frame - mean) * levels(gains) + mean + levels(offsets)
+    locked = locked.clamp(0.0, 1.0)
+    if int(panel.shape[-1]) > 3:
+        locked = torch.cat([locked, panel[..., 3:]], dim=-1)
+    return locked
+
+
+def _storyboard_panel_refs(cache, pictures, plate=None):
+    """One storyboard's picture batch: its place plate, then its own pictures."""
+    parts = []
+    if plate is not None:
+        parts.append(plate)
+    static = cache.batch_for(pictures or ())
+    if static is not None:
+        parts.extend(
+            static[index:index + 1] for index in range(int(static.shape[0]))
+        )
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    import torch
+
+    return torch.cat(_unify_reference_batch(parts), dim=0)
+
+
+def _render_storyboard(*, prompt, text, label, seed, pictures, plate, cache,
+                       values, image_model, clip, image_vae, audio_vae, steps,
+                       sampler_name, scheduler, settings, use_h3_image):
+    """One storyboard: its own full frame, guarded against a cast it lacks.
+
+    The frame is generated at 10752x4608 with its place plate and the pictures
+    its own line cites attached, and a render that shows more faces than the
+    people the line names is drawn again with the next seed, up to
+    STORYBOARD_FACE_ATTEMPTS times. Its last render is kept, so the guard can
+    never stop a film from being storyboarded.
+    """
+    refs = _storyboard_panel_refs(cache, pictures, plate)
+    checked = bool(_storyboard_character_names(values or {}))
+    tile = None
+    attempt_prompt = prompt
+    for round_index in range(STORYBOARD_FACE_ATTEMPTS + 1):
+        tile = _render_storyboard_panel(
+            prompt=attempt_prompt, seed=(int(seed) + round_index) % (1 << 63),
+            image_model=image_model, clip=clip, image_vae=image_vae,
+            audio_vae=audio_vae, steps=steps, sampler_name=sampler_name,
+            scheduler=scheduler, settings=settings,
+            use_h3_image=use_h3_image, refs=refs,
+        )
+        if not checked:
+            break
+        problem = _storyboard_duplicate_panel(
+            [tile], [text], values or {}, settings,
+        )
+        if problem is STORYBOARD_GUARD_SKIPPED:
+            checked = False
+            break
+        if problem is None:
+            break
+        print(
+            "[FilmAuteurStudio] storyboard face guard: %s shows %d face(s) "
+            "for %d named person(s)%s"
+            % (
+                label, problem["faces"], problem["people"],
+                "; re-rendering" if round_index < STORYBOARD_FACE_ATTEMPTS
+                else "; keeping this storyboard",
+            )
+        )
+        if round_index < STORYBOARD_FACE_ATTEMPTS:
+            tile = None
+            attempt_prompt = "%s\n\n%s" % (
+                prompt,
+                STORYBOARD_PANEL_RETRY_RULE % (problem["faces"], problem["people"]),
+            )
+            _release_generation_memory()
+    return tile
+
+
+def _storyboard_place_key(places):
+    """The name a storyboard's places are tracked under, or ""."""
+    return "|".join(name for name, _body in places or ())
+
+
+def _storyboard_panel_face_boxes(image, settings):
+    """The face boxes one storyboard shows, from the face detailer's detector."""
+    from .nodes_film import detect_faces
+
+    settings = settings if isinstance(settings, dict) else {}
+    faces, _source = detect_faces(
+        image,
+        detector=str(settings.get("face_detector") or "auto"),
+        model_path=str(settings.get("face_detector_model") or ""),
+        confidence=float(settings.get("face_confidence", 0.35) or 0.35),
+        sam3_prompt=str(settings.get("sam3_prompt") or "head"),
+        sam3_keep_loaded=True,
+    )
+    return list(faces or ())
+
+
+def _storyboard_place_crop(image, boxes):
+    """One frame cut to its widest people-free column band, or None.
+
+    Each face box is widened into the body it belongs to, and the frame is cut
+    to the widest band no body crosses, so the plate carries architecture and
+    never a face, a body or a costume. A band narrower than a quarter of the
+    frame is not a usable view of the set, so then there is no plate at all.
+    """
+    shape = tuple(int(value) for value in (getattr(image, "shape", ()) or ()))
+    if len(shape) != 4:
+        return None
+    width = shape[2]
+    spans = []
+    for box in boxes or ():
+        try:
+            x = float(box[0])
+            w = float(box[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        spans.append((max(0.0, x - w * 1.1), min(float(width), x + w * 2.2)))
+    if not spans:
+        return image
+    spans.sort()
+    bands = []
+    cursor = 0.0
+    for left, right in spans:
+        if left > cursor:
+            bands.append((cursor, left))
+        cursor = max(cursor, right)
+    if cursor < width:
+        bands.append((cursor, float(width)))
+    if not bands:
+        return None
+    left, right = max(bands, key=lambda band: band[1] - band[0])
+    if right - left < width * 0.25:
+        return None
+    x0 = int(round(left))
+    x1 = int(round(right))
+    if x1 - x0 < 64:
+        return None
+    return image[:, :, x0:x1, :]
+
+
+def _storyboard_place_plate(image, places, cast, settings):
+    """One storyboard's frame as a place plate, with its people cropped away.
+
+    The plate is trusted only when the detector finds at least as many faces as
+    the storyboard's own cast names: a frame with a person it missed could
+    carry that person into the next storyboard, so no plate is produced. A
+    frame that names nobody and shows no face is the set itself.
+    """
+    try:
+        boxes = _storyboard_panel_face_boxes(image, settings)
+    except Exception as error:
+        print("[FilmAuteurStudio] storyboard place plate skipped: %s" % error)
+        return None
+    if not boxes:
+        return None if cast else image
+    if cast and len(boxes) < len(cast):
+        print(
+            "[FilmAuteurStudio] storyboard place plate skipped: %d face(s) "
+            "for %d named person(s)" % (len(boxes), len(cast))
+        )
+        return None
+    return _storyboard_place_crop(image, boxes)
+
+
+def _storyboard_final_frame(image):
+    """A storyboard's full frame, reduced to exactly 7392x3168."""
+    shape = tuple(int(value) for value in (getattr(image, "shape", ()) or ()))
+    if len(shape) != 4:
+        return image
+    if shape[1:3] == (STORYBOARD_FINAL_HEIGHT, STORYBOARD_FINAL_WIDTH):
+        return image
+    import torch
+    frames = image.permute(0, 3, 1, 2)
+    frames = torch.nn.functional.interpolate(
+        frames, size=(STORYBOARD_FINAL_HEIGHT, STORYBOARD_FINAL_WIDTH),
+        mode="bilinear", align_corners=False, antialias=True,
+    )
+    return frames.permute(0, 2, 3, 1).clamp(0.0, 1.0)
+
+
+def _storyboard_character_names(values):
+    """Each character of the cast, as the names a panel line can cite."""
+    entries = []
+    for entry in _list_entries((values or {}).get("character_list")):
+        names = [entry.get("name")]
+        aliases = entry.get("aliases")
+        if isinstance(aliases, (list, tuple)):
+            names.extend(aliases)
+        cleaned = []
+        for name in names:
+            text = " ".join(str(name or "").split())
+            if (len(_normalise_reference_name(text)) >= 2
+                    and text not in cleaned):
+                cleaned.append(text)
+        if cleaned:
+            entries.append(tuple(cleaned))
+    return entries
+
+
+def _storyboard_panel_people(text, characters):
+    """How many registered characters one panel line names."""
+    text = _normalise_reference_name(text)
+    return sum(
+        1 for names in characters
+        if any(_storyboard_sheet_cites(text, name) for name in names)
+    )
+
+
+def _storyboard_panel_faces(image, settings):
+    """The faces one storyboard shows, from the face detailer's detector."""
+    return len(_storyboard_panel_face_boxes(image, settings) or ())
+
+
+#: Returned by _storyboard_duplicate_panel when the detector cannot run.
+STORYBOARD_GUARD_SKIPPED = object()
+
+
+def _storyboard_duplicate_panel(cells, panel_texts, values, settings):
+    """The first panel that shows more faces than the people it names.
+
+    Each panel is compared with the registered characters its own line cites,
+    so a render that cloned or added a person is caught before it reaches a
+    shot. A detector that cannot run -- missing package, model or runtime --
+    returns STORYBOARD_GUARD_SKIPPED with one message, so the caller can tell
+    "no problem" from "never checked" and does not re-render for a guard that
+    is not working.
+    """
+    characters = _storyboard_character_names(values)
+    if not characters:
+        return None
+    for index, text in enumerate(panel_texts):
+        if index >= len(cells):
+            break
+        people = _storyboard_panel_people(text, characters)
+        # A shot that names no registered character is not held to a count:
+        # its prompt names no cast, so how many people it shows is whatever
+        # its own line describes, and there is nothing to over-count.
+        if people < 1:
+            continue
+        try:
+            faces = _storyboard_panel_faces(cells[index], settings)
+        except Exception as error:
+            print(
+                "[FilmAuteurStudio] storyboard face guard skipped: %s"
+                % error
+            )
+            return STORYBOARD_GUARD_SKIPPED
+        if faces > people:
+            return {
+                "panel": index + 1,
+                "text": text,
+                "faces": faces,
+                "people": people,
+            }
+    return None
+
+
+def _shot_prompt(text, local_index):
+    text = str(text or "")
+    try:
+        from .nodes_film import _prompt_for_shot
+        prompt = _prompt_for_shot(text, local_index, "")
+    except Exception:
+        prompt = text
+    if prompt != text:
+        return prompt
+    # Film Auteur's splitter needs the integrated_multimodal_description block.
+    # A plain [Shot N] prompt is isolated here so one keyframe renders per shot.
+    headers = list(re.finditer(r"\[\s*shot\s+(\d+)\s*\]", text, re.IGNORECASE))
+    if len(headers) <= 1:
+        return prompt
+    selected = next(
+        (index for index, header in enumerate(headers)
+         if int(header.group(1)) == int(local_index)),
+        None,
+    )
+    if selected is None:
+        return prompt
+    end = headers[selected + 1].start() if selected + 1 < len(headers) else len(text)
+    preamble = text[:headers[0].start()].strip()
+    shot = text[headers[selected].start():end].strip()
+    return "\n\n".join(part for part in (preamble, shot) if part)
+
+
+#: A spoken line in a shot's beat sheet, as the screenwriter records it:
+#: ``NAME says in <delivery>: "line"``. H3 renders its audio channel from the
+#: prompt's soundscape, and the shot list keeps only ambience there, so a shot
+#: that talks has to name its words in the soundscape or the pass comes back as
+#: room tone -- the same failure the locked character voices had.
+_SHOT_SPOKEN_LINE_RE = re.compile(
+    r"(?P<speaker>(?:<Subject\s+\d+>|[A-Z][A-Z0-9 .'\u2019\-]{0,40}?))"
+    r"(?:\s+[a-z][\w'\u2019\-]*){0,6}?\s+says"
+    r"(?:\s+in\s+(?P<delivery>[^:\n\"\u201c\u201d]{1,60}?))?\s*:\s*"
+    r"[\"\u201c](?P<line>[^\"\u201d]+)[\"\u201d]"
+)
+#: The closing line of a speaking shot's soundscape, the same instruction the
+#: locked character voices use so the pass renders audible speech.
+_SHOT_SOUNDSCAPE_VOICE = (
+    "The speech sits above the ambience and the action sounds."
+)
+#: The ambience lines the writer emits when it has nothing specific to say. A
+#: shot that carries one of these is given the scene's real sounds below: an
+#: "ambient sound" instruction alone renders as a faint bed, which is what a
+#: silent shot's audio file sounded like.
+_SHOT_GENERIC_SOUNDSCAPE = re.compile(
+    r"(?i)^\s*(?:natural\s+ambient\s+sound(?:\s+that\s+fits\s+(?:each\s+environment|the\s+scene))?"
+    r"|low\s+ambient\s+room\s+tone(?:\s+that\s+fits\s+the\s+space)?"
+    r"|faint,?\s+quiet\s+studio\s+room\s+tone|quiet\s+room\s+tone|room\s+tone"
+    r"|silence|silent|none)\s*[.!]?\s*$"
+)
+#: H3 reads a soundscape of ``N/A`` as an instruction for complete silence.
+#: The writer's own template uses it for "no music", and a language model
+#: can copy the habit into the soundscape; a shot then renders silent while
+#: its prompt looks filled in. This matcher catches those markers (including
+#: a trailing explanation) so the shot is given real sounds instead.
+_SHOT_SILENT_SOUNDSCAPE = re.compile(
+    r"(?i)^\s*(?:n/?a|none|silence|silent|not\s+applicable"
+    r"|nothing(?:\s+(?:audible|is\s+audible))?"
+    r"|(?:there\s+is\s+)?no\s+(?:sound|audio|ambience))"
+    r"(?:\s*[.!]?\s*$|\s*[-\u2013\u2014:;].*$)"
+)
+_SHOT_PUNCTUATION_ONLY = re.compile(r"^[\s.\-\u2013\u2014\u2026]+$")
+
+
+def _shot_soundscape_is_generic(soundscape):
+    """Whether a soundscape asks for nothing H3 can actually render."""
+    text = str(soundscape or "").strip()
+    return (
+        not text
+        or _SHOT_PUNCTUATION_ONLY.match(text) is not None
+        or _SHOT_GENERIC_SOUNDSCAPE.match(text) is not None
+        or _SHOT_SILENT_SOUNDSCAPE.match(text) is not None
+    )
+
+
+#: Concrete ambience for a shot whose writer named no sound. H3 renders the
+#: sounds it is told by name; "ambient sound" alone comes back as silence.
+_SHOT_PLACE_BEDS = (
+    (r"\b(?:street|alley|road|avenue|sidewalk|city|traffic|crossing|parking|taxi|bus|train)\b",
+     "distant traffic, air movement and the sounds of the street"),
+    (r"\b(?:forest|woods|woodland|park|garden|field|meadow|jungle|trees?)\b",
+     "wind in the leaves, birds and insects"),
+    (r"\b(?:beach|shore|ocean|sea|harbou?r|pier|dock|river|lake|waterfall)\b",
+     "water, wind and the sounds of the shore"),
+    (r"\b(?:rain|storm|thunder|downpour|snow|blizzard)\b",
+     "weather, wind and the sounds of the open air"),
+    (r"\b(?:bar|cafe|restaurant|club|party|market|crowd|school|church)\b",
+     "crowd murmur, glassware and room tone"),
+    (r"\b(?:factory|warehouse|machine|workshop|garage|hangar|lab)\b",
+     "machinery hum and room tone"),
+    (r"\b(?:office|kitchen|room|house|apartment|hall|corridor|bedroom|living|studio)\b",
+     "room tone, air movement and the small sounds of the space"),
+)
+_SHOT_INTERIOR_BED = "room tone, air movement and the small sounds of the space"
+_SHOT_EXTERIOR_BED = "air movement, distant traffic and the sounds of the place"
+
+
+def _shot_scene_bed(text):
+    """Name the sounds a shot's own place makes, for a soundscape that names none."""
+    text = str(text or "")
+    slug = _SHOT_SLUG_RE.search(text)
+    if slug is not None:
+        slug_text = slug.group(0)
+        for pattern, bed in _SHOT_PLACE_BEDS:
+            if re.search(pattern, slug_text, re.IGNORECASE):
+                return bed
+        if re.search(r"\b(?:EXT|I/E)\.?", slug_text, re.IGNORECASE):
+            return _SHOT_EXTERIOR_BED
+        return _SHOT_INTERIOR_BED
+    for pattern, bed in _SHOT_PLACE_BEDS:
+        if re.search(pattern, text, re.IGNORECASE):
+            return bed
+    return _SHOT_INTERIOR_BED
+#: Sounds a shot's own action makes. The audio pass is told these by name, so
+#: H3 has events to render instead of only a place's ambience.
+_SHOT_SOUND_CUES = (
+    (r"\b(?:footsteps?|walk(?:s|ed|ing)?|step(?:s|ped|ping)?|strid(?:e|es|ing)|run(?:s|ning)?|ran|march(?:es|ed|ing)?|hurr(?:y|ies|ied)|sprint(?:s|ed|ing)?)\b", "footsteps"),
+    (r"\b(?:doors?|doorway|gate|gates)\b", "a door moving"),
+    (r"\b(?:car|cars|truck|trucks|van|vans|taxi|bus|engine|engines|motorcycle|motorbike)\b", "a vehicle engine"),
+    (r"\b(?:rain|rains|raining|downpour|drizzle|storm|storms|thunder|lightning)\b", "rain and thunder"),
+    (r"\b(?:wind|windy|breeze|gust|gusts|gale)\b", "wind"),
+    # "tap" alone is a knock and "waves" can be a hand: only water's own words.
+    (r"\b(?:water|river|ocean|sea|surf|splash(?:es|ed|ing)?|faucet|shower|drip(?:s|ped|ping)?|tap running|running tap|tap water|crashing waves|ocean waves)\b", "water"),
+    (r"\b(?:flames?|burn(?:s|ing|ed)?|fireplace|bonfire|campfire|crackl(?:e|es|ing)|embers?|hearth)\b", "fire"),
+    (r"\b(?:gun|guns|pistol|rifle|gunshot|gunfire)\b", "a gunshot"),
+    (r"\b(?:glass|window|windows|bottle|bottles|cup|cups|mug|mugs|shatter(?:s|ed|ing)?|clink(?:s|ed|ing)?)\b", "glass and crockery"),
+    # A phone rings; a ring is also jewellery, and a buzz can be anything.
+    (r"\b(?:phone|phones|telephone|ringtone|phone buzz(?:es|ing)?|phone vibrat(?:e|es|ing))\b", "a phone"),
+    (r"\b(?:crowd|crowds|chatter|murmur|voices|applause|cheer(?:s|ed|ing)?)\b", "a crowd"),
+    (r"\b(?:bird|birds|seagull|seagulls|crow|crows|owl|owls|insects?|crickets?)\b", "birds and insects"),
+    # "saw" is usually the past tense of see and "drill" a rehearsal: only the
+    # tool's own words count, never the bare word.
+    (r"\b(?:machine|machines|machinery|factory|generator|power drill|electric drill|drill bit|circular saw|chain ?saw|hand saw|power saw)\b", "machinery"),
+    (r"\b(?:keyboard|typing|keys|click(?:s|ed|ing)?)\b", "keys clicking"),
+    (r"\b(?:paper|papers|pages?|book|books|letter|letters|envelope|newspaper)\b", "paper"),
+    (r"\b(?:cloth|fabric|coat|jacket|curtain|curtains|sleeve|sleeves|bag|bags|zipper)\b", "cloth"),
+    # A camera can pan across a room: only a pan that holds food counts.
+    (r"\b(?:kitchen|kettle|frying pan|plate|plates|cutlery|food|cook(?:s|ed|ing)?|frying|sizzl(?:e|es|ing))\b", "kitchen sounds"),
+    # Tree bark is not a dog.
+    (r"\b(?:dog|dogs|barks|barked|barking|cat|cats|meow(?:s|ing)?|horse|horses|hooves|hoof)\b", "an animal"),
+    (r"\b(?:alarm|alarms|siren|sirens|beep(?:s|ing)?|buzzer|buzzers)\b", "an alarm"),
+    (r"\b(?:music|radio|song|songs|singing|sings|band|guitar|piano)\b", "music"),
+    # "break" is a rest as often as it is a smash.
+    (r"\b(?:punch(?:es|ed|ing)?|slam(?:s|med|ming)?|crash(?:es|ed|ing)?|impact|collision|smash(?:es|ed|ing)?|shatter(?:s|ed|ing)?|thud|thuds)\b", "a hard impact"),
+    (r"\b(?:breath(?:s|ing)?|breathe(?:s|d|ing)?|sigh(?:s|ed|ing)?|gasp(?:s|ed|ing)?|pant(?:s|ed|ing)?)\b", "breathing"),
+)
+
+#: A spoken line in a shot's text: a name, a speech verb, an optional delivery
+#: ("in a low voice") and the quoted words.
+_SHOT_SPEECH_RE = re.compile(
+    r"\b(?P<verb>says|said|speaks|whispers|shouts|mutters|asks|replies|answers|yells|adds)\b"
+    r"(?:\s+(?:in|with)\s+(?P<delivery>(?:an?\s+)?[^:\"\n]{0,60}?))?"
+    r"\s*:\s*\"(?P<line>[^\"]+)\"",
+    re.IGNORECASE,
+)
+_SHOT_SPEAKER_RE = re.compile(r"\b([A-Z][A-Za-z'.\-]+(?:\s+[A-Z][A-Za-z'.\-]+)?)\b")
+_SHOT_SPEAKER_STOPWORDS = frozenset((
+    "the", "a", "an", "and", "but", "he", "she", "they", "it", "we", "i",
+    "his", "her", "their", "then", "when", "while", "as", "at", "in", "on",
+    "shot", "wide", "medium", "close", "cut", "n/a",
+    # Scene-heading words: a slug's place and time are never a speaker.
+    "int", "ext", "int./ext", "ext./int", "i/e", "day", "night", "dawn",
+    "dusk", "morning", "evening", "afternoon", "sunset", "sunrise",
+    "midday", "continuous", "later", "moments later", "magic hour",
+    "nightfall", "daybreak",
+))
+#: A scene heading inside a shot's prose: INT./EXT. PLACE - TIME. Its place
+#: and time are not names, so the heading is removed before a speaker is read.
+_SHOT_SLUG_RE = re.compile(
+    r"\b(?:INT\.?\s*/\s*EXT\.?|EXT\.?\s*/\s*INT\.?|INT\.?|EXT\.?|I/E\.?)"
+    r"\s+[^.\n]{1,80}?\s*[-\u2013\u2014]\s*"
+    r"(?:MOMENTS LATER|MAGIC HOUR|CONTINUOUS|AFTERNOON|NIGHTFALL|DAYBREAK|"
+    r"MIDDAY|MORNING|EVENING|SUNSET|SUNRISE|LATER|NIGHT|DAWN|DUSK|DAY)\b\.?",
+    re.IGNORECASE,
+)
+#: A line can name its speaker by pronoun ("He says") when it names no name.
+_SHOT_PRONOUN_RE = re.compile(r"\b(he|she|they)\b", re.IGNORECASE)
+#: The same line as written in a soundscape, so a copy is not named twice.
+_SHOT_SPOKEN_LINE_RE = re.compile(
+    r"\b[A-Z][A-Za-z'.\-]*(?:\s+[A-Z][A-Za-z'.\-]*)?[^:\"\n]{0,80}?"
+    r"\b(?:says|said|speaks|whispers|shouts|mutters|asks|replies|answers|yells|adds)\b"
+    r"(?:\s+(?:in|with)\s+(?:an?\s+)?[^:\"\n]{0,60}?)?\s*:\s*\"[^\"]+\"\.?",
+    re.IGNORECASE,
+)
+
+
+def _shot_spoken_lines(prompt, beats=""):
+    """The (speaker, delivery, line) triples a shot's text speaks."""
+    spoken = []
+    for source in (str(beats or ""), str(prompt or "")):
+        for match in _SHOT_SPEECH_RE.finditer(source):
+            window = _SHOT_SLUG_RE.sub(
+                " ", source[max(0, match.start() - 90):match.start()]
+            )
+            names = [
+                name.strip() for name in _SHOT_SPEAKER_RE.findall(window)
+                if name.strip()
+                and name.strip().casefold() not in _SHOT_SPEAKER_STOPWORDS
+            ]
+            speaker = names[-1] if names else ""
+            if not speaker:
+                pronouns = _SHOT_PRONOUN_RE.findall(window)
+                if pronouns:
+                    speaker = pronouns[-1].title()
+            delivery = " ".join((match.group("delivery") or "").split())
+            line = " ".join(match.group("line").split())
+            entry = (speaker, delivery, line)
+            if entry not in spoken:
+                spoken.append(entry)
+    return spoken
+
+
+_SHOT_ACTION_MARKER = re.compile(r"\[\s*shot\s+\d+\s*\]", re.IGNORECASE)
+
+
+def _shot_action_text(prompt):
+    """The shot's own action line: everything after its last [Shot N] marker."""
+    text = str(prompt or "")
+    markers = list(_SHOT_ACTION_MARKER.finditer(text))
+    return text[markers[-1].end():] if markers else ""
+
+
+def _shot_sound_cues(*texts):
+    """The audible events a shot's own action names, in a fixed order."""
+    cues = []
+    for pattern, cue in _SHOT_SOUND_CUES:
+        if cue in cues:
+            continue
+        if any(re.search(pattern, str(text or ""), re.IGNORECASE) for text in texts):
+            cues.append(cue)
+    return cues
+
+
+def _shot_soundscape_text(ambience, spoken, cues=(), scene=""):
+    """One soundscape that names the ambience, the shot's sounds and every word."""
+    base = " ".join(str(ambience or "").split()).strip(" .")
+    if _shot_soundscape_is_generic(base):
+        # A generic line (or H3's N/A silence marker) is what renders as
+        # silence: name the sounds the shot's own place makes instead.
+        parts = ["%s are present and clearly audible." % _shot_scene_bed(scene)]
+    else:
+        parts = [base + "."]
+    cues = list(cues)[:6]
+    if cues:
+        if len(cues) == 1:
+            listed = cues[0]
+        elif len(cues) == 2:
+            listed = "%s and %s" % (cues[0], cues[1])
+        else:
+            listed = "%s and %s" % (", ".join(cues[:-1]), cues[-1])
+        parts.append(
+            "The shot's own sounds are close and clearly audible: %s." % listed
+        )
+    for speaker, delivery, line in spoken:
+        # The line keeps its own closing punctuation inside the quotes.
+        line = line.rstrip()
+        ending = "" if line.endswith((".", "!", "?", "\u2026")) else "."
+        off_screen = ("off-screen" in delivery.casefold()
+                      or "voiceover" in delivery.casefold())
+        spoken_in = (" in " + delivery) if delivery else ""
+        if not speaker:
+            # A line whose speaker is not named still has to be heard; only
+            # the attribution is dropped, never the words.
+            if off_screen:
+                parts.append(
+                    'The line is spoken off-screen, close and clearly audible: "%s"%s'
+                    % (line, ending)
+                )
+            else:
+                parts.append(
+                    'The line is spoken%s, close and clearly audible: "%s"%s'
+                    % (spoken_in, line, ending)
+                )
+        elif off_screen:
+            parts.append(
+                '%s speaks off-screen, close and clearly audible: "%s"%s'
+                % (speaker, line, ending)
+            )
+        else:
+            parts.append(
+                '%s says%s, close and clearly audible, with their lips moving '
+                'with the words: "%s"%s'
+                % (speaker, spoken_in, line, ending)
+            )
+    if spoken:
+        parts.append(_SHOT_SOUNDSCAPE_VOICE)
+    parts.append("The mix is full and present at a natural recorded level.")
+    return " ".join(parts)
+
+
+def _shot_soundscape_prompt(prompt, beats=""):
+    """Name the shot's sounds and words in its soundscape.
+
+    H3 renders its audio channel from the prompt's soundscape. The writer's
+    soundscape describes the place, not the shot, and a generic "ambient sound"
+    line renders as a faint bed -- which is what a shot with no audio sounded
+    like. The shot's own action and beats are read for the sounds they make,
+    and a shot that speaks names its words here too. A shot whose soundscape
+    already names real sound and says nothing is left exactly as it is, so its
+    prompt and hash do not move.
+    """
+    text = str(prompt or "")
+    spoken = _shot_spoken_lines(text, beats)
+    cues = _shot_sound_cues(_shot_action_text(text), beats)
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header is not None and header.group(1).casefold() == "overall_soundscape":
+            start = index
+            break
+    if start is None:
+        # A shot with no soundscape section has nothing asking H3 for sound at
+        # all, so one is added for every shot, speaking or not.
+        block = "overall_soundscape:\n" + _shot_soundscape_text("", spoken, cues, scene=text)
+        head = text.rstrip()
+        return (head + "\n\n" + block) if head else block
+    stop = len(lines)
+    for index in range(start + 1, len(lines)):
+        if _PROMPT_SECTION_HEADER_RE.match(lines[index]) is not None:
+            stop = index
+            break
+    ambience = " ".join(" ".join(lines[start + 1:stop]).split())
+    # A hand-written soundscape may already quote the line; the clause below
+    # names it, so that copy is removed here rather than said twice.
+    ambience = " ".join(_SHOT_SPOKEN_LINE_RE.sub(" ", ambience).split())
+    if not (spoken or cues or _shot_soundscape_is_generic(ambience)):
+        return text
+    block = ["overall_soundscape:", _shot_soundscape_text(
+        ambience, spoken, cues, scene=text
+    )]
+    tail = lines[stop:]
+    if tail:
+        block.append("")
+    return "\n".join(lines[:start] + block + tail)
+
+
+def _shot_soundscape_line(prompt, limit=240):
+    """The soundscape H3 is given, on one line, so a silent pass can be read."""
+    text = str(prompt or "")
+    marker = "overall_soundscape:"
+    if marker not in text:
+        return "(none)"
+    section = text.split(marker, 1)[1].split("non_diegetic_music:", 1)[0]
+    section = " ".join(section.split())
+    return section[:limit] + ("..." if len(section) > limit else "")
+
+
+def _load_video_frames(asset, width=None, height=None, *, last=None, end_seconds=None,
+                       start_seconds=None, first=None, index=None, sample=True):
+    """Decode a clip to an H3 IMAGE batch at 24 fps.
+
+    ``last`` keeps only the final frames, ending at ``end_seconds`` when given.
+    Only that end is decoded, so a rendered shot's tail costs a few frames
+    rather than the whole clip.  ``start_seconds`` skips to a window before
+    ``first`` is counted, so the frames after a trimmed head join can be read
+    without decoding the hidden opening. ``first`` stops at the opening frames,
+    which turns a location clip into one establishing picture. ``index`` keeps
+    one frame of the clip, so a keyframe can take its own viewpoint from a
+    location's orbit. ``sample`` applies the location reference's every-sixth
+    frame filter; pass False for a clip that is being spliced, where every
+    original frame has to survive.
+    """
+    import numpy as np
+    import torch
+    try:
+        import av
+    except Exception as error:
+        raise RuntimeError("reading a clip needs PyAV (av)") from error
+    name = asset.get("reference_file") or asset.get("file")
+    path = _asset_path({"file": name})
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError("clip is missing: %s" % path)
+    tail = max(1, int(last)) if last else 0
+    head = max(1, int(first)) if first else 0
+    index = max(0, int(index)) if index is not None else None
+    end = float(end_seconds) if end_seconds and float(end_seconds) > 0 else None
+    start = float(start_seconds) if start_seconds and float(start_seconds) > 0 else None
+    frames = []
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        rate = float(stream.average_rate or 24.0)
+        duration = (
+            float(stream.duration * stream.time_base)
+            if stream.duration and stream.time_base else None
+        )
+        boundary = duration
+        if end is not None:
+            boundary = end if duration is None else min(duration, end)
+        if start is not None and stream.time_base:
+            # Seek to the keyframe at or before the window; frames before the
+            # join are skipped below, so the first kept frame is the true one.
+            try:
+                container.seek(int(start / float(stream.time_base)),
+                               stream=stream, backward=True)
+            except Exception:
+                pass
+        if tail and boundary and stream.time_base:
+            # Seek near the end, one spare second back, so a long clip is not
+            # decoded in full to keep its last few frames.
+            seek_to = boundary - (tail + int(round(rate))) / rate
+            if seek_to > 0.0:
+                try:
+                    container.seek(int(seek_to / float(stream.time_base)),
+                                   stream=stream, backward=True)
+                except Exception:
+                    pass
+        for frame in container.decode(stream):
+            frame_time = float(frame.time or 0.0)
+            if start is not None and frame_time < start - 0.5 / rate:
+                continue
+            if end is not None and frame_time > end + 1e-6:
+                break
+            if width and height:
+                frame = frame.reformat(width=int(width), height=int(height))
+            elif tail and max(frame.width, frame.height) > 1280:
+                scale = 1280.0 / float(max(frame.width, frame.height))
+                frame = frame.reformat(
+                    width=max(2, int(frame.width * scale) // 2 * 2),
+                    height=max(2, int(frame.height * scale) // 2 * 2),
+                )
+            array = frame.to_ndarray(format="rgb24")
+            frames.append(torch.from_numpy(np.ascontiguousarray(array)).float() / 255.0)
+            if head and len(frames) >= head:
+                break
+            if index is not None and len(frames) > index:
+                break
+            if tail and len(frames) > tail * 3:
+                frames = frames[-tail:]
+    if not frames:
+        raise RuntimeError("clip decoded to no frames: %s" % path)
+    if index is not None:
+        return torch.stack([frames[min(index, len(frames) - 1)]], dim=0)
+    if head:
+        batch = torch.stack(frames[:head], dim=0)
+    else:
+        batch = torch.stack(frames[-tail:] if tail else frames, dim=0)
+        if not tail and sample and not asset.get("reference_file"):
+            batch = _filter_location_frames(batch)
+    return batch
+def _shot_has_keyframe(assets, shot):
+    """Whether a shot has a storyboard on disk, without decoding it.
+
+    The planned-prompt pass only needs the answer ``_load_shot_keyframe``
+    gives -- a prompt without a keyframe is written as text -- never its
+    pixels, and decoding a 7392x3168 still just to build a prompt would cost
+    more than the prompt itself.
+    """
+    for asset in assets.get("storyboards", []):
+        if not isinstance(asset, dict) or asset.get("shot_id") != shot.get("id"):
+            continue
+        if _asset_exists(asset):
+            return True
+    stored = shot.get("keyframe")
+    return bool(stored) and _asset_exists({"file": stored})
+
+
+def _load_shot_keyframe(assets, shot):
+    """The generated storyboard keyframe for one shot, plus its cache hash."""
+    for asset in assets.get("storyboards", []):
+        if not isinstance(asset, dict) or asset.get("shot_id") != shot.get("id"):
+            continue
+        if not _asset_exists(asset):
+            continue
+        return _load_asset_tensor(asset), str(asset.get("hash") or asset.get("file") or "")
+    stored = shot.get("keyframe")
+    if stored:
+        asset = {"file": stored}
+        if _asset_exists(asset):
+            return _load_asset_tensor(asset), _hash_text(stored)
+    return None, "none"
+
+
+_RENDER_SETTING_KEYS = (
+    "steps", "sampler_name", "scheduler", "denoise", "window_frames_mode",
+    "window_frames", "overlap_frames", "sliding_windows", "cross_shot_context",
+    "cross_shot_context_frames", "voice_continuity", "transition_mode",
+    "transition_prompt", "enforce_cuts", "ref_image_size", "ref_alpha",
+    "aspect_ratio", "megapixels", "fps", "scale_to_megapixels",
+    "upscale_mode", "latent_upscale_model", "pixel_upscale_model",
+    "upscaling_mode", "enable_dlss5", "enable_face_detailer",
+    "enable_colorfx", "segment_crf", "audio_drive",
+) + _POLISH_SETTING_KEYS + _COLOR_SETTING_KEYS
+
+
+def _render_signature(settings, fps, aspect_ratio, megapixels, seed, duration):
+    values = [
+        ("fps", fps), ("aspect_ratio", aspect_ratio), ("megapixels", megapixels),
+        ("seed", seed), ("duration", duration),
+    ]
+    values.extend((key, settings.get(key)) for key in _RENDER_SETTING_KEYS)
+    return "|".join("%s=%s" % (key, value) for key, value in values)
+
+
+def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_hash,
+                        key_hash, audio_signature, settings, fps, aspect_ratio,
+                        megapixels, seed, project_path, duration_override=None):
+    """What the base H3 pass was made from.
+
+    The base pass's own length is used, not the edited timeline length, so
+    trimming or extending a clip never invalidates the material it already has.
+    ``duration_override`` describes a pass that replaces the clip with the whole
+    slot (a placeholder), whose saved base length is that slot, not an old clip's.
+    """
+    if duration_override is not None:
+        try:
+            base_duration = float(duration_override or 0.0)
+        except (TypeError, ValueError):
+            base_duration = 0.0
+    else:
+        try:
+            base_duration = float(
+                shot.get("base_duration") or shot.get("source_duration")
+                or shot.get("duration") or 0.0
+            )
+        except (TypeError, ValueError):
+            base_duration = 0.0
+    return _hash_text("%s|%s|%s|%s|%s|%s|%s|%s" % (
+        shot_prompt, shot_beats, ref_hash, location_hash, key_hash, audio_signature,
+        _render_signature(settings, fps, aspect_ratio, megapixels, seed, base_duration),
+        _hash_text(project_path),
+    ))
+
+
+def _is_missing_cross_shot_channel(error):
+    """True when the installed H3 does not accept the external tail channel."""
+    message = str(error)
+    return ("external_cross_shot_video_reference" in message
+            or "external_cross_shot_video_audio" in message)
+
+
+_OUTDATED_NODES_FILM_WARNED = False
+
+
+def _warn_outdated_nodes_film():
+    global _OUTDATED_NODES_FILM_WARNED
+    if _OUTDATED_NODES_FILM_WARNED:
+        return
+    _OUTDATED_NODES_FILM_WARNED = True
+    print(
+        "[FilmAuteurStudio] the installed nodes_film.py has no cross-shot channel; "
+        "copy the nodes_film.py that ships with this pack to re-enable it. "
+        "Rendering the shots without cross-shot context until then."
+    )
+
+
+def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_videos,
+                   ref_audios, keyframe, seed, steps, sampler_name, scheduler, denoise,
+                   aspect_ratio, megapixels, length_seconds, window_frames,
+                   overlap_frames, window_frames_mode, sliding_windows,
+                   ref_image_size, ref_alpha, transition_mode, transition_prompt,
+                   enforce_cuts, cross_shot_context_frames, voice_continuity,
+                   audio_drive=False, drive_audio=None, story_beats="",
+                   cross_shot_video_reference=None, cross_shot_video_audio=None):
+    """One H3 video pass for one planned shot."""
+    from .nodes_film import H3FilmEngine
+    ref_alpha = _safe_reference_alpha(ref_alpha)
+    ref_token_short_edge = _reference_token_short_edge(refs)
+    arguments = dict(
+        model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+        prompt=prompt,
+        aspect_ratio=aspect_ratio,
+        megapixels=megapixels,
+        length_seconds=float(length_seconds),
+        seed=int(seed),
+        steps=int(steps),
+        sampler_name=sampler_name,
+        scheduler=scheduler,
+        denoise=float(denoise),
+        window_frames=int(window_frames),
+        overlap_frames=int(overlap_frames),
+        window_frames_mode=window_frames_mode,
+        sliding_windows=bool(sliding_windows),
+        output_mode="video",
+        mode=mode,
+        keyframes=keyframe,
+        ref_image_size=ref_image_size,
+        ref_alpha=ref_alpha,
+        ref_token_short_edge=ref_token_short_edge,
+        ref_image_batch=refs,
+        ref_videos=ref_videos,
+        ref_video_audios=None,
+        ref_audios=ref_audios,
+        story_beats=story_beats,
+        shot_lengths=None,
+        transition_prompt=transition_prompt,
+        transition_mode=transition_mode,
+        enforce_cuts=bool(enforce_cuts),
+        cross_shot_context=False,
+        cross_shot_context_frames=int(cross_shot_context_frames),
+        voice_continuity=bool(voice_continuity),
+        audio_drive=bool(audio_drive),
+        drive_audio=drive_audio,
+    )
+    # A tail is handed in already decoded, so the channel is only requested when
+    # there is one: a shot with nothing before it never depends on it.
+    if cross_shot_video_reference is not None or cross_shot_video_audio is not None:
+        arguments["external_cross_shot_video_reference"] = cross_shot_video_reference
+        arguments["external_cross_shot_video_audio"] = cross_shot_video_audio
+    try:
+        result = H3FilmEngine.execute(**arguments)
+    except TypeError as error:
+        if not _is_missing_cross_shot_channel(error):
+            raise
+        # An older nodes_film.py beside a newer studio file: render the shots
+        # without context rather than failing every one of them.
+        _warn_outdated_nodes_film()
+        arguments.pop("external_cross_shot_video_reference", None)
+        arguments.pop("external_cross_shot_video_audio", None)
+        result = H3FilmEngine.execute(**arguments)
+    positives = result.args[0]
+    sampled = result.args[1]
+    if not positives or not sampled:
+        raise RuntimeError("[FilmAuteurStudio] the shot pass returned no H3 output")
+    frames = _decode_video_latent(vae, sampled[0]["samples"].tensors[0])
+    # The fourth value is the whole sampled AV latent, not its video stream:
+    # the shot's audio is the second stream inside it, and handing the video
+    # latent to the audio decode is what left every shot without sound.
+    return frames, positives[0], sampled[0]["samples"].tensors[0], sampled[0]
+
+
+class ShotGuardError(RuntimeError):
+    """Raised before an unsafe shot reaches H3 sampling."""
+
+
+class ContinuityGuardError(RuntimeError):
+    """Raised when a multi-shot render has no continuity protection armed."""
+
+
+def _guard_shot_memory(shot, settings):
+    """Catch a shot that cannot fit the current output budget before sampling.
+
+    The H3 sliding sampler still allocates the full-shot latent and decode, so a
+    shot longer than one safe window can exhaust memory even though sampling is
+    windowed. The hard cap is max_shot_frames; when CUDA is available the same
+    conservative per-pixel estimate used by the H3 upscaler is also consulted.
+    """
+    if not bool(settings.get("shot_guard", False)):
+        return
+    import math
+
+    fps = 24.0  # H3FilmEngine converts length_seconds at its fixed 24 fps.
+    duration = max(0.0, float(shot.get("duration") or 0.0))
+    frames = max(5, int(math.ceil(duration * fps)))
+    cap = max(22, int(settings.get("max_shot_frames", 362) or 362))
+    budget = cap
+    try:
+        import torch
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None and cuda.is_available():
+            from .nodes_film import (
+                aspect_megapixel_size,
+                auto_pixel_batch_frames,
+                dlss_upscaling_scale,
+            )
+            aspect_ratio = str(settings.get("aspect_ratio") or "21:9 (Ultrawide)")
+            target_mp = max(0.05, float(settings.get("megapixels", 0.55) or 0.55))
+            latent_model = str(settings.get("latent_upscale_model") or "None")
+            if latent_model not in ("", "None"):
+                target_mp = max(
+                    target_mp,
+                    float(settings.get("scale_to_megapixels", 1.4) or 1.4),
+                )
+            if (bool(settings.get("enable_dlss5", True))
+                    and not _dlss5_unavailable(settings.get("runtime_dir"))):
+                # DLSS renders at a multiple of the upscaled size, so the guard has to
+                # measure that pass's output rather than the size it is handed. A
+                # machine without the runtime renders at the upscaled size instead.
+                target_mp *= dlss_upscaling_scale(
+                    str(settings.get("upscaling_mode") or "")
+                ) ** 2
+            width, height = aspect_megapixel_size(aspect_ratio, target_mp)
+            # Measure this shot's own frame count. Using max(frames, cap) made
+            # every shot look like a full-cap shot, so short shots were guarded
+            # as if they were the whole film's largest render.
+            measured = int(auto_pixel_batch_frames(
+                frames, int(height), int(width),
+            ) or 0)
+            if measured > 0:
+                budget = min(cap, measured)
+    except Exception as error:
+        print(
+            "[FilmAuteurStudio] memory guard: could not measure the current output "
+            "budget (%s); using the %d-frame configured cap" % (error, cap)
+        )
+    label = str(shot.get("label") or shot.get("id") or "shot")
+    if budget < cap:
+        print(
+            "[FilmAuteurStudio] memory guard: %s is %d H3 frame(s) at the current "
+            "output size; per-shot safe budget is %d frame(s)."
+            % (label, frames, budget)
+        )
+    if frames > budget:
+        raise ShotGuardError(
+            "[FilmAuteurStudio] memory guard blocked %s: %.2fs is %d H3 frames, above "
+            "the safe %d-frame budget at the current resolution/upscale settings. "
+            "Split it into shorter shots, lower max_shot_frames, or reduce "
+            "megapixels/scale_to_megapixels/DLSS target. Set shot_guard off only "
+            "if you have deliberately sized this shot for your card."
+            % (label, duration, frames, budget)
+        )
+
+
+def _flush_runtime(settings, label=""):
+    """Apply the Advanced tab's model/cache/VRAM flush toggles.
+
+    The toggles are intentionally independent:
+    - flush_models unloads ComfyUI's models through /api/free;
+    - flush_cache asks /api/free to free cached memory;
+    - flush_vram runs Python GC and empties the CUDA allocator cache.
+    """
+    settings = settings if isinstance(settings, dict) else {}
+    flush_models = bool(settings.get("flush_models", True))
+    flush_cache = bool(settings.get("flush_cache", True))
+    flush_vram = bool(settings.get("flush_vram", True))
+    if not (flush_models or flush_cache or flush_vram):
+        return
+    tag = (" %s" % label) if label else ""
+    if flush_vram:
+        try:
+            import gc
+            gc.collect()
+            import torch
+            if getattr(torch, "cuda", None) is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            import comfy.model_management as model_management
+            model_management.soft_empty_cache()
+            print("[FilmAuteurStudio] runtime flush%s: CUDA allocator cache emptied" % tag)
+        except Exception as error:
+            print("[FilmAuteurStudio] runtime flush%s: VRAM cleanup failed: %s" % (tag, error))
+    if flush_models or flush_cache:
+        try:
+            from server import PromptServer
+            import requests
+            address = "%s:%s" % (PromptServer.instance.address, PromptServer.instance.port)
+            address = address.replace("0.0.0.0", "127.0.0.1")
+            response = requests.post(
+                "http://%s/api/free" % address,
+                headers={"Content-Type": "application/json"},
+                json={"unload_models": flush_models, "free_memory": flush_cache},
+                timeout=10,
+            )
+            response.raise_for_status()
+            print(
+                "[FilmAuteurStudio] runtime flush%s: models=%s cache=%s"
+                % (tag, "unloaded" if flush_models else "kept",
+                   "freed" if flush_cache else "kept")
+            )
+        except Exception as error:
+            print("[FilmAuteurStudio] runtime flush%s: /api/free failed: %s" % (tag, error))
+
+
+def _release_generation_memory():
+    """Drop finished image/video tensors and their CUDA allocator blocks.
+
+    Model weights stay loaded so the next asset does not reload the whole H3
+    stack; only the generated batch, decode buffers and cached allocator blocks
+    are released. Call this after every asset has been written to disk.
+    """
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import torch
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None and cuda.is_available():
+            cuda.empty_cache()
+            ipc_collect = getattr(cuda, "ipc_collect", None)
+            if ipc_collect is not None:
+                ipc_collect()
+    except Exception:
+        pass
+    try:
+        import comfy.model_management as model_management
+        model_management.soft_empty_cache()
+    except Exception:
+        pass
+
+
+_PICTURE_REFERENCE_RE = re.compile(r"<Picture\s+(\d+)>", re.IGNORECASE)
+_VIDEO_REFERENCE_RE = re.compile(r"<Video\s+(\d+)>", re.IGNORECASE)
+_PROMPT_SUBJECT_DEFINITION_RE = re.compile(
+    r"<Subject\s+\d+>\s+is\s+(?P<name>.+?)\s+in\s+<(?P<kind>Picture|Video)\s+(?P<number>\d+)>",
+    re.IGNORECASE,
+)
+
+
+def _normalise_reference_name(value):
+    """Case/punctuation-insensitive name used to match a definition to an asset."""
+    text = str(value or "").casefold()
+    text = re.sub(r"^the\s+", "", text)
+    text = re.sub(r"\s+environment$", "", text)
+    text = re.sub(r"^(?:int|ext)\.?\s*", "", text)
+    text = "".join(character if character.isalnum() else " " for character in text)
+    return " ".join(text.split())
+
+
+def _prompt_subject_definitions(prompt):
+    """Definitions as subject number, source number, source kind and name."""
+    definitions = []
+    for match in _PROMPT_SUBJECT_DEFINITION_RE.finditer(str(prompt or "")):
+        subject = re.search(r"<Subject\s+(\d+)>", match.group(0), re.IGNORECASE)
+        definitions.append({
+            "subject": int(subject.group(1)),
+            "kind": match.group("kind").casefold(),
+            "number": int(match.group("number")),
+            "name": match.group("name").strip(),
+        })
+    return definitions
+
+
+_PROMPT_SECTION_HEADER_RE = re.compile(
+    r"^\s*(subject_definitions|summary|retention_analysis|detailed_description|"
+    r"overall_soundscape|non_diegetic_music|integrated_multimodal_description)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _prompt_reference_body(prompt):
+    """Prompt text outside the reference-only definitions/retention sections."""
+    kept = []
+    keep = True
+    for line in str(prompt or "").splitlines():
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header:
+            keep = header.group(1).casefold() not in {
+                "subject_definitions", "retention_analysis",
+            }
+        if keep:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _prompt_body_citations(prompt):
+    """Subject numbers and source citations actually used outside definitions."""
+    subjects = set()
+    sources = set()
+    for line in _prompt_reference_body(prompt).splitlines():
+        if _PROMPT_SUBJECT_DEFINITION_RE.match(line.strip()):
+            continue
+        subjects.update(int(number) for number in re.findall(r"<Subject\s+(\d+)>", line, re.IGNORECASE))
+        sources.update(
+            (match.group(1).casefold(), int(match.group(2)))
+            for match in re.finditer(r"<(Picture|Video)\s+(\d+)>", line, re.IGNORECASE)
+        )
+    return subjects, sources
+
+
+def _reference_candidates(assets, keys):
+    for key in keys:
+        for asset in assets.get(key, []):
+            if isinstance(asset, dict):
+                yield asset
+
+
+def _resolve_prompt_subject(assets, keys, name):
+    """Find the generated asset whose registry name/alias the definition names."""
+    target = _normalise_reference_name(name)
+    if not target:
+        return None
+    for asset in _reference_candidates(assets, keys):
+        names = [asset.get("name")]
+        aliases = asset.get("aliases")
+        if isinstance(aliases, (list, tuple)):
+            names.extend(aliases)
+        if any(_normalise_reference_name(candidate) == target for candidate in names):
+            return asset
+    return None
+
+
+def _prompt_section_name(line):
+    match = _PROMPT_SECTION_HEADER_RE.match(line)
+    return match.group(1).casefold() if match else None
+
+
+def _clean_prompt_references(prompt, selected_definitions):
+    """Remove definitions and retention lines for references that were not loaded."""
+    selected_subjects = {
+        definition["subject"] for definition in selected_definitions
+        if isinstance(definition, dict)
+    }
+    all_definitions = _prompt_subject_definitions(prompt)
+    unselected_names = {
+        definition["subject"]: definition["name"]
+        for definition in all_definitions
+        if definition["subject"] not in selected_subjects
+    }
+
+    def neutralise_body(text):
+        def replace(match):
+            number = int(match.group(1))
+            return unselected_names.get(number, match.group(0))
+        text = re.sub(r"<Subject\s+(\d+)>", replace, text, flags=re.IGNORECASE)
+        # A source label removed by the plan leaves a gap behind it.
+        text = re.sub(r"[ \t]{2,}", " ", text)
+        return re.sub(r"[ \t]+([,.;:])", r"\1", text)
+
+    lines = str(prompt or "").splitlines()
+    out = []
+    section = None
+    header = ""
+    block = []
+
+    def flush():
+        nonlocal header, block
+        if section == "subject_definitions":
+            kept = []
+            for line in block:
+                match = _PROMPT_SUBJECT_DEFINITION_RE.match(line.strip())
+                if match:
+                    subject = re.search(r"<Subject\s+(\d+)>", match.group(0), re.IGNORECASE)
+                    if subject and int(subject.group(1)) not in selected_subjects:
+                        continue
+                kept.append(line)
+            if any(line.strip() for line in kept):
+                out.append(header)
+                out.extend(kept)
+        elif section == "retention_analysis":
+            kept = []
+            for line in block:
+                subjects = {
+                    int(number) for number in re.findall(
+                        r"<Subject\s+(\d+)>", line, re.IGNORECASE,
+                    )
+                }
+                if subjects and not subjects.issubset(selected_subjects):
+                    continue
+                kept.append(line)
+            if any(line.strip() for line in kept):
+                out.append(header)
+                out.extend(kept)
+        else:
+            if header:
+                out.append(neutralise_body(header))
+            out.extend(neutralise_body(line) for line in block)
+        header = ""
+        block = []
+
+    for line in lines:
+        name = _prompt_section_name(line)
+        if name:
+            flush()
+            section = name
+            header = line
+        else:
+            block.append(line)
+    flush()
+    return "\n".join(out).strip()
+
+
+def _select_prompt_reference_plan(assets, prompt, keys, source, allow=None):
+    """Return selected assets, rewritten prompt, and the selected definitions.
+
+    ``allow`` is a set of subject numbers a definition has to be in to be
+    attached, or ``None`` to attach every cited definition. A keyframe uses
+    it to keep a multi-location scene to the one set it shows.
+    """
+    source = str(source or "").casefold()
+    if source == "picture":
+        pattern = _PICTURE_REFERENCE_RE
+        label = "Picture"
+    elif source == "video":
+        pattern = _VIDEO_REFERENCE_RE
+        label = "Video"
+    else:
+        raise ValueError("reference source must be picture or video")
+    text = str(prompt or "")
+    definitions = {
+        (definition["kind"], definition["number"]): definition
+        for definition in _prompt_subject_definitions(text)
+    }
+    cited = []
+    for match in pattern.finditer(text):
+        number = int(match.group(1))
+        if number not in cited:
+            cited.append(number)
+    used_subjects, body_sources = _prompt_body_citations(text)
+    has_body_citations = bool(used_subjects or body_sources)
+    selected = []
+    selected_definitions = []
+    remap = {}
+    for number in cited:
+        definition = definitions.get((source, number))
+        if definition is None:
+            continue
+        if allow is not None and definition["subject"] not in allow:
+            continue
+        if (has_body_citations
+                and definition["subject"] not in used_subjects
+                and (source, number) not in body_sources):
+            continue
+        asset = _resolve_prompt_subject(assets, keys, definition["name"])
+        if asset is None:
+            continue
+        selected_definitions.append(definition)
+        for index, existing in enumerate(selected, 1):
+            if existing is asset:
+                remap[number] = index
+                break
+        else:
+            selected.append(asset)
+            remap[number] = len(selected)
+    # A label this plan does not attach must not survive in the prompt: rewrite
+    # it to the name it defined, or drop it when it had no definition. This runs
+    # before renumbering, while the labels still carry their original numbers,
+    # so an unattached label can never collide with a selected one's new number.
+    names = {
+        (definition["kind"], definition["number"]): definition["name"]
+        for definition in definitions.values()
+    }
+    attached = set(remap)
+
+    def clean_source(match):
+        number = int(match.group(1))
+        if number in attached:
+            return match.group(0)
+        return names.get((source, number), "")
+
+    # Definition and retention blocks keep their labels verbatim: the cleanup
+    # that follows parses those lines to drop the unattached definitions. Only
+    # labels left in the prose are rewritten.
+    lines = []
+    in_definitions = False
+    for line in text.splitlines():
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header:
+            in_definitions = header.group(1).casefold() in {
+                "subject_definitions", "retention_analysis",
+            }
+        lines.append(line if in_definitions else pattern.sub(clean_source, line))
+    text = "\n".join(lines)
+    if remap:
+        def renumber(match):
+            number = int(match.group(1))
+            return "<%s %d>" % (label, remap.get(number, number))
+        text = pattern.sub(renumber, text)
+    return selected, text, selected_definitions
+
+
+def _select_prompt_references(assets, prompt, keys, source):
+    """Select only references cited by name through the prompt's subject definitions.
+
+    Source numbers are not positions in the character/prop list.  A citation is
+    resolved to the definition name first, then that name is matched to a
+    generated asset.  When the prompt has body subject/source citations, only
+    definitions referenced there are selected; a definitions-only prompt keeps
+    its cited definitions.  Citations without a definition, or definitions
+    without a matching asset, load nothing rather than falling back to list
+    order.  Definitions and retention lines for unselected sources are removed
+    before the prompt is sent to H3.
+    """
+    selected, text, selected_definitions = _select_prompt_reference_plan(
+        assets, prompt, keys, source,
+    )
+    return selected, _clean_prompt_references(text, selected_definitions)
+
+
+_LOCATION_EMPTY_GUARD = (
+    "The location is completely empty: no people, characters, animals or "
+    "creatures appear anywhere in the frame at any point."
+)
+
+# Older location prompts end with an orbit block that asks for a "main
+# subject" and to preserve "every person".  H3 follows that over the earlier
+# no-people sentence and invents a figure, so rewrite the wording before the
+# still and video passes (this also changes the cache key and refreshes old
+# location clips).
+_LEGACY_LOCATION_PERSON_PHRASES = (
+    (
+        "orbit around the main subject",
+        "orbit around the center of the empty location",
+    ),
+    (
+        "Preserve every person and object in the same world position, "
+        "orientation, shape and pose throughout.",
+        "Preserve every object and surface in the same world position, "
+        "orientation, shape and finish throughout.",
+    ),
+    (
+        "Faces, hands, clothing and liquids remain frozen with their "
+        "natural appearance intact.",
+        "Materials and liquids remain frozen with their natural appearance "
+        "intact.",
+    ),
+    (
+        "Raw handheld documentary footage captured on a small consumer camera or phone.",
+        "Raw documentary footage captured on a small consumer camera.",
+    ),
+    (
+        "A single continuous take held at arm's length with visible hand shake, "
+        "imperfect framing, late reframes and hunt-for-focus",
+        "A single locked-off plate with steady framing and deep focus",
+    ),
+    (
+        "Everything is unstaged and unglamorous: real people with unretouched skin, "
+        "sweat, wrinkles and rumpled everyday clothing, and real rooms",
+        "Everything is unstaged and unglamorous: real rooms",
+    ),
+    (
+        "Every shot reads as captured footage of real people in a real place",
+        "Every frame reads as captured footage of a real place",
+    ),
+    (
+        "Cinema-verite and found-footage variants keep the same unstaged handheld capture.",
+        "Cinema-verite and found-footage variants keep the same unstaged documentary capture.",
+    ),
+)
+
+
+def _empty_location_prompt(prompt):
+    """Keep a location reference clip empty, including older saved prompts.
+
+    The final sentence is deliberate: H3 attends most strongly to the end of
+    the prompt, so the empty-set instruction must come after the camera block
+    rather than only in the middle of the description.
+    """
+    text = str(prompt or "")
+    for old, new in _LEGACY_LOCATION_PERSON_PHRASES:
+        text = text.replace(old, new)
+    # Catch the same cues in custom saved prompts whose wording differs from
+    # the built-in style preset.
+    text = re.sub(r"\breal\s+people\b", "real locations", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bheld\s+at\s+arm'?s\s+length\b", "locked off", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bvisible\s+hand\s+shake\b", "a steady frame", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bhand-?held\b", "locked-off", text, flags=re.IGNORECASE)
+    if _LOCATION_EMPTY_GUARD not in text:
+        text = "%s\n\n%s" % (text.rstrip(), _LOCATION_EMPTY_GUARD)
+    return text
+
+
+#: An orbit paragraph in an older saved location prompt: it asks the camera to
+#: go around the set (the still paragraph to drop) or names the frozen instant
+#: that follows it. Older prompts word that move as a rotation, a revolution or
+#: a full circle rather than an orbit, so every wording is caught here; any of
+#: them in an image prompt makes the still look like a 360 panorama.
+_LOCATION_ORBIT_PARAGRAPH_RE = re.compile(
+    r"\b(?:camera|viewpoint|view)\b[^.]*"
+    r"\b(?:orbit|revolv|rotat|circl|sweep)\w*"
+    r"|\bonly the camera moves\b"
+    r"|\breturning to the starting viewpoint\b"
+    r"|\b360(?:-|\s)?(?:degree|deg|°)",
+    re.IGNORECASE,
+)
+
+
+def _character_isolation_sentence():
+    """The clause a character still closes with, from the writer's one copy.
+
+    It lives with the character sheet text the writer produces, so the studio
+    reads that definition instead of holding a second one and the two cannot
+    drift apart.
+    """
+    try:
+        from .nodes_writing import CHARACTER_SHEET_ISOLATION
+    except ImportError:
+        return ""
+    return CHARACTER_SHEET_ISOLATION
+
+
+def _character_reference_prompt(prompt):
+    """A character still prompt that keeps props out of the frame.
+
+    The clause closes the integrated description, before the soundscape
+    sections, because a held object is written as part of the body and a
+    trailing instruction carries more weight than one buried mid-paragraph. A
+    prompt that already carries the clause has that copy moved to the closing
+    position instead of being said twice, so a list entry the writer closed
+    with it still ends on the instruction that decides the frame.
+    """
+    text = str(prompt or "").strip()
+    clause = _character_isolation_sentence()
+    if not text or not clause:
+        return text
+    if clause in text:
+        text = text.replace(clause, " ")
+        text = re.sub(r"[ \t]{2,}", " ", text)
+        text = re.sub(r"[ \t]+([,.;:])", r"\1", text)
+        text = text.strip()
+    marker = "\n\noverall_soundscape:"
+    if marker in text:
+        head, tail = text.split(marker, 1)
+        return head.rstrip() + " " + clause + marker + tail
+    return text + " " + clause
+
+
+def _location_still_prompt(prompt):
+    """The set description alone, without the video's camera-orbit block.
+
+    A generated location prompt ends with ``LOCATION_REFERENCE_CAMERA_SUFFIX``,
+    which asks the video pass to orbit the set. The still rendered before that
+    video is one frozen view, so the orbit block belongs to the video prompt
+    only. Older saved prompts worded the block differently, so when the exact
+    suffix is absent its orbit paragraphs are dropped instead; a hand-written
+    prompt with neither is unchanged.
+    """
+    text = str(prompt or "")
+    marker = ""
+    try:
+        from .nodes_writing import LOCATION_REFERENCE_CAMERA_SUFFIX
+        marker = str(LOCATION_REFERENCE_CAMERA_SUFFIX or "").strip()
+    except ImportError:
+        marker = ""
+    if marker:
+        index = text.find(marker)
+        if index > 0:
+            return text[:index].rstrip()
+    paragraphs = re.split(r"\n\s*\n", text)
+    kept = [
+        paragraph for paragraph in paragraphs
+        if not _LOCATION_ORBIT_PARAGRAPH_RE.search(paragraph)
+    ]
+    if len(kept) == len(paragraphs):
+        return text
+    return "\n\n".join(kept).strip()
+
+
+def _strip_other_references(prompt, prop_names=()):
+    """The location's own description, with every other asset removed.
+
+    A location no longer draws another asset, but its prose is the only thing
+    that still describes the place. What goes is the machinery that exists only
+    to bind pictures: the definition and retention blocks, the labels, the
+    "visual anchors" clause and the ``[reference generation]`` marker. A
+    citation inside the description becomes the name it defined, so
+    "<Subject 1> as the central lamp" reads "BRASS LENS as the central lamp":
+    deleting the words instead leaves fragments like "beside.". A sentence
+    that then names a registered prop is dropped whole, because its clauses
+    describe that object and would put it in the frame; the room's remaining
+    sentences stay. A line whose citation has no definition is dropped, and a
+    section left with nothing in it goes with its header. Blank lines and
+    section headers stay as paragraph breaks: the still pass drops the orbit
+    block paragraph by paragraph, so joining every line would make one
+    paragraph of the whole prompt and lose the description with it.
+    """
+    strip_props = None
+    if prop_names:
+        try:
+            from .nodes_writing import strip_prop_sentences
+        except ImportError:
+            strip_props = None
+        else:
+            strip_props = strip_prop_sentences
+    text = str(prompt or "")
+    definitions = _prompt_subject_definitions(text)
+    subjects = {
+        definition["subject"]: definition["name"]
+        for definition in definitions
+    }
+    sources = {
+        (definition["kind"], definition["number"]): definition["name"]
+        for definition in definitions
+    }
+
+    def clean(line):
+        """This line with its citations named, or None when it cannot be repaired."""
+        broken = []
+
+        def subject_name(match):
+            name = subjects.get(int(match.group(1)))
+            if name is None:
+                broken.append(match.group(0))
+                return ""
+            return name
+
+        def source_name(match):
+            name = sources.get((match.group(1).casefold(), int(match.group(2))))
+            if name is None:
+                broken.append(match.group(0))
+                return ""
+            return name
+
+        line = re.sub(
+            r"<\s*Subject\s+(\d+)\s*>", subject_name, line, flags=re.IGNORECASE,
+        )
+        line = re.sub(
+            r"<\s*(Picture|Video)\s+(\d+)\s*>", source_name, line,
+            flags=re.IGNORECASE,
+        )
+        if broken:
+            return None
+        # The anchor clause says which pictures to use, not what the place is.
+        line = re.sub(
+            r",?\s*using\b[^.]*?\bas\s+visual\s+anchors?\b", "", line,
+            flags=re.IGNORECASE,
+        )
+        line = re.sub(
+            r"^\s*\[reference generation\]\s*", "", line, flags=re.IGNORECASE,
+        )
+        if strip_props is not None:
+            line = strip_props(line, prop_names)
+        line = re.sub(r"[ \t]{2,}", " ", line)
+        line = re.sub(r"[ \t]+([,.;:])", r"\1", line)
+        line = re.sub(r"[,;:]\s*([.;:])", r"\1", line)
+        line = re.sub(r"\.\s*\.", ".", line)
+        return line.strip()
+
+    dropped_sections = {"subject_definitions", "retention_analysis"}
+    preamble = []
+    sections = []
+    section = ""
+    header = ""
+    body = []
+
+    def flush():
+        nonlocal header, body
+        if section not in dropped_sections:
+            kept = []
+            blank = False
+            for line in body:
+                cleaned = clean(line)
+                if cleaned is None or not re.search(r"[A-Za-z0-9]", cleaned):
+                    # A blank line is a paragraph break: it survives only
+                    # between two kept lines, so no run of blanks or trailing
+                    # blank is left behind.
+                    blank = blank or not str(line).strip()
+                    continue
+                if kept and blank:
+                    kept.append("")
+                blank = False
+                kept.append(cleaned)
+            if header:
+                if kept:
+                    sections.append((header, kept))
+            else:
+                preamble.extend(kept)
+        header, body = "", []
+
+    for line in text.splitlines():
+        header_match = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header_match:
+            flush()
+            section = header_match.group(1).casefold()
+            header = header_match.group(1) + ":"
+            remainder = line[header_match.end():].strip()
+            if remainder:
+                body.append(remainder)
+            continue
+        body.append(line)
+    flush()
+
+    output = [line for line in preamble if re.search(r"[A-Za-z0-9]", line)]
+    for header, lines in sections:
+        if output:
+            output.append("")
+        output.append(header)
+        output.extend(lines)
+    return "\n".join(output).strip()
+
+
+def _registered_prop_names(assets):
+    """The prop names a saved location prompt could still be citing."""
+    names = []
+    if not isinstance(assets, dict):
+        return names
+    for asset in assets.get("prop_list") or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip()
+        # The writer's location prompt cites the registry name in uppercase,
+        # while the list entry carries the display name.
+        for candidate in (name, name.upper()):
+            if candidate and candidate not in names:
+                names.append(candidate)
+    return names
+
+
+def _select_location_references(assets, prompt):
+    """A location is generated from its own words alone.
+
+    No character or prop picture is attached to the location still or its orbit
+    video, and the prompt sent for both carries no reference machinery and
+    names no registered prop: the definition and retention blocks, the labels,
+    the anchor clause and every sentence that named a prop are gone, while the
+    rest of the scene's own sentences stay whole.
+    """
+    return [], _strip_other_references(prompt, _registered_prop_names(assets))
+
+
+# The shot line opens with its scene heading, whose time of day belongs to the scene and would
+# fight a shot that opens at another hour. Only the heading's place reaches a keyframe or a shot
+# render; the shot's own prose stays the one source of its light.
+#: The same hour a locked heading keeps; one pattern decides both.
+_STORYBOARD_HEADING_TIME_RE = _SCENE_TIME_SUFFIX_RE
+_STORYBOARD_SHOT_MARKER_RE = re.compile(r"^\s*\[\s*shot\s+\d+\s*\]\s*", re.IGNORECASE)
+
+
+def _strip_shot_heading_time(prompt):
+    """Reduce each shot's scene heading to its place, dropping its time of day."""
+    lines = []
+    for line in str(prompt or "").splitlines():
+        marker = _STORYBOARD_SHOT_MARKER_RE.match(line)
+        start = marker.end() if marker else 0
+        heading, rest = split_scene_heading(line[start:])
+        cut = (_STORYBOARD_HEADING_TIME_RE.search(heading)
+               or _SCENE_TIME_JUMP_RE.search(heading))
+        if cut is None:
+            lines.append(line)
+            continue
+        place = heading[:cut.start()].rstrip(" ,;.")
+        rest = rest.lstrip()
+        if not rest:
+            line = "%s%s." % (line[:start], place)
+        elif rest[0] in ".,;:":
+            line = "%s%s%s" % (line[:start], place, rest)
+        else:
+            line = "%s%s. %s" % (line[:start], place, rest)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _lock_shot_heading_time(prompt, time_of_day):
+    """Rewrite each shot line's scene-heading time to the scene's locked time."""
+    wanted = " ".join(str(time_of_day or "").split()).upper()
+    if not wanted:
+        return prompt
+    lines = []
+    for line in str(prompt or "").splitlines():
+        marker = _STORYBOARD_SHOT_MARKER_RE.match(line)
+        start = marker.end() if marker else 0
+        heading, rest = split_scene_heading(line[start:])
+        if not heading:
+            lines.append(line)
+            continue
+        place = _place_without_time(heading).rstrip(" ,;.") or heading.rstrip(" .")
+        new_heading = "%s - %s" % (place, wanted)
+        rest = rest.lstrip()
+        if not rest:
+            lines.append("%s%s." % (line[:start], new_heading))
+        elif rest[0] in ".,;:":
+            lines.append("%s%s%s" % (line[:start], new_heading, rest))
+        else:
+            lines.append("%s%s. %s" % (line[:start], new_heading, rest))
+    return "\n".join(lines)
+
+
+def _storyboard_shot_camera(prompt):
+    """The camera phrase of the shot line in a keyframe prompt, or ""."""
+    for line in str(prompt or "").splitlines():
+        marker = _STORYBOARD_SHOT_MARKER_RE.match(line)
+        if marker is None:
+            continue
+        camera, _action = split_shot_camera(line[marker.end():])
+        camera = " ".join(str(camera or "").split()).strip(" .,;:")
+        if camera:
+            return camera
+    return ""
+
+
+def _storyboard_camera_phrase(shot, prompt=""):
+    """The camera phrase this shot frames with: the plan's own, else its shot line."""
+    camera = " ".join(str((shot or {}).get("camera") or "").split())
+    return camera or _storyboard_shot_camera(prompt)
+
+
+def _select_shot_references(assets, prompt, time_of_day=""):
+    """Pick cited character/prop images and cited location videos for one shot.
+
+    A location video is attached only when it was made at the shot's locked
+    hour: a night run must not load a daylight plate and relight the scene.
+    A location with no recorded hour still passes, so projects saved before
+    the hour was recorded keep their references.
+    """
+    wanted = _normalise_time_of_day(time_of_day)
+    if wanted and isinstance(assets, dict):
+        locations = assets.get("location_list")
+        if isinstance(locations, (list, tuple)):
+            filtered = dict(assets)
+            filtered["location_list"] = [
+                asset for asset in locations
+                if not isinstance(asset, dict)
+                or _location_time_matches(
+                    _reference_time_of_day(asset), wanted,
+                )
+            ]
+            assets = filtered
+    image_refs, text, image_definitions = _select_prompt_reference_plan(
+        assets, prompt, ("character_list", "prop_list"), "picture",
+    )
+    video_refs, text, video_definitions = _select_prompt_reference_plan(
+        assets, text, ("location_list",), "video",
+    )
+    text = _clean_prompt_references(text, image_definitions + video_definitions)
+    return image_refs, video_refs, text
+
+
+def _clean_unattached_references(prompt):
+    """Rewrite a shot prompt that renders without any reference images.
+
+    Keyframes mode drives the shot from its storyboard, so the prompt has to
+    read as text: the subject/retention blocks go, and every remaining
+    <Picture N>/<Video N> label becomes the name it defined. A label with no
+    definition is dropped rather than left citing an image that is not
+    attached.
+    """
+    text = str(prompt or "")
+    names = {
+        (definition["kind"], definition["number"]): definition["name"]
+        for definition in _prompt_subject_definitions(text)
+    }
+    cleaned = _clean_prompt_references(text, [])
+
+    def replace(match):
+        return names.get((match.group(1).casefold(), int(match.group(2))), "")
+
+    cleaned = re.sub(r"<(Picture|Video)\s+(\d+)>", replace, cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return re.sub(r"[ \t]+([,.;:])", r"\1", cleaned).strip()
+
+
+def _unify_reference_batch(tensors):
+    """Make a mixed-size reference set into one IMAGE batch.
+
+    H3 sizes every reference itself, so a batch only has to share one frame
+    size. The canvas takes the aspect of the largest reference, because that is
+    the one with the most detail, and every reference is fitted inside it
+    without cropping, so nothing is squashed. Its short edge reaches H3's 2048px
+    reference target rather than the 1024px token guard, so a full-size keyframe
+    or character sheet keeps the detail H3 would take from it. Only a set past
+    the reference cap is built at the guard size, which H3 applies to it anyway.
+    """
+    sizes = [(int(tensor.shape[1]), int(tensor.shape[2])) for tensor in tensors]
+    if len(set(sizes)) < 2:
+        return tensors
+    anchor_h, anchor_w = max(sizes, key=lambda size: size[0] * size[1])
+    budget = (
+        REFERENCE_TOKEN_SHORT_EDGE
+        if len(sizes) > REFERENCE_TOKEN_MAX_REFS
+        else REFERENCE_CANVAS_SHORT_EDGE
+    )
+    # Never upscale past the largest reference's own short edge: a canvas bigger
+    # than its detail would only invent pixels.
+    short = min(budget, max(min(height, width) for height, width in sizes))
+    scale = short / float(max(1, min(anchor_h, anchor_w)))
+    height = max(1, int(round(anchor_h * scale)))
+    width = max(1, int(round(anchor_w * scale)))
+    return [
+        tensor if (int(tensor.shape[1]), int(tensor.shape[2])) == (height, width)
+        else _resize_and_pad_image(tensor, width, height, "black", "bilinear")
+        for tensor in tensors
+    ]
+
+
+def _load_selected_reference_batch(assets):
+    """Load a selected subset of generated references for one still pass."""
+    import torch
+    tensors = []
+    for asset in assets:
+        if not isinstance(asset, dict) or not _asset_exists(asset):
+            continue
+        try:
+            tensors.append(_load_asset_tensor(asset))
+        except Exception as error:
+            print("[FilmAuteurStudio] cannot load selected location reference: %s" % error)
+    if not tensors:
+        return None
+    return torch.cat(_unify_reference_batch(tensors), dim=0)
+
+
+def _load_location_reference_batch(assets, base_w, base_h):
+    """Load the selected saved location clips as a fresh attachment batch."""
+    refs = {}
+    for index, asset in enumerate(assets or [], 1):
+        if not isinstance(asset, dict):
+            continue
+        try:
+            frames = _load_video_frames(asset, base_w, base_h)
+        except Exception as error:
+            print("[FilmAuteurStudio] cannot load location reference %s: %s" % (asset.get("name"), error))
+            continue
+        refs["ref_video_%d" % index] = frames
+    return refs or None
+
+
+def _reference_assets_missing(values, assets, project_path=""):
+    """True when a connected reference list has entries but no usable image."""
+    assets = assets if isinstance(assets, dict) else {}
+    for key in ("character_list", "prop_list", "location_list"):
+        entries = _list_entries(values.get(key))
+        if not entries:
+            continue
+        ready = {
+            asset.get("name") for asset in assets.get(key, [])
+            if isinstance(asset, dict) and _asset_in_project(asset, project_path)
+            and (key != "location_list" or asset.get("pipeline") == LOCATION_PIPELINE)
+        }
+        if any(entry.get("name") not in ready for entry in entries):
+            return True
+    return False
+
+
+def _storyboards_missing(project, assets, project_path=""):
+    """True when any planned shot has no usable storyboard asset."""
+    shots = [shot for shot in (project.get("shots") or []) if isinstance(shot, dict)]
+    if not shots:
+        return False
+    assets = assets if isinstance(assets, dict) else {}
+    ready = {
+        asset.get("shot_id") for asset in assets.get("storyboards", [])
+        if isinstance(asset, dict) and _asset_in_project(asset, project_path)
+    }
+    return any(shot.get("id") not in ready for shot in shots)
+
+
+def _prompt_from_saved_shots(shots):
+    """Rebuild a prompt from a project saved before it kept its own text."""
+    sections = []
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        text = str(shot.get("prompt") or "").strip()
+        if text and (not sections or sections[-1] != text):
+            sections.append(text)
+    return " | ".join(sections)
+
+
+def _generated_references(assets, project_path=""):
+    """True when this project already has a generated reference image on disk."""
+    assets = assets if isinstance(assets, dict) else {}
+    for key in ("character_list", "prop_list", "location_list"):
+        for asset in assets.get(key, []) or []:
+            if not isinstance(asset, dict) or not _asset_in_project(asset, project_path):
+                continue
+            if key == "location_list" and asset.get("pipeline") != LOCATION_PIPELINE:
+                continue
+            return True
+    return False
+
+
+def _generated_storyboards(assets, project_path=""):
+    """True when this project already has a generated storyboard keyframe."""
+    assets = assets if isinstance(assets, dict) else {}
+    for asset in assets.get("storyboards", []) or []:
+        if isinstance(asset, dict) and _asset_in_project(asset, project_path):
+            return True
+    return False
+
+
+def _auto_mode(assets, project_path=""):
+    """The mode auto settles on, read from what the project already generated.
+
+    Nothing generated is a text render, references alone are reference mode,
+    storyboards alone are keyframes, and both together are all. Auto never asks
+    for an asset the user has not generated, so a fresh project starts in text
+    instead of quietly building references first.
+    """
+    have_references = _generated_references(assets, project_path)
+    have_storyboards = _generated_storyboards(assets, project_path)
+    if have_references and have_storyboards:
+        return "all"
+    if have_storyboards:
+        return "keyframes"
+    if have_references:
+        return "reference"
+    return "text"
+
+
+def _ensure_mode_assets(*, node_id, project, values, assets, mode, model,
+                        image_model=None, location_model=None, clip, vae, audio_vae,
+                        image_vae=None, seed, steps, sampler_name, scheduler,
+                        aspect_ratio, megapixels, settings):
+    """Fill the asset sets required by the Render tab's mode before a render."""
+    project_path = project.get("project_path") or ""
+    requested = str(mode or "auto").strip().lower()
+    if requested == "auto":
+        # auto follows the assets this project has already generated, so a fresh
+        # project renders in text mode instead of building references first.
+        mode = _auto_mode(assets, project_path)
+        print("[FilmAuteurStudio] mode=auto: resolved %s from the generated assets" % mode)
+    else:
+        mode = requested
+    want_references = mode in ("reference", "all")
+    want_storyboards = mode in ("keyframes", "all")
+    if not (want_references or want_storyboards):
+        print("[FilmAuteurStudio] mode=text: nothing to generate before rendering")
+        return True
+    need_references = want_references and _reference_assets_missing(
+        values, assets, project_path,
+    )
+    need_storyboards = want_storyboards and _storyboards_missing(
+        project, assets, project_path,
+    )
+    if not (need_references or need_storyboards):
+        return True
+    print(
+        "[FilmAuteurStudio] mode=%s: generating missing %s before rendering"
+        % (mode, "references and storyboards" if need_references and need_storyboards
+           else "references" if need_references else "storyboards")
+    )
+    return _generate_assets(
+        node_id=node_id, project=project, values=values, assets=assets,
+        model=model, image_model=image_model,
+        location_model=location_model if location_model is not None else model,
+        clip=clip, vae=vae, audio_vae=audio_vae, image_vae=image_vae,
+        generate_references=need_references,
+        generate_storyboards=need_storyboards,
+        force_references=False, force_storyboards=False,
+        seed=seed, steps=steps, sampler_name=sampler_name, scheduler=scheduler,
+        aspect_ratio=aspect_ratio, megapixels=megapixels, settings=settings,
+    )
+
+
+def _guard_continuity(project, values, assets, settings, uses_references=True):
+    """Warn before rendering when the existing continuity controls are unarmed."""
+    shots = [shot for shot in (project.get("shots") or []) if isinstance(shot, dict)]
+    if len(shots) < 2:
+        return
+    if bool(settings.get("identity_guard", True)) and not uses_references:
+        # A text render attaches no references, so prompt-only identity is the
+        # mode the user chose, not a guard failure.
+        print("[FilmAuteurStudio] identity guard: this render attaches no references; "
+              "cross-shot identity is prompt-only")
+    elif bool(settings.get("identity_guard", True)):
+        character_text = str(values.get("character_list") or "").strip()
+        generated = [
+            asset for asset in (assets.get("character_list") or [])
+            if isinstance(asset, dict)
+        ]
+        if character_text and not generated:
+            raise ContinuityGuardError(
+                "[FilmAuteurStudio] identity guard: character_list is connected but no "
+                "generated character references are available; identity would be "
+                "only prompt-driven. Generate references first, or set identity_guard "
+                "off for an intentional text-only render."
+            )
+        elif generated and values.get("reference_face") is None and not bool(
+                settings.get("enable_face_detailer", False)):
+            print(
+                "[FilmAuteurStudio] identity guard: %d character reference(s) exist, but "
+                "the face detailer is off; enable it for closer cross-shot identity."
+                % len(generated)
+            )
+    if bool(settings.get("color_guard", True)):
+        if not bool(settings.get("enable_colorfx", True)):
+            raise ContinuityGuardError(
+                "[FilmAuteurStudio] color guard: Color FX is off; per-shot color drift "
+                "would be uncontrolled across multiple shots. Enable Color FX or set "
+                "color_guard off for an intentionally unstabilized grade."
+            )
+        else:
+            tone = float(settings.get("tone_lock", 1.0) or 0.0)
+            chroma = float(settings.get("chroma_lock", 1.0) or 0.0)
+            if tone <= 0.0 and chroma <= 0.0:
+                raise ContinuityGuardError(
+                    "[FilmAuteurStudio] color guard: tone_lock and chroma_lock are both "
+                    "zero; per-shot color drift would be uncontrolled across multiple "
+                    "shots. Raise either lock or set color_guard off."
+                )
+
+
+# ---------------------------------------------------------------------------
+# Trimming and extending a rendered clip.
+#
+# Clips sit end to end, so an edge edit only changes the length of the clip that
+# owns that edge; every other clip keeps its own duration and the ones after it
+# move with the edge. Trimming drops frames the segment already has, and
+# extending generates only the new seconds: H3 continues from the frame at that
+# edge, conditioned by the shot's own references and the clip's context-length
+# edge window, so lighting, colours, characters, props and locations carry over. The
+# new run is spliced in at that same frame, and the finished shot is never
+# rendered again from scratch.
+
+_CONTINUATION_CUE = (
+    " Continue the same take from the supplied frame for %.2f more seconds: the same "
+    "characters, costumes, props, location, lighting, colour grade and camera "
+    "direction, the action carrying forward with no cut and no new scene."
+)
+_PRELUDE_CUE = (
+    " This material leads into the supplied frame, which is where this shot already "
+    "begins: the same characters, costumes, props, location, lighting, colour grade "
+    "and camera direction, arriving at that frame without a cut."
+)
+# One frame at 24 fps. The generated run opens on the clip's own edge
+# frame, so the join keeps that original frame and skips the duplicate.
+# A longer crossfade visibly double-exposed the two takes.
+_JOIN_SECONDS = 1.0 / 24.0
+# The clip's own frames at the join, handed to H3 as generated footage rather
+# than a user reference. A tail continues its last frames; a head leads into its
+# first ones. They steer motion but are never spliced into the output. Use the
+# same 22-192 frame context length as a shot-to-shot tail so H3 sees a real
+# reference, not the 5-frame prefix its 17j+5 grid would leave from ten frames.
+_EXTENSION_EDGE_REFERENCE_FRAMES = 192
+_EXTENSION_EDGE_REFERENCE_MIN_FRAMES = 22
+# A clip always keeps at least this much of its media on screen.
+_MIN_SHOT_SECONDS = 0.5
+
+
+def _edge_seconds(shot, name):
+    """One trim or extension tally in seconds, tolerant of stale project files."""
+    try:
+        return max(0.0, round(float(shot.get(name) or 0.0), 3))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _shot_media_duration(shot):
+    """How long the segment file itself is, before trims and pending material."""
+    try:
+        return max(0.0, float(shot.get("source_duration") or shot.get("duration") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _shot_edge_plan(shot):
+    """The clip's media length, its trims, and the material it still owes.
+
+    A clip always keeps ``_MIN_SHOT_SECONDS`` of its media, so its trims can
+    never claim more than that leaves, however the project file was edited. The
+    tail gives way first, which keeps the clip's in-point where it was.
+    """
+    media = _shot_media_duration(shot)
+    trim_in = _edge_seconds(shot, "trim_in")
+    trim_out = _edge_seconds(shot, "trim_out")
+    if media > 0:
+        limit = max(0.0, round(media - _MIN_SHOT_SECONDS, 3))
+        trim_out = round(min(trim_out, limit), 3)
+        trim_in = round(min(trim_in, max(0.0, limit - trim_out)), 3)
+    else:
+        trim_in = trim_out = 0.0
+    return {
+        "media": media,
+        "trim_in": trim_in,
+        "trim_out": trim_out,
+        "extend_head": _edge_seconds(shot, "extend_head"),
+        "extend_tail": _edge_seconds(shot, "extend_tail"),
+    }
+
+
+def _visible_last_frame(shot, fps, width=None, height=None):
+    """The last frame on screen before a clip's tail join.
+
+    A tail trim hides the file's final frames, so the raw last frame is not
+    the frame the clip actually ends on. The join is the same rounded frame
+    index the splicer uses; stopping half a frame before it leaves the last
+    visible frame, while the ordinary raw edge is used when nothing is hidden.
+    """
+    plan = _shot_edge_plan(shot)
+    rate = float(fps or 24)
+    if plan["media"] <= 0.001 or rate <= 0.0:
+        return None
+    join = round((plan["media"] - plan["trim_out"]) * rate) / rate
+    end = round(join - 0.5 / rate, 6)
+    if end <= 0.0:
+        return None
+    try:
+        return _load_video_frames(
+            {"file": shot.get("segment")}, width, height,
+            last=1, end_seconds=end,
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] shot %s visible last frame unavailable: %s"
+              % (shot.get("id"), error))
+        return None
+
+
+def _extension_edge_window(plan, side, fps,
+                           frames=_EXTENSION_EDGE_REFERENCE_FRAMES):
+    """The clip window at the real extension join, as frame-load arguments.
+
+    A head extension is spliced in at ``trim_in``, so its guide starts on the
+    first frame the visible clip keeps, never on the raw file's first frame.
+    A tail extension is spliced in at ``media - trim_out``, so its guide ends
+    on the frame before that join. An untrimmed edge needs no bound: the raw
+    file's edge is already the join. The window carries every original frame,
+    not the location reference's every-sixth sampling.
+
+    ``frames`` is the same context length the shot-to-shot tail uses, clamped
+    to H3's 22-frame reference minimum. The boundary keyframe is not this
+    window: it stays the single visible frame at the join.
+    """
+    media = float(plan.get("media") or 0.0)
+    rate = float(fps or 24)
+    if media <= 0.001 or rate <= 0.0:
+        return None
+    frames = max(_EXTENSION_EDGE_REFERENCE_MIN_FRAMES,
+                 int(frames or _EXTENSION_EDGE_REFERENCE_FRAMES))
+    window = {"sample": False}
+    if side == "head":
+        window["first"] = frames
+        trim_in = float(plan.get("trim_in") or 0.0)
+        if trim_in > 0.001:
+            join = round(trim_in * rate) / rate
+            window["start_seconds"] = round(join, 6)
+        return window
+    window["last"] = frames
+    trim_out = float(plan.get("trim_out") or 0.0)
+    if trim_out > 0.001:
+        join = round((media - trim_out) * rate) / rate
+        # end_seconds is inclusive up to the epsilon in the decoder, so stop
+        # half a frame early: the frame at the join is the first hidden frame,
+        # and the last guide frame is the visible one before it.
+        end = round(join - 0.5 / rate, 6)
+        if end > 0.0:
+            window["end_seconds"] = end
+    return window
+
+
+def _frame_array(value):
+    """Frames as an NxHxWxC float32 array, from a tensor or an array."""
+    import numpy as np
+    if hasattr(value, "detach"):
+        value = value.detach().float().cpu().numpy()
+    array = np.asarray(value, dtype=np.float32)
+    if array.ndim != 4 or array.shape[0] < 1:
+        raise ValueError("frames must be NxHxWxC; received %s" % (tuple(array.shape),))
+    return np.clip(array, 0.0, 1.0)
+
+
+def _crossfade_join(before, after, overlap):
+    """Put two frame runs in order with a linear crossfade across the join."""
+    import numpy as np
+    before = _frame_array(before)
+    after = _frame_array(after)
+    count = min(int(overlap), int(before.shape[0]), int(after.shape[0]))
+    if count < 1:
+        return np.concatenate((before, after), axis=0)
+    alpha = np.linspace(0.0, 1.0, count, dtype=np.float32).reshape(count, 1, 1, 1)
+    blended = before[-count:] * (1.0 - alpha) + after[:count] * alpha
+    return np.concatenate((before[:-count], blended, after[count:]), axis=0)
+
+
+def _splice_frames(media, insert, index, overlap):
+    """Insert new frames at ``index`` and blend both joins of the splice."""
+    media = _frame_array(media)
+    index = max(0, min(int(index), int(media.shape[0])))
+    if index >= media.shape[0]:
+        return _crossfade_join(media, insert, overlap)
+    if index <= 0:
+        return _crossfade_join(insert, media, overlap)
+    merged = _crossfade_join(media[:index], insert, overlap)
+    return _crossfade_join(merged, media[index:], overlap)
+
+
+def _segment_boundary(asset, *, last=True):
+    """The first or last visible frame of a clip, as a one-frame guide batch.
+
+    Only that edge is decoded. A whole-clip load would run the location
+    reference's every-sixth filter, which can stop several frames short of
+    the real edge and make the extension's keyframe jump back on the join.
+    """
+    frames = (_load_video_frames(asset, last=1) if last
+              else _load_video_frames(asset, first=1))
+    return frames[:1]
+
+
+def _cross_shot_place_change(shot, earlier, hour_change=False):
+    """True when two shots are knowingly in different places.
+
+    The tail is footage of the place the clip before was in, so it carries
+    across a cut that stays in that place -- the case it exists for -- and
+    never across a cut to another place, where it would carry the old room and
+    its light into the new one. It also stops at an actual hour change, when
+    the clip before it is footage of a different light; a bare jump that stays
+    in the same locked hour passes ``hour_change`` false and keeps its tail.
+    Two shots whose place cannot be read are never treated as different, so a
+    project saved without headings keeps exactly the tail behaviour it has
+    always had.
+    """
+    if hour_change:
+        return True
+    place = _shot_place_key(shot)
+    earlier_place = _shot_place_key(earlier)
+    return bool(place and earlier_place and place != earlier_place)
+
+
+def _cross_shot_source(shots, position):
+    """The nearest earlier shot with a clip on disk, walking back over gaps.
+
+    Empty space and shots without a rendered segment hold no tail, so the search
+    keeps going instead of stopping at them. The tail therefore comes from the
+    last footage the film actually has before this shot.
+    """
+    for earlier in reversed(shots[:max(0, int(position))]):
+        if not isinstance(earlier, dict):
+            continue
+        if not earlier.get("segment") or not _asset_exists({"file": earlier.get("segment")}):
+            continue
+        return earlier
+    return None
+
+
+def _cross_shot_end(shot):
+    """Where a clip's visible tail ends: its media less the tail trim."""
+    plan = _shot_edge_plan(shot)
+    if plan["media"] <= 0:
+        return None
+    return max(0.0, plan["media"] - plan["trim_out"])
+
+
+def _load_segment_tail_audio(asset, seconds):
+    """The last ``seconds`` of a rendered clip's audio, as a ComfyUI AUDIO."""
+    path = _asset_path({"file": (asset or {}).get("file")})
+    if not path or not os.path.isfile(path):
+        return None
+    audio = _load_audio_file(path)
+    waveform = (audio or {}).get("waveform")
+    sample_rate = int((audio or {}).get("sample_rate") or 0)
+    if waveform is None or sample_rate <= 0:
+        return None
+    count = int(round(max(0.0, float(seconds)) * sample_rate))
+    if count <= 0:
+        return None
+    if waveform.shape[-1] > count:
+        waveform = waveform[..., -count:]
+    return {"waveform": waveform, "sample_rate": sample_rate}
+
+
+def _splice_shot_audio(shot, generated, side, overlap_samples=0, seconds=0.0):
+    """The clip's own audio with the generated audio next to it, join blended.
+
+    ``seconds`` is the new audio the clip actually owns. H3 returns a
+    grid-snapped run, so anything past that is cut here: keeping it would
+    either duplicate the join or, on a head extension, push the existing
+    track past the picture and truncate its tail in the muxed file.
+    """
+    import numpy as np
+    new = _audio_array(generated)
+    if new is None:
+        return None
+    old = None
+    if shot.get("audio_file"):
+        try:
+            old = _audio_array(_load_audio_file(_asset_path({"file": shot.get("audio_file")})))
+        except Exception:
+            old = None
+    if old is None or old.shape[1] < 1:
+        # The generated run is only the extension. Without the clip's own
+        # track there is nothing to splice it into, and saving it alone
+        # would stretch a second or two of sound under the whole clip.
+        # Skip the audio splice and leave the stored track untouched.
+        return None
+    channels = max(int(old.shape[0]), int(new.shape[0]))
+    def fit(chunk):
+        if chunk.shape[0] >= channels:
+            return chunk[:channels]
+        return np.concatenate((chunk, np.repeat(chunk[-1:], channels - chunk.shape[0], axis=0)), axis=0)
+    old, new = fit(old), fit(new)
+    count = min(int(overlap_samples), old.shape[1], new.shape[1])
+    rate = int(generated.get("sample_rate") or 44100)
+    if seconds > 0:
+        wanted = max(1, int(round(float(seconds) * rate))) + count
+        if new.shape[1] > wanted:
+            # Keep the generated start for both sides: a head prelude's
+            # first sample is the guide from the previous clip's edge, and
+            # dropping it would shift the whole prelude.
+            new = new[:, :wanted]
+    if count > 0:
+        fade = np.linspace(0.0, 1.0, count, dtype=np.float32)
+        if side == "head":
+            blended = new[:, -count:] * (1.0 - fade) + old[:, :count] * fade
+            joined = np.concatenate(
+                (new[:, :-count], blended, old[:, count:]), axis=1)
+        else:
+            blended = old[:, -count:] * (1.0 - fade) + new[:, :count] * fade
+            joined = np.concatenate(
+                (old[:, :-count], blended, new[:, count:]), axis=1)
+    else:
+        joined = (np.concatenate((new, old), axis=1) if side == "head"
+                  else np.concatenate((old, new), axis=1))
+    return {"waveform": joined, "sample_rate": rate}
+
+
+def _audio_array(value):
+    import numpy as np
+    waveform = value.get("waveform") if isinstance(value, dict) else None
+    if waveform is None:
+        return None
+    if hasattr(waveform, "detach"):
+        waveform = waveform.detach().float().cpu().numpy()
+    array = np.asarray(waveform, dtype=np.float32)
+    while array.ndim > 3:
+        array = array[0]
+    if array.ndim == 3:
+        array = array[0]
+    if array.ndim == 1:
+        array = array[None, :]
+    return array if array.ndim == 2 else None
+
+
+def _extend_shot_media(*, node_id, shot, side, seconds, prompt, mode, refs, ref_videos,
+                       ref_audios, keyframe, seed, model, clip, vae, audio_vae, settings,
+                       values, upscale_model, fps, project_path, story_beats="",
+                       cross_shot_video_reference=None):
+    """Generate the seconds a clip gained on one side and splice them into it.
+
+    Nothing the clip already rendered is generated again: H3 continues from the
+    frame on that edge (for a head extension the supplied frame is the last frame
+    of the clip before it, so the material leads into this shot), keeps the same
+    references for identity and location, and only those new seconds are added.
+    The clip's own edge window is handed in as generated footage, never as
+    overlap: a tail continues its last context-length frames, a head leads into
+    its first ones, and none of that guide is blended into the output. A tail
+    extension gets
+    the beats that reach into its new seconds, rebased to the short pass; a head
+    prelude is outside the shot's beat sheet and gets none.
+    """
+    seconds = round(float(seconds), 3)
+    if seconds <= 0.001:
+        return False
+    if not shot.get("segment") or not _asset_exists({"file": shot.get("segment")}):
+        return False
+    plan = _shot_edge_plan(shot)
+    if plan["media"] <= 0:
+        return False
+    prompt_text = prompt + (
+        _PRELUDE_CUE if side == "head" else _CONTINUATION_CUE % seconds
+    )
+    result = _run_shot_pass(
+        model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+        prompt=prompt_text, mode=mode, refs=refs, ref_videos=ref_videos,
+        ref_audios=ref_audios, keyframe=keyframe, seed=seed,
+        steps=int(settings.get("steps", 20) or 20),
+        sampler_name=str(settings.get("sampler_name") or "euler"),
+        scheduler=str(settings.get("scheduler") or "simple"),
+        denoise=float(settings.get("denoise", 1.0) or 1.0),
+        aspect_ratio=str(settings.get("aspect_ratio") or "21:9 (Ultrawide)"),
+        megapixels=float(settings.get("megapixels", 0.55) or 0.55),
+        # The join keeps the clip's own edge frame and skips the generated
+        # duplicate, so only that one frame of extra run is needed.
+        length_seconds=round(seconds + _JOIN_SECONDS, 3),
+        window_frames=int(settings.get("window_frames", 124) or 124),
+        overlap_frames=int(settings.get("overlap_frames", 39) or 39),
+        window_frames_mode=str(settings.get("window_frames_mode") or "automatic"),
+        sliding_windows=bool(settings.get("sliding_windows", True)),
+        ref_image_size=str(settings.get("ref_image_size") or "mixed"),
+        ref_alpha=_safe_reference_alpha(settings.get("ref_alpha")),
+        transition_mode=str(settings.get("transition_mode") or "auto"),
+        transition_prompt=str(settings.get("transition_prompt") or ""),
+        enforce_cuts=bool(settings.get("enforce_cuts", True)),
+        cross_shot_context_frames=int(settings.get("cross_shot_context_frames", 192) or 192),
+        voice_continuity=bool(settings.get("voice_continuity", True)),
+        audio_drive=bool(settings.get("audio_drive")),
+        drive_audio=values.get("drive_audio") if settings.get("audio_drive") else None,
+        story_beats=story_beats,
+        cross_shot_video_reference=cross_shot_video_reference,
+    )
+    frames, positive, latent, sampled = result[:4] if len(result) >= 4 else (*result, None)
+    frames = _upscale_images(
+        frames, positive, model, vae, settings, latent=latent,
+        upscale_model=upscale_model,
+        scale_megapixels=float(settings.get("scale_to_megapixels", 1.4) or 1.4),
+        dlss_mode=str(settings.get("upscaling_mode")
+                      or DLSS_UPSCALING_LABELS[0]),
+        enable_dlss5=bool(settings.get("enable_dlss5", True)),
+        enable_face_detailer=bool(settings.get("enable_face_detailer", False)),
+        enable_colorfx=bool(settings.get("enable_colorfx", True)),
+        reference_face=values.get("reference_face"),
+        face_mask=values.get("face_mask"),
+        label="shot %s %s extension" % (shot.get("id"), side),
+        apply_upscale_mode=True,
+    )
+    # The extension is a separate H3 run, so its grade can differ from the
+    # baked clip even when the join frame and references match. Lock the whole
+    # new batch to the visible edge window with the storyboard matcher: one
+    # gain and one offset per channel, measured over every generated and guide
+    # frame, so the extension cannot flicker and none of the guide's picture is
+    # reused. This runs after Color FX/DLSS/face, which could otherwise shift
+    # the grade back, and before the splice.
+    if cross_shot_video_reference is not None:
+        frames = _storyboard_grade_lock(frames, cross_shot_video_reference)
+    new_frames = _frame_array(frames)
+    # Every frame of the clip, never the location reference's every-sixth
+    # sampling: this copy is spliced back into the finished segment.
+    media = _frame_array(_load_video_frames(
+        {"file": shot.get("segment")},
+        width=int(new_frames.shape[2]), height=int(new_frames.shape[1]),
+        sample=False,
+    ))
+    # One frame is a cut at the keyframe, not a dissolve: the clip keeps its
+    # own last frame and the generated copy of it is skipped.
+    overlap = max(1, int(round(fps * _JOIN_SECONDS)))
+    # H3 snaps a request up to its frame grid. Keep the first requested
+    # seconds plus the join overlap for both sides: a head prelude starts
+    # on the previous clip's edge frame, so trimming its start would shift
+    # the whole prelude away from that guide.
+    wanted = max(1, int(round(seconds * fps))) + overlap
+    if int(new_frames.shape[0]) > wanted:
+        new_frames = new_frames[:wanted]
+    index = (
+        int(round(plan["trim_in"] * fps)) if side == "head"
+        else int(round((plan["media"] - plan["trim_out"]) * fps))
+    )
+    joined = _splice_frames(media, new_frames, index, overlap)
+    # The extended clip keeps its sound: the new seconds are spliced into the
+    # clip's own track first, so the segment saved below carries it. A segment
+    # written without its audio leaves the WAV as the only copy of the sound.
+    extended_audio = None
+    if audio_vae is not None and sampled is not None and shot.get("audio_file"):
+        # Only a clip that already has its own sound is spliced: an extension
+        # generates just the new seconds, so saving only those as the whole
+        # clip's track would stretch a few seconds of new sound under the whole
+        # shot. A silent clip keeps its one full pass for sound instead.
+        try:
+            generated_audio = _decode_audio_latent(
+                audio_vae, sampled,
+                label="shot %s %s extension" % (shot.get("id"), side),
+            )
+        except Exception as error:
+            print("[FilmAuteurStudio] shot %s %s audio decode failed: %s"
+                  % (shot.get("id"), side, error))
+            generated_audio = None
+        if generated_audio is not None:
+            extended_audio = _splice_shot_audio(
+                shot, generated_audio, side,
+                overlap_samples=int(round(fps * _JOIN_SECONDS) * int(generated_audio.get("sample_rate") or 44100) / max(1, fps)),
+                seconds=seconds,
+            )
+            if extended_audio is None:
+                # The clip's own track could not be read. The segment is
+                # saved without a muxed track and the project's existing
+                # audio_file/audio_url stay exactly as they were.
+                print("[FilmAuteurStudio] shot %s %s kept its existing audio; "
+                      "the extension could not be joined to it"
+                      % (shot.get("id"), side))
+    asset = _save_video_asset(
+        node_id, joined, "segments", int(shot.get("index") or 1), shot.get("id"),
+        fps=fps, crf=int(settings.get("segment_crf", 16) or 16),
+        project_path=project_path, audio=extended_audio,
+    )
+    shot.update({
+        "status": "rendered",
+        "segment": asset["file"],
+        "segment_url": asset["video_url"],
+        "thumb": asset["url"],
+        "thumb_image": asset.get("thumb") or "",
+        "frame": asset["url"],
+        "source_duration": round(plan["media"] + seconds, 3),
+        "error": None,
+    })
+    # The material this side owed is now in the file.
+    shot.pop("extend_%s" % side, None)
+    # The spliced track is written beside the new segment: the WAV is what the
+    # project names, and the muxed copy above is what the monitor hears.
+    if extended_audio is not None:
+        try:
+            audio_asset = _save_audio_asset(
+                node_id, extended_audio, "segments", int(shot.get("index") or 1),
+                "%s_audio" % shot.get("id"),
+                project_path=project_path,
+            )
+            shot["audio_file"] = audio_asset["file"]
+            shot["audio_url"] = audio_asset["url"]
+            shot["audio_samples"] = audio_asset["samples"]
+            shot["audio_sample_rate"] = audio_asset["sample_rate"]
+        except Exception as error:
+            print("[FilmAuteurStudio] shot %s %s audio save failed: %s"
+                  % (shot.get("id"), side, error))
+    print("[FilmAuteurStudio] shot %s extended %s by %.2fs -> %s"
+          % (shot.get("id"), side, seconds, asset["file"]))
+    return True
+
+
+def _render_single_shot(*, node_id, project, values, assets, shot_id, model,
+                        upscale_model=None, clip, vae, audio_vae, settings,
+                        force_full=False, extend_only=False):
+    """Render one shot on its own, extending a finished clip instead of replacing it.
+
+    ``force_full`` is the Timeline's Regenerate button: it rebuilds the whole clip
+    from its current seed and prompt, and the full pass replaces every edge
+    tally, even when the clip still owes seconds. ``extend_only`` is Apply
+    extension: while the clip owes seconds, only those seconds are generated,
+    whatever changed in the prompt or settings since it was rendered.
+    """
+    shot_id = str(shot_id or "").strip()
+    shots = project.get("shots") or []
+    target = next((shot for shot in shots if shot.get("id") == shot_id), None)
+    if target is None:
+        raise RuntimeError("there is no shot named %s" % (shot_id or "(empty)"))
+    # A finished clip that owes edge seconds is extended: the renderer continues
+    # from the frame on that edge and splices in only the new material. Clearing
+    # its digest here would turn every extension into a full render of the shot,
+    # so the clip keeps the digest it was made with and only a real change (a new
+    # seed, an edited prompt, missing material) falls back to a full render.
+    plan = _shot_edge_plan(target)
+    owed = plan["extend_head"] > 0.001 or plan["extend_tail"] > 0.001
+    if force_full:
+        # Retry renders the whole slot, so the digest must be built from that
+        # length instead of the shorter media the old clip had; otherwise the
+        # saved hash would describe the old clip and the next run would render
+        # this shot a second time.
+        target.pop("base_duration", None)
+        target.pop("source_duration", None)
+        target["status"] = "placeholder"
+        target["hash"] = None
+    elif not (owed and target.get("status") == "rendered"
+              and target.get("segment")
+              and _asset_exists({"file": target.get("segment")})):
+        target["status"] = "placeholder"
+        target["hash"] = None
+    target["error"] = None
+    _render_shots(
+        node_id=node_id, project=project, values=values, assets=assets,
+        model=model, upscale_model=upscale_model, clip=clip, vae=vae,
+        audio_vae=audio_vae, settings=settings, only_shot=shot_id,
+        extend_only=extend_only,
+    )
+
+
+#: Appended to a shot that has its own storyboard and a clip before it. A
+#: fresh pass gets the storyboard as its first frame, an extension gets the
+#: clip's own edge frame, so the note names the keyframe instead of assuming
+#: which one is attached.
+SHOT_KEYFRAME_AUTHORITY = (
+    "\nThe attached keyframe is the framing authority for this pass: keep its "
+    "camera position, height, angle, lens and composition exactly. Any footage "
+    "attached as a reference keeps the same casting, wardrobe, set, light and "
+    "grade, and supplies motion only when this pass continues the clip that "
+    "footage comes from; it never sets the camera and never carries a "
+    "different shot's action on."
+)
+
+
+#: The UI actions whose run ends in a shot render. Each builds every shot's
+#: prompt itself inside ``_render_shots``, so the planned-prompt pass must not
+#: run for them as well or the same text is composed twice in one run.
+_SHOT_RENDER_ACTIONS = ("inspect", "render", "shot", "render_shot", "regenerate")
+
+#: The UI actions that generate references or storyboards. Their run records
+#: the planned prompts in its own finally block, after the new assets exist, so
+#: the shared pass must not build the same text before it starts.
+_ASSET_GENERATION_ACTIONS = (
+    "references", "generate_references", "storyboards", "generate_storyboards",
+)
+
+
+def _render_shots(*, node_id, project, values, assets, model, upscale_model=None,
+                  clip, vae, audio_vae, settings, only_shot=None, extend_only=False,
+                  preview=False, ignore_stop=False):
+    """Render every dirty shot with the polished references and storyboard keyframes.
+
+    When ``only_shot`` is set, other clips are left untouched (and rendered ones
+    are included in the segment list) so the single-shot action never regenerates
+    the rest of the film.
+
+    When ``preview`` is set, the exact prompt every shot would be fed is built
+    and kept as ``preview_prompt`` on the shot, and no pass runs. The Shot List
+    can then show the full conditioning text before the first render.
+
+    ``ignore_stop`` belongs to the prompt route: it runs outside any ComfyUI
+    prompt, so a stop left behind by a cancelled render must not silence the
+    planned text. A queued preview run keeps the default and still stops.
+    """
+    import torch
+
+    settings = settings if isinstance(settings, dict) else {}
+    if not ignore_stop and _interrupted():
+        print("[FilmAuteurStudio] shot render interrupted before continuity checks")
+        return "[]"
+    # The mode widget is the conditioning contract for every shot: each mode
+    # names exactly the sources a shot may attach, so a section that keeps its
+    # whole cast definition block (a single [Shot N]) can no longer flip one
+    # shot to a mode the widget never asked for. What stays automatic is which
+    # of those sources a shot gets: only the references its own prompt cites,
+    # only its own storyboard, and text when it cites nothing at all. Auto is
+    # resolved once for the film from the assets the project has generated, so
+    # it is text with nothing generated, reference with references, keyframes
+    # with storyboards, and all with both.
+    requested_mode = str(settings.get("mode") or "all").strip().lower()
+    if requested_mode == "auto":
+        resolved_mode = _auto_mode(assets, project.get("project_path") or "")
+        print("[FilmAuteurStudio] mode=auto: resolved %s from the generated assets"
+              % resolved_mode)
+    else:
+        resolved_mode = requested_mode
+    use_references = resolved_mode in ("reference", "all")
+    use_keyframes = resolved_mode in ("keyframes", "all")
+    if not (use_references or use_keyframes):
+        print("[FilmAuteurStudio] mode=text: shots render without references or storyboards")
+    if not preview:
+        _guard_continuity(
+            project, values, assets, settings, uses_references=use_references,
+        )
+    # The dedicated upscale model is optional; the primary model remains the
+    # fallback for every pass that is not the shot's latent upscale.
+    upscale_model = model if upscale_model is None else upscale_model
+    shots = project.get("shots") or []
+    if not shots:
+        return "[]"
+    # Time of day is a property of a continuous place, not of each shot: the
+    # first shot there sets it and every later cut keeps it. The arrangement
+    # each shot inherits is worked out over the whole film for the same reason.
+    scene_times = _storyboard_scene_times(shots)
+    scene_breaks = _storyboard_scene_breaks(shots, scene_times)
+    hour_changes = _storyboard_hour_changes(shots, scene_times)
+    continuity_states = _storyboard_continuity_states(shots, scene_breaks)
+    fps = int(settings.get("fps") or 24)
+    aspect_ratio = str(settings.get("aspect_ratio") or "21:9 (Ultrawide)")
+    megapixels = float(settings.get("megapixels", 0.55) or 0.55)
+    base_seed = int(settings.get("seed", 0) or 0)
+    project_path = project.get("project_path") or ""
+
+    try:
+        from .nodes_film import aspect_megapixel_size
+        base_w, base_h = aspect_megapixel_size(aspect_ratio, megapixels)
+    except Exception:
+        base_w, base_h = None, None
+    audio_drive = bool(settings.get("audio_drive"))
+    if audio_drive:
+        audio_signature = "drive:" + _audio_input_signature(values.get("drive_audio"))
+        print("[FilmAuteurStudio] audio_drive is on: character voice references are overridden")
+    else:
+        audio_signature = _character_audio_signature(assets)
+
+    # Cross-shot context: each shot sees the tail of the last clip before it.
+    context_on = bool(settings.get("cross_shot_context", True))
+    context_frames = max(
+        _EXTENSION_EDGE_REFERENCE_MIN_FRAMES,
+        int(settings.get("cross_shot_context_frames", 192) or 192),
+    )
+
+    ref_hash = _reference_hash(assets)
+    location_hash = _hash_text("|".join(
+        "%s:%s" % (asset.get("name"), asset.get("hash"))
+        for asset in assets.get("location_list", [])
+        if isinstance(asset, dict) and _asset_exists(asset)
+    ))
+    sections = split_sections(values.get("prompt") or "")
+    counts = {}
+    segments = []
+    for shot_position, shot in enumerate(shots):
+        if not ignore_stop and _interrupted():
+            print("[FilmAuteurStudio] shot render interrupted; keeping finished clips")
+            break
+        section_no = int(shot.get("section") or 1)
+        counts[section_no] = counts.get(section_no, 0) + 1
+        if only_shot and shot.get("id") != only_shot:
+            if (shot.get("status") == "rendered"
+                    and _asset_exists({"file": shot.get("segment")})):
+                segments.append({
+                    "shot_id": shot.get("id"), "file": shot.get("segment"),
+                    "url": shot.get("segment_url") or shot.get("thumb"),
+                    "duration": shot.get("duration"),
+                })
+            continue
+        section_text = (
+            sections[section_no - 1]
+            if 0 < section_no <= len(sections) else str(values.get("prompt") or "")
+        )
+        # The heading names the shot's place and the scene's time of day. The
+        # time is locked to the first shot in a continuous place, so a heading
+        # whose hour flips between cuts cannot relight the same set.
+        shot_prompt = _shot_prompt(section_text, counts[section_no])
+        locked_time = scene_times.get(shot.get("id"), "")
+        if locked_time:
+            shot_prompt = _lock_shot_heading_time(shot_prompt, locked_time)
+        else:
+            shot_prompt = _strip_shot_heading_time(shot_prompt)
+        # The user can rewrite a shot's description in the Shot List; that text
+        # is what this shot renders from, replacing the planned action in its
+        # line while the film's definitions stay around it. The digest hashes
+        # the prompt, so an edit re-renders exactly this shot.
+        edited_line = _edited_shot_line(shot, counts[section_no])
+        if edited_line:
+            shot_prompt = _replace_shot_line(shot_prompt, edited_line)
+            if locked_time:
+                shot_prompt = _lock_shot_heading_time(shot_prompt, locked_time)
+        own_time = _shot_time_of_day(shot)
+        if locked_time and own_time and own_time != locked_time:
+            print(
+                "[FilmAuteurStudio] shot %s keeps %s for %s; its own heading "
+                "says %s" % (
+                    shot.get("id"), locked_time, _shot_place_key(shot), own_time,
+                )
+            )
+        continuity = continuity_states.get(shot.get("id")) or {}
+        inherited_start = (continuity.get("start_state")
+                           or continuity.get("previous_end_state") or "")
+        if inherited_start and (continuity.get("inherited")
+                                or continuity.get("previous_end_state")):
+            shot_prompt = _replace_spatial_continuity(
+                shot_prompt, inherited_start, shot.get("end_state") or "")
+        if use_references:
+            image_refs, video_refs, shot_prompt = _select_shot_references(
+                assets, shot_prompt, locked_time or own_time,
+            )
+        else:
+            image_refs, video_refs = [], []
+        try:
+            shot_seconds = float(shot.get("duration") or 5.0)
+        except (TypeError, ValueError):
+            shot_seconds = 5.0
+        # A saved clip can be shorter than the beat sheet it was planned from;
+        # the sampler rejects beats that start past the shot, so only the beats
+        # that fit inside its length are handed to it.
+        shot_beats = trim_beats_to_duration(
+            beats_for_shot(values.get("story_beats"), shot.get("index"), len(shots)),
+            shot_seconds,
+        )
+        keyframe, key_hash = None, "none"
+        if use_keyframes and preview:
+            # A planned prompt only needs to know whether a storyboard exists,
+            # not its pixels.
+            keyframe = _shot_has_keyframe(assets, shot) or None
+        elif use_keyframes:
+            try:
+                keyframe, key_hash = _load_shot_keyframe(assets, shot)
+            except Exception as error:
+                print("[FilmAuteurStudio] cannot load storyboard %s: %s" % (shot.get("id"), error))
+                keyframe, key_hash = None, "none"
+            if keyframe is None:
+                print("[FilmAuteurStudio] shot %s: mode=%s but it has no storyboard; "
+                      "the shot renders without one"
+                      % (shot.get("id"), resolved_mode))
+        if keyframe is not None and not image_refs and not video_refs:
+            # The storyboard is the only guide this shot has (keyframes mode, or
+            # auto with nothing cited), so no reference label may survive in a
+            # prompt with nothing attached behind it.
+            shot_prompt = _clean_unattached_references(shot_prompt)
+        # H3 renders its audio channel from the prompt's soundscape, and the shot
+        # list keeps only ambience there: the words are spoken in the beat sheet,
+        # never in the action prose. A shot that talks has to name its words in
+        # the soundscape or the pass comes back as room tone, which is the same
+        # failure the locked character voices had. A silent shot names the
+        # sounds its own action makes, because "ambient sound" alone rendered as
+        # a faint bed, and H3 reads a soundscape of N/A as complete silence;
+        # a soundscape that already names real sound is kept as it is. Either
+        # way the digest is built from this prompt, so a changed
+        # soundscape re-renders the clip.
+        # The tail this shot carries, and the cut it may sit on, is settled
+        # before the prompt is finalized because the framing note below
+        # depends on it.
+        context_source = _cross_shot_source(shots, shot_position) if context_on else None
+        if (context_source is not None and _cross_shot_place_change(
+                shot, context_source,
+                hour_change=shot.get("id") in hour_changes,
+        )):
+            # The tail is the place the previous clip was in. Across a cut to
+            # another place it would hand this shot the old set and the old
+            # light, so this shot starts from its own references instead. The
+            # continuity tail is untouched everywhere it belongs: within one
+            # place, and wherever the place is not known.
+            print(
+                "[FilmAuteurStudio] shot %s starts a new scene; shot %s's "
+                "tail is not carried across it"
+                % (shot.get("id"), context_source.get("id"))
+            )
+            context_source = None
+        # A storyboard is anchored at the shot's first frame and a carried tail
+        # is not, so the storyboard is the framing authority of the pass. The
+        # note guides what this run generates; it is kept out of every digest
+        # below, so a clip that already owes seconds still extends instead of
+        # being replaced just because the note exists.
+        framing_note = ""
+        if context_source is not None and keyframe is not None:
+            framing_note = SHOT_KEYFRAME_AUTHORITY
+        prompt_before_soundscape = shot_prompt
+        shot_prompt = _shot_soundscape_prompt(
+            prompt_before_soundscape + framing_note, shot_beats,
+        )
+        if preview:
+            # The exact text this shot would be fed, kept without a pass so More
+            # in the Shot List can show it before the first render.
+            shot["preview_prompt"] = shot_prompt
+            continue
+        print(
+            "[FilmAuteurStudio] shot %s H3 soundscape: %s"
+            % (shot.get("id"), _shot_soundscape_line(shot_prompt))
+        )
+        try:
+            custom_seed = shot.get("seed")
+            shot_seed = (int(custom_seed) if custom_seed is not None
+                         else base_seed + int(shot.get("index") or 1) - 1) % (1 << 64)
+        except (TypeError, ValueError):
+            shot_seed = (base_seed + int(shot.get("index") or 1) - 1) % (1 << 64)
+        # A clip rendered before the base length was stored carries no
+        # base_duration, so the digest it was made with is built from the media
+        # length it had then. Pin that length before an edge edit can move it:
+        # otherwise every extension shifts the digest and the next run replaces
+        # the whole clip instead of continuing from its edge.
+        if (shot.get("status") == "rendered" and shot.get("segment")
+                and not shot.get("base_duration")):
+            settled = _shot_edge_plan(shot)
+            if settled["media"] > 0:
+                shot["base_duration"] = round(settled["media"], 3)
+        # An extension must not be mistaken for a changed shot. The base clip's
+        # hash was made from the beats that fit its rendered length; the slot is
+        # longer now, so the beat sheet can carry lines past that length. They
+        # guide the new seconds, never the material already on disk, so the
+        # digest is rebuilt from the base length, and only an edit inside it (or
+        # any other change) invalidates the clip.
+        # A digest describes the material its pass generated, so the framing
+        # note stays out of both the full and the base digest: a clip rendered
+        # before the note existed still matches the shot it rendered, and a
+        # finished clip that owes seconds extends rather than being replaced.
+        digest_beats = shot_beats
+        digest_prompt = _shot_soundscape_prompt(prompt_before_soundscape, shot_beats)
+        full_digest_prompt = digest_prompt
+        try:
+            base_seconds = float(shot.get("base_duration") or 0.0)
+        except (TypeError, ValueError):
+            base_seconds = 0.0
+        base_is_shorter = (
+            shot.get("status") == "rendered"
+            and base_seconds > 0.001 and shot_seconds - base_seconds > 0.02
+        )
+        if base_is_shorter:
+            digest_beats = trim_beats_to_duration(
+                beats_for_shot(values.get("story_beats"), shot.get("index"), len(shots)),
+                base_seconds,
+            )
+            digest_prompt = _shot_soundscape_prompt(
+                prompt_before_soundscape, digest_beats)
+        # A pass that replaces a clip renders the whole slot from the full
+        # beat sheet and saves that length as its base. Its digest has to
+        # describe that pass, never a shorter base the shot no longer has,
+        # or every later run would render it again.
+        full_digest = _shot_render_digest(
+            shot, shot_prompt=full_digest_prompt, shot_beats=shot_beats, ref_hash=ref_hash,
+            location_hash=location_hash, key_hash=key_hash,
+            audio_signature=audio_signature, settings=settings, fps=fps,
+            aspect_ratio=aspect_ratio, megapixels=megapixels, seed=shot_seed,
+            project_path=project_path, duration_override=shot_seconds,
+        )
+        # Only a finished clip that owes seconds can be extended, and its
+        # saved hash is the base digest; every other shot is judged by the
+        # full pass it would render.
+        digest = full_digest
+        if base_is_shorter:
+            digest = _shot_render_digest(
+                shot, shot_prompt=digest_prompt, shot_beats=digest_beats,
+                ref_hash=ref_hash, location_hash=location_hash, key_hash=key_hash,
+                audio_signature=audio_signature, settings=settings, fps=fps,
+                aspect_ratio=aspect_ratio, megapixels=megapixels, seed=shot_seed,
+                project_path=project_path,
+            )
+        clip_is_current = (
+            shot.get("status") == "rendered"
+            and shot.get("hash") == digest
+            and _asset_exists({"file": shot.get("segment")})
+        )
+        plan = _shot_edge_plan(shot)
+        owed = plan["extend_head"] > 0.001 or plan["extend_tail"] > 0.001
+        if (extend_only and owed and not clip_is_current
+                and shot.get("id") == only_shot
+                and shot.get("status") == "rendered"
+                and shot.get("segment")
+                and _asset_exists({"file": shot.get("segment")})):
+            # Apply extension asks for the seconds an edge gained, never for
+            # the clip to be replaced. A changed prompt or setting belongs
+            # to the next full run; this pass only continues the material
+            # the clip already has.
+            clip_is_current = True
+        # A current clip with no saved audio is not finished: a decode that came
+        # back empty, or a clip rendered before shot audio was saved, keeps a
+        # matching hash and would be skipped forever, so the shot stays silent.
+        # A clip that still owes edge seconds is the exception: those seconds can
+        # only come from continuing its edge, so the extension runs first and a
+        # retry never throws the edge edit away by re-rendering the whole clip.
+        # A clip that owes nothing is rendered once to record its sound; without
+        # an audio VAE nothing could record that sound, so it is left alone
+        # rather than re-rendered on every run.
+        if (clip_is_current and not owed and audio_vae is not None
+                and not _shot_audio_present(shot)):
+            if shot.get("audio_attempt") == _shot_audio_attempt_key(shot.get("hash")):
+                # One pass was already spent on this exact clip and still left no
+                # audio. Rendering it again would cost a full pass on every run,
+                # so it stays silent until the clip itself changes: a new hash
+                # earns it one fresh attempt.
+                print("[FilmAuteurStudio] shot %s still has no audio; its one retry "
+                      "was already spent on this clip" % shot.get("id"))
+            else:
+                print("[FilmAuteurStudio] shot %s has no saved audio; rendering it once "
+                      "to record its sound" % shot.get("id"))
+                clip_is_current = False
+        if clip_is_current:
+            # The prompt is rebuilt for every shot on every run. A current
+            # clip keeps the material it has and records the exact text it
+            # would be fed, so More has the real prompt without a re-render.
+            shot["conditioning_prompt"] = digest_prompt
+            if owed:
+                # The shot is finished; only the seconds its edges gained are
+                # new. Continue from the frame on that edge with the shot's own
+                # references and splice the result into the existing segment.
+                refs = _load_selected_reference_batch(image_refs)
+                ref_videos = _load_location_reference_batch(video_refs, base_w, base_h)
+                ref_audios = (
+                    None if audio_drive or not use_references
+                    else _load_character_audio_refs(assets)
+                )
+                # Text mode means no user references and no storyboard. The
+                # extension still keeps its own edge window as generated
+                # footage, but the pass must run in text mode so H3 rewrites
+                # the cited picture/video labels out of the prompt instead of
+                # warning that nothing is attached behind them.
+                if resolved_mode == "text":
+                    extension_mode = "text"
+                    refs = ref_videos = ref_audios = None
+                else:
+                    extension_mode = (
+                        "all" if (refs is not None or ref_videos is not None
+                                  or ref_audios is not None) else "keyframes"
+                    )
+                # The clip itself is already rendered: the extension only adds
+                # the seconds an edge gained, so a stopped extension leaves a
+                # finished shot, never one stuck on "rendering".
+                extended_status = shot.get("status") or "rendered"
+                # A clip rendered before the prompt was recorded still has its
+                # base text: the extension's own cue is not part of it.
+                shot.setdefault("conditioning_prompt", digest_prompt)
+                shot["status"] = "rendering"
+                _publish_project(node_id, project)
+                try:
+                    for side in ("head", "tail"):
+                        pending = plan["extend_%s" % side]
+                        if pending <= 0.001:
+                            continue
+                        previous = None
+                        if side == "head":
+                            previous = next(
+                                (item for item in reversed(shots[:shots.index(shot)])
+                                 if item.get("segment")
+                                 and _asset_exists({"file": item.get("segment")})),
+                                None,
+                            )
+                            if previous is None:
+                                # Nothing before this clip to continue from, so
+                                # the material stays owed until one is rendered;
+                                # the shot row works it out from the timeline.
+                                print("[FilmAuteurStudio] shot %s head extension waits for "
+                                      "the clip before it" % shot.get("id"))
+                                continue
+                        boundary = None
+                        if extension_mode != "text":
+                            if side == "head":
+                                # The prelude joins the clip before this one at
+                                # that clip's visible end, which a trim_out may
+                                # put well before the raw file's last frame.
+                                if _shot_edge_plan(previous)["trim_out"] > 0.001:
+                                    boundary = _visible_last_frame(
+                                        previous, fps, base_w, base_h,
+                                    )
+                                if boundary is None:
+                                    boundary = _segment_boundary(
+                                        {"file": previous.get("segment")}, last=True,
+                                    )
+                            elif plan["trim_out"] <= 0.001:
+                                boundary = _segment_boundary(
+                                    {"file": shot.get("segment")}, last=True,
+                                )
+                        # The clip's own edge window is the extension's
+                        # reference, never overlap: a tail continues its last
+                        # context-length frames, a head leads into its first
+                        # ones. It is generated footage, so H3 keeps it in text
+                        # mode too, and uses the same length as a shot-to-shot
+                        # tail so H3 reads it as a real motion reference.
+                        edge_window = _extension_edge_window(
+                            plan, side, fps, context_frames,
+                        )
+                        edge_reference = None
+                        if edge_window is not None:
+                            try:
+                                edge_reference = _load_video_frames(
+                                    {"file": shot.get("segment")}, base_w, base_h,
+                                    **edge_window,
+                                )
+                            except Exception as error:
+                                print("[FilmAuteurStudio] shot %s %s edge reference "
+                                      "unavailable: %s" % (shot.get("id"), side, error))
+                        if (extension_mode != "text" and side == "tail"
+                                and plan["trim_out"] > 0.001):
+                            # The edge window ends on the visible last frame,
+                            # so its final frame is the keyframe at the join.
+                            boundary = (edge_reference[-1:]
+                                        if edge_reference is not None else None)
+                            if boundary is None:
+                                boundary = _visible_last_frame(
+                                    shot, fps, base_w, base_h,
+                                )
+                            if boundary is None:
+                                boundary = _segment_boundary(
+                                    {"file": shot.get("segment")}, last=True,
+                                )
+                        # The extension pass is only as long as the new
+                        # seconds, so its beats must be the ones in that
+                        # window, rebased to zero. A head prelude is before
+                        # the shot's beat sheet, so it gets none.
+                        extension_beats = ""
+                        if side == "tail":
+                            extension_beats = beats_for_window(
+                                shot_beats,
+                                max(0.0, shot_seconds - pending),
+                                shot_seconds,
+                            )
+                        _extend_shot_media(
+                            node_id=node_id, shot=shot, side=side, seconds=pending,
+                            prompt=shot_prompt, mode=extension_mode, refs=refs,
+                            ref_videos=ref_videos, ref_audios=ref_audios,
+                            keyframe=boundary, seed=shot_seed,
+                            cross_shot_video_reference=edge_reference,
+                            model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+                            settings=settings, values=values,
+                            upscale_model=upscale_model, fps=fps,
+                            project_path=project_path,
+                            story_beats=extension_beats,
+                        )
+                except Exception as error:
+                    shot["status"] = extended_status
+                    if _interrupted() or _is_interrupt(error):
+                        _stop_current_prompt()
+                        print("[FilmAuteurStudio] shot %s extension cancelled" % shot.get("id"))
+                    else:
+                        shot["error"] = str(error)
+                        print("[FilmAuteurStudio] shot %s extension failed: %s"
+                              % (shot.get("id"), error))
+                finally:
+                    refs = ref_videos = ref_audios = None
+                _refresh_audio_waveform(assets, shots)
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                keyframe = None
+                _release_generation_memory()
+                if shot.get("segment"):
+                    segments.append({
+                        "shot_id": shot.get("id"), "file": shot.get("segment"),
+                        "url": shot.get("segment_url") or shot.get("thumb"),
+                        "duration": shot.get("duration"),
+                    })
+                continue
+            _refresh_audio_waveform(assets, shots)
+            segments.append({
+                "shot_id": shot.get("id"), "file": shot.get("segment"),
+                "url": shot.get("segment_url") or shot.get("thumb"),
+                "duration": shot.get("duration"),
+            })
+            keyframe = None
+            _release_generation_memory()
+            continue
+        # A clip already exists and it is about to be rendered again from
+        # scratch, not continued: say so plainly, because the material on disk
+        # (and any seconds it still owed) is being replaced.
+        if shot.get("segment") and _asset_exists({"file": shot.get("segment")}):
+            replaced = (" and the seconds it still owed are replaced with it"
+                        if owed else "")
+            print(
+                "[FilmAuteurStudio] shot %s: full replace, not an extension: the "
+                "whole clip is rendered again%s" % (shot.get("id"), replaced)
+            )
+        # Load pixels from disk only for this shot; nothing generated is kept
+        # between shots. The batch is released in the finally block below.
+        refs = _load_selected_reference_batch(image_refs)
+        ref_videos = _load_location_reference_batch(video_refs, base_w, base_h)
+        ref_audios = (
+            None if audio_drive or not use_references
+            else _load_character_audio_refs(assets)
+        )
+        if ref_audios:
+            print("[FilmAuteurStudio] character voice references: %d" % len(ref_audios))
+        tail_frames = tail_audio = None
+        if context_source is not None:
+            try:
+                tail_frames = _load_video_frames(
+                    {"file": context_source.get("segment")}, base_w, base_h,
+                    last=context_frames, end_seconds=_cross_shot_end(context_source),
+                )
+                if int(tail_frames.shape[0]) < 5:
+                    # H3 needs five frames of video reference; below that there is
+                    # nothing to carry, so the shot renders on its own references.
+                    tail_frames = None
+                if tail_frames is not None:
+                    print("[FilmAuteurStudio] shot %s carries shot %s's %d-frame tail"
+                          % (shot.get("id"), context_source.get("id"),
+                             int(tail_frames.shape[0])))
+            except Exception as error:
+                print("[FilmAuteurStudio] cross-shot context skipped for shot %s: %s"
+                      % (shot.get("id"), error))
+                tail_frames = tail_audio = None
+        has_refs = refs is not None
+        has_videos = ref_videos is not None
+        has_audio_refs = ref_audios is not None
+        has_keyframe = keyframe is not None
+        if has_keyframe and (has_refs or has_videos or has_audio_refs):
+            mode = "all"
+        elif has_keyframe:
+            mode = "keyframes"
+        elif has_refs or has_videos or has_audio_refs:
+            mode = "reference"
+        else:
+            mode = "text"
+        print("[FilmAuteurStudio] shot %s: mode=%s" % (shot.get("id"), mode))
+        shot["status"] = "rendering"
+        shot["error"] = None
+        for field in ("audio_file", "audio_url", "audio_samples", "audio_sample_rate"):
+            shot.pop(field, None)
+        # The exact text this pass is fed through conditioning, kept on the shot
+        # so the Shot List can show it instead of an approximation.
+        shot["conditioning_prompt"] = shot_prompt
+        _publish_project(node_id, project)
+        frames = positive = latent = sampled = shot_audio = None
+        try:
+            _guard_shot_memory(shot, settings)
+            shot_result = _run_shot_pass(
+                model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+                prompt=shot_prompt, mode=mode, refs=refs, ref_videos=ref_videos,
+                ref_audios=ref_audios, keyframe=keyframe, seed=shot_seed,
+                steps=int(settings.get("steps", 20) or 20),
+                sampler_name=str(settings.get("sampler_name") or "euler"),
+                scheduler=str(settings.get("scheduler") or "simple"),
+                denoise=float(settings.get("denoise", 1.0) or 1.0),
+                aspect_ratio=aspect_ratio, megapixels=megapixels,
+                length_seconds=shot_seconds,
+                window_frames=int(settings.get("window_frames", 124) or 124),
+                overlap_frames=int(settings.get("overlap_frames", 39) or 39),
+                window_frames_mode=str(settings.get("window_frames_mode") or "automatic"),
+                sliding_windows=bool(settings.get("sliding_windows", True)),
+                ref_image_size=str(settings.get("ref_image_size") or "mixed"),
+                ref_alpha=_safe_reference_alpha(settings.get("ref_alpha")),
+                transition_mode=str(settings.get("transition_mode") or "auto"),
+                transition_prompt=str(settings.get("transition_prompt") or ""),
+                enforce_cuts=bool(settings.get("enforce_cuts", True)),
+                cross_shot_context_frames=int(settings.get("cross_shot_context_frames", 192) or 192),
+                voice_continuity=bool(settings.get("voice_continuity", True)),
+                cross_shot_video_reference=tail_frames,
+                cross_shot_video_audio=tail_audio,
+                audio_drive=audio_drive,
+                drive_audio=values.get("drive_audio") if audio_drive else None,
+                story_beats=shot_beats,
+            )
+            if len(shot_result) == 4:
+                frames, positive, latent, sampled = shot_result
+            else:
+                frames, positive, latent = shot_result
+                sampled = None
+            shot_audio = None
+            if audio_vae is not None and sampled is not None:
+                try:
+                    shot_audio = _decode_audio_latent(
+                        audio_vae, sampled, label="shot %s" % shot.get("id"),
+                    )
+                except Exception as error:
+                    print("[FilmAuteurStudio] shot %s audio decode failed: %s" % (shot.get("id"), error))
+            frames = _upscale_images(
+                frames, positive, model, vae, settings, latent=latent,
+                upscale_model=upscale_model,
+                scale_megapixels=float(settings.get("scale_to_megapixels", 1.4) or 1.4),
+                dlss_mode=str(settings.get("upscaling_mode")
+                              or DLSS_UPSCALING_LABELS[0]),
+                enable_dlss5=bool(settings.get("enable_dlss5", True)),
+                enable_face_detailer=bool(settings.get("enable_face_detailer", False)),
+                enable_colorfx=bool(settings.get("enable_colorfx", True)),
+                reference_face=values.get("reference_face"),
+                face_mask=values.get("face_mask"),
+                label="shot %s" % shot.get("id"),
+                apply_upscale_mode=True,
+            )
+            asset = _save_video_asset(
+                node_id, frames, "segments", int(shot.get("index") or 1), shot.get("id"),
+                fps=fps, crf=int(settings.get("segment_crf", 16) or 16),
+                project_path=project_path, audio=shot_audio,
+            )
+            shot["status"] = "rendered"
+            shot["segment"] = asset["file"]
+            shot["segment_url"] = asset["video_url"]
+            shot["thumb"] = asset["url"]
+            shot["thumb_image"] = asset.get("thumb") or ""
+            shot["frame"] = asset["url"]
+            shot["hash"] = full_digest
+            shot["error"] = None
+            # This is the duration the segment was rendered for. The trim and
+            # extension tallies describe edits on top of it; a fresh render
+            # replaces all of them, so the whole clip is new material again.
+            shot["source_duration"] = round(float(shot.get("duration") or 0), 3)
+            shot["base_duration"] = shot["source_duration"]
+            for field in ("trim_in", "trim_out", "extend_head", "extend_tail"):
+                shot.pop(field, None)
+            if shot_audio is not None:
+                try:
+                    audio_asset = _save_audio_asset(
+                        node_id, shot_audio, "segments", int(shot.get("index") or 1),
+                        "%s_audio" % shot.get("id"),
+                        project_path=project_path,
+                    )
+                    shot["audio_file"] = audio_asset["file"]
+                    shot["audio_url"] = audio_asset["url"]
+                    shot["audio_samples"] = audio_asset["samples"]
+                    shot["audio_sample_rate"] = audio_asset["sample_rate"]
+                except Exception as error:
+                    print("[FilmAuteurStudio] shot %s audio save failed: %s" % (shot.get("id"), error))
+            if _shot_audio_present(shot):
+                # The pass recorded its sound, so this clip gets a fresh attempt
+                # if it ever loses that audio.
+                shot.pop("audio_attempt", None)
+            else:
+                # This clip has now had its one attempt: remember the hash it was
+                # tried on so the next run does not spend another full pass.
+                shot["audio_attempt"] = _shot_audio_attempt_key(full_digest)
+            _refresh_audio_waveform(assets, shots)
+            segments.append({
+                "shot_id": shot.get("id"), "file": asset["file"],
+                "url": asset["video_url"], "duration": shot.get("duration"),
+            })
+            print("[FilmAuteurStudio] shot %s rendered -> %s" % (shot.get("id"), asset["file"]))
+        except Exception as error:
+            if _interrupted() or _is_interrupt(error):
+                _stop_current_prompt()
+                shot["status"] = "placeholder"
+                shot["error"] = None
+                print("[FilmAuteurStudio] shot %s cancelled; resume will render it" % shot.get("id"))
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                break
+            shot["status"] = "error"
+            shot["error"] = str(error)
+            print("[FilmAuteurStudio] shot %s failed: %s" % (shot.get("id"), error))
+        finally:
+            frames = positive = latent = sampled = shot_audio = None
+            refs = ref_videos = ref_audios = keyframe = None
+            tail_frames = tail_audio = None
+            _release_generation_memory()
+        project["assets"] = assets
+        _publish_project(node_id, project)
+        _flush_runtime(settings, "shot %s" % shot.get("id"))
+    if preview:
+        return ""
+    _refresh_audio_waveform(assets, shots)
+    assets["segments"] = segments
+    project["assets"] = assets
+    _publish_project(node_id, project)
+    return json.dumps(segments)
+
+
+def _record_shot_prompt_previews(*, project, values, assets, settings,
+                                 ignore_stop=False):
+    """Record the prompt each shot would be fed, without rendering anything.
+
+    The Shot List's More panel shows H3's real conditioning text rather than an
+    approximation, and that text used to require a render because the render
+    pass was the only place it was built. Every node run records them: the runs
+    that build no assets call this before they start, and the reference and
+    storyboard runs call it once after generating, when the labels their
+    prompts cite are known. The Shot List's Build prompts button calls it
+    through the prompt route. A render run builds it once, in its own pass.
+    """
+    if not (project.get("shots") or []):
+        return None
+    try:
+        _render_shots(
+            node_id="", project=project, values=values, assets=assets,
+            model=None, clip=None, vae=None, audio_vae=None,
+            settings=settings, preview=True, ignore_stop=ignore_stop,
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] could not record the planned shot prompts: %s"
+              % error)
+        return str(error)
+    return None
+
+
+def _shots_need_planned_prompts(project):
+    """True when a shot has neither a planned nor a last-render prompt."""
+    shots = project.get("shots") if isinstance(project, dict) else None
+    for shot in shots if isinstance(shots, list) else []:
+        if not isinstance(shot, dict):
+            continue
+        if (not str(shot.get("preview_prompt") or "").strip()
+                and not str(shot.get("conditioning_prompt") or "").strip()):
+            return True
+    return False
+
+
+def _save_project_with_prompts(body):
+    """Write a project file, recording any missing planned prompts first.
+
+    The editor saves on every edit and when it adopts a loaded project, so this
+    is where an already-planned project gets its prompt text without the Build
+    prompts button. Only a project with a shot that has neither a planned nor a
+    last-render prompt builds them, and the text is in the record the file is
+    written from. The reply carries the new text so the open editor shows it.
+    """
+    project = body.get("project") if isinstance(body, dict) else None
+    if not isinstance(project, dict):
+        raise ValueError("project is required")
+    settings = body.get("settings") if isinstance(body, dict) else None
+    planned = []
+    if _shots_need_planned_prompts(project):
+        try:
+            planned = _planned_prompt_payload({
+                "project": project, "settings": settings,
+            })["shots"]
+        except Exception as error:
+            # A prompt that cannot be built must never cost the user the save.
+            print("[FilmAuteurStudio] could not record the planned prompts "
+                  "while saving: %s" % error)
+    payload = _write_project_file(
+        body.get("path"), project, settings, body.get("name"),
+    )
+    return {
+        "path": payload["project"]["project_path"],
+        "name": payload["name"],
+        "file": _project_file_path(payload["project"]["project_path"]),
+        "updated": payload["updated"],
+        "shots": planned,
+    }
+
+
+def _planned_prompt_payload(body):
+    """Record and return the planned prompts of a project sent by the editor.
+
+    The Shot List's Build prompts button posts the project it is showing, so the
+    exact text is built here without a queue run: no model has to be chosen and
+    nothing is sampled. Only the ids and the new text travel back; the caller
+    keeps the project.
+    """
+    project = body.get("project") if isinstance(body, dict) else None
+    if not isinstance(project, dict):
+        raise ValueError("project is required")
+    settings = body.get("settings") if isinstance(body, dict) else None
+    settings = settings if isinstance(settings, dict) else {}
+    assets = project.get("assets")
+    assets = assets if isinstance(assets, dict) else {}
+    error = _record_shot_prompt_previews(
+        project=project,
+        values={
+            "prompt": str(project.get("prompt") or ""),
+            "story_beats": str(project.get("story_beats") or ""),
+        },
+        assets=assets,
+        settings=settings,
+        # The route is outside any prompt: a stop aimed at the render that was
+        # just cancelled must not keep this project's prompts empty.
+        ignore_stop=True,
+    )
+    if error:
+        raise RuntimeError(error)
+    return {
+        "shots": [
+            {
+                "id": shot.get("id"),
+                "preview_prompt": str(shot.get("preview_prompt") or ""),
+            }
+            for shot in project.get("shots") or []
+            if isinstance(shot, dict)
+        ],
+    }
+
+
+def _trimmed_segment_frames(frames, shot, fps):
+    """Yield the part of a clip its slot shows, cut at its trim marks.
+
+    The kept window is streamed a frame at a time, never collected: a
+    full-resolution clip is far too large to hold in memory. Material the clip
+    still owes has not been generated yet, so its window is shorter than the
+    slot; that window is sampled across the slot, holding the last frame if the
+    file ends before the window does.
+    """
+    plan = _shot_edge_plan(shot)
+    try:
+        target_duration = float(shot.get("duration") or 0)
+    except (TypeError, ValueError):
+        yield from frames
+        return
+    if plan["media"] <= 0 or target_duration <= 0:
+        yield from frames
+        return
+    start_frame = max(0, int(round(
+        min(plan["media"], plan["trim_in"]) * fps
+    )))
+    window_count = max(1, int(round(
+        (plan["media"] - plan["trim_in"] - plan["trim_out"]) * fps
+    )))
+    target_count = max(1, int(round(target_duration * fps)))
+    if window_count == target_count:
+        # The clip is whole: pass its window straight through and stop at the
+        # trim mark without decoding a frame past it.
+        for index, frame in enumerate(frames):
+            if index < start_frame:
+                continue
+            yield frame
+            if index - start_frame + 1 >= target_count:
+                return
+        return
+    # Sample the short window across the slot, one frame held at a time.
+    source_index = -1
+    current = None
+    for source_index, frame in enumerate(frames):
+        if source_index >= start_frame:
+            current = frame
+            break
+    if current is None:
+        return
+    for target_index in range(target_count):
+        desired = (
+            start_frame + round(target_index * (window_count - 1) / (target_count - 1))
+            if target_count > 1 else start_frame
+        )
+        while source_index < desired:
+            try:
+                current = next(frames)
+            except StopIteration:
+                break
+            source_index += 1
+        yield current
+
+
+def _project_track_counts(project):
+    """Return (video_tracks, audio_tracks) clamped to the editor's 1..8 lanes."""
+    def count(value):
+        try:
+            return max(1, min(int(value or 1), 8))
+        except (TypeError, ValueError):
+            return 1
+    return count(project.get("video_tracks")), count(project.get("audio_tracks"))
+
+
+def _shot_track(shot, key, count):
+    try:
+        return max(0, min(int(shot.get(key) or 0), count - 1))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _multitrack_export(project):
+    video_tracks, audio_tracks = _project_track_counts(project)
+    if video_tracks > 1 or audio_tracks > 1:
+        return True
+    shots = project.get("shots") or []
+    return any(_shot_track(shot, "video_track", video_tracks) for shot in shots) \
+        or any(_shot_track(shot, "audio_track", audio_tracks) for shot in shots)
+
+
+MULTITRACK_CROSSFADE_WARNING = (
+    "Crossfade applies to single-track exports only; extra video and audio tracks hard-cut."
+)
+
+
+def _multitrack_crossfade_warning(project, settings):
+    return (
+        _multitrack_export(project)
+        and str((settings or {}).get("transition_mode") or "auto").lower() == "crossfade"
+    )
+
+
+#: The luma weights a saturation wheel uses, the same ones CSS `saturate()`
+#: applies, so the preview and the export agree on what "desaturated" means.
+_COLOR_FX_LUMA = None
+
+
+def _color_fx_frame(array, fx):
+    """One clip's Color FX applied to an RGB uint8 frame.
+
+    Exposure is in stops, contrast and saturation are -1..1 around neutral, and
+    temperature and tint shift the red/blue and green channels the way a colour
+    balance wheel does. Every control at zero returns the frame untouched.
+    """
+    import numpy as np
+
+    values = normalize_color_fx(fx)
+    if not any(abs(amount) > 1e-6 for amount in values.values()):
+        return array
+    global _COLOR_FX_LUMA
+    if _COLOR_FX_LUMA is None:
+        _COLOR_FX_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    work = np.asarray(array, dtype=np.float32) / 255.0
+    exposure = values["exposure"]
+    if abs(exposure) > 1e-6:
+        work = work * np.float32(2.0 ** exposure)
+    contrast = values["contrast"]
+    if abs(contrast) > 1e-6:
+        work = (work - 0.5) * np.float32(1.0 + contrast) + 0.5
+    saturation = values["saturation"]
+    if abs(saturation) > 1e-6:
+        luma = (work * _COLOR_FX_LUMA).sum(axis=-1, keepdims=True)
+        work = luma + (work - luma) * np.float32(1.0 + saturation)
+    temperature = values["temperature"]
+    tint = values["tint"]
+    if abs(temperature) > 1e-6 or abs(tint) > 1e-6:
+        gains = np.array([
+            1.0 + 0.22 * temperature + 0.10 * tint,
+            1.0 - 0.20 * tint,
+            1.0 - 0.22 * temperature + 0.10 * tint,
+        ], dtype=np.float32)
+        work = work * gains
+    return (np.clip(work, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+
+
+def _blend_frame(base, top, opacity):
+    """One clip composited over another at its opacity."""
+    import numpy as np
+
+    if opacity >= 0.999:
+        return top
+    if opacity <= 0.001:
+        return base
+    alpha = np.float32(opacity)
+    return (
+        np.asarray(base, dtype=np.float32) * (1.0 - alpha)
+        + np.asarray(top, dtype=np.float32) * alpha
+    ).round().clip(0, 255).astype(np.uint8)
+
+
+def _composite_clip(canvas, array, shot):
+    """One clip graded on its own, then laid over the tracks below it.
+
+    ``canvas`` is what the lower tracks composited to, or None when there is
+    nothing under this clip yet. Each clip carries its own Color FX and its own
+    opacity, so grading happens before the blend and the lower frames are never
+    touched by this clip's controls.
+    """
+    graded = _color_fx_frame(array, (shot or {}).get("color_fx"))
+    if canvas is None:
+        return graded
+    return _blend_frame(canvas, graded, shot_opacity(shot))
+
+
+def _adjustment_frame(array, adjustment):
+    """The adjustment layer's grade, dialled in by its strength."""
+    grade, strength = adjustment
+    graded = _color_fx_frame(array, grade)
+    if strength >= 0.999:
+        return graded
+    return _blend_frame(array, graded, strength)
+
+
+def _track_picture_stream(track_shots, total_frames, fps, width, height):
+    """Yield (frame, active, shot) once per output frame for one video track.
+
+    Rendered clips are decoded in timeline order; gaps and clips that are not
+    rendered yield black and are inactive, so a lower track stays visible under
+    them. The topmost active track wins when the frames are composited.
+    """
+    import av
+    import numpy as np
+
+    rendered = [
+        shot for shot in sorted(track_shots, key=lambda item: float(item.get("start") or 0.0))
+        if shot.get("status") == "rendered" and _asset_exists({"file": shot.get("segment")})
+    ]
+    blank = np.zeros((height, width, 3), dtype=np.uint8)
+
+    def source_frames(path):
+        with av.open(path) as source:
+            for frame in source.decode(video=0):
+                if frame.width != width or frame.height != height:
+                    frame = frame.reformat(width=width, height=height, format="rgb24")
+                yield np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+
+    index = 0
+    current = None
+    frames = None
+    for frame_index in range(total_frames):
+        time = frame_index / max(1.0, float(fps))
+        while index < len(rendered) and time >= float(rendered[index].get("end") or 0.0) - 0.0005:
+            index += 1
+            current = None
+            frames = None
+        shot = None
+        if index < len(rendered):
+            candidate = rendered[index]
+            if time >= float(candidate.get("start") or 0.0) - 0.0005:
+                shot = candidate
+        if shot is None:
+            yield blank.copy(), False, None
+            continue
+        if shot is not current:
+            path = _asset_path({"file": shot.get("segment")})
+            current = shot
+            frames = _trimmed_segment_frames(source_frames(path), shot, fps) if path else None
+        try:
+            frame = next(frames) if frames is not None else blank.copy()
+        except StopIteration:
+            frame = blank.copy()
+        yield frame, True, shot
+
+
+def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
+    """Mix every shot on its assigned audio track at its absolute timeline start."""
+    import numpy as np
+
+    per_track = []
+    rate = 0
+    for track_index in range(audio_tracks):
+        track_shots = [
+            shot for shot in shots
+            if _shot_track(shot, "audio_track", audio_tracks) == track_index
+        ]
+        chunks, sample_rate = _shot_audio_arrays(track_shots)
+        if sample_rate:
+            rate = max(rate, int(sample_rate))
+        per_track.append((track_shots, chunks, int(sample_rate or 0)))
+    if not rate:
+        return None, 0
+    total_samples = max(1, int(round(float(total_seconds) * rate)))
+    channels = 1
+    for _, chunks, _sample_rate in per_track:
+        for chunk in chunks:
+            if chunk is not None:
+                channels = max(channels, int(chunk.shape[0]))
+    master = np.zeros((channels, total_samples), dtype=np.float32)
+    for track_shots, chunks, sample_rate in per_track:
+        if not sample_rate:
+            continue
+        for shot, chunk in zip(track_shots, chunks):
+            if chunk is None or chunk.shape[1] < 1:
+                continue
+            if sample_rate != rate:
+                length = max(1, int(round(chunk.shape[1] * rate / sample_rate)))
+                positions = np.linspace(0, chunk.shape[1] - 1, length)
+                chunk = np.stack([
+                    np.interp(positions, np.arange(chunk.shape[1]), channel)
+                    for channel in chunk
+                ], axis=0)
+            if chunk.shape[0] < channels:
+                chunk = np.concatenate(
+                    (chunk, np.repeat(chunk[-1:], channels - chunk.shape[0], axis=0)), axis=0,
+                )
+            start = max(0, int(round(float(shot.get("start") or 0.0) * rate)))
+            end = min(total_samples, start + chunk.shape[1])
+            if end > start:
+                master[:, start:end] += chunk[:channels, :end - start]
+    return np.clip(master, -1.0, 1.0), rate
+
+
+def _export_multitrack(node_id, project, assets, settings, shots):
+    """Composite video tracks and mix audio tracks into one MP4."""
+    import av
+    import numpy as np
+    from fractions import Fraction
+    from PIL import Image
+
+    video_tracks, audio_tracks = _project_track_counts(project)
+    crossfade_warning = _multitrack_crossfade_warning(project, settings)
+    if crossfade_warning:
+        print("[FilmAuteurStudio] multi-track export hard-cuts; crossfade applies to single-track exports only")
+    first_path = _asset_path({"file": shots[0].get("segment")})
+    with av.open(first_path) as probe:
+        source_stream = probe.streams.video[0]
+        width, height = int(source_stream.width or 0), int(source_stream.height or 0)
+    if width < 1 or height < 1:
+        raise RuntimeError("the first rendered shot has no decodable video frame size")
+    width, height = width + (width % 2), height + (height % 2)
+    fps = int(settings.get("fps") or project.get("fps") or 24)
+    total_seconds = max(
+        [float(shot.get("end") or 0.0) for shot in shots] or [0.0]
+    )
+    total_frames = max(1, int(round(total_seconds * fps)))
+    directory, subfolder = _output_paths(node_id, "exports", project.get("project_path") or "")
+    filename = "final_%s.mp4" % int(time.time() * 1000)
+    output_path = os.path.join(directory, filename)
+    audio_waveform, audio_rate = _mixed_track_audio(
+        project, shots, audio_tracks, total_seconds,
+    )
+    _refresh_audio_waveform(assets, shots, prepared=(audio_waveform, audio_rate))
+    container = av.open(output_path, mode="w")
+    frame_count = 0
+    audio_stream = None
+    try:
+        video_stream = container.add_stream("libx264", rate=Fraction(fps, 1))
+        video_stream.width = width
+        video_stream.height = height
+        video_stream.pix_fmt = "yuv420p"
+        video_stream.options = {"preset": "veryfast", "crf": "18"}
+        if audio_waveform is not None and audio_rate:
+            channels = min(2, int(audio_waveform.shape[0]))
+            layout = "mono" if channels == 1 else "stereo"
+            audio_stream = container.add_stream("aac", rate=audio_rate, layout=layout)
+
+        def emit_frame(array):
+            nonlocal frame_count
+            frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(array), format="rgb24")
+            frame.pts = frame_count
+            frame_count += 1
+            for packet in video_stream.encode(frame):
+                container.mux(packet)
+
+        streams = []
+        for track_index in range(video_tracks):
+            track_shots = [
+                shot for shot in shots
+                if _shot_track(shot, "video_track", video_tracks) == track_index
+            ]
+            streams.append(_track_picture_stream(track_shots, total_frames, fps, width, height))
+        blank = np.zeros((height, width, 3), dtype=np.uint8)
+        for _frame_index in range(total_frames):
+            canvas = None
+            for stream in streams:
+                array, active, shot = next(stream)
+                if not active or shot is None:
+                    continue
+                # Each clip is graded on its own, then laid over everything
+                # below it at its own opacity. The adjustment layer is not in
+                # these streams: it grades the composite, above every track.
+                canvas = _composite_clip(canvas, array, shot)
+            adjustment = adjustment_at(
+                project, _frame_index / max(1.0, float(fps)),
+            )
+            if adjustment is not None and canvas is not None:
+                canvas = _adjustment_frame(canvas, adjustment)
+            emit_frame(canvas if canvas is not None else blank)
+        for packet in video_stream.encode():
+            container.mux(packet)
+        if frame_count < 1:
+            raise RuntimeError("the rendered shots contain no video frames")
+        if audio_stream is not None:
+            channels = min(2, int(audio_waveform.shape[0]))
+            layout = "mono" if channels == 1 else "stereo"
+            pcm = np.clip(audio_waveform[:channels].T, -1.0, 1.0)
+            pcm = (pcm * 32767.0).round().astype(np.int16)
+            for offset in range(0, pcm.shape[0], 1024):
+                chunk = pcm[offset:offset + 1024].reshape(1, -1)
+                audio_frame = av.AudioFrame.from_ndarray(chunk, format="s16", layout=layout)
+                audio_frame.sample_rate = audio_rate
+                audio_frame.time_base = Fraction(1, audio_rate)
+                audio_frame.pts = offset
+                for packet in audio_stream.encode(audio_frame):
+                    container.mux(packet)
+            for packet in audio_stream.encode():
+                container.mux(packet)
+    except Exception:
+        container.close()
+        try:
+            os.remove(output_path)
+        except OSError:
+            pass
+        raise
+    else:
+        container.close()
+    poster_name = "final_%s.jpg" % int(time.time() * 1000)
+    try:
+        poster_source = _asset_path({"file": shots[0].get("thumb")})
+        if poster_source and os.path.isfile(poster_source):
+            with Image.open(poster_source) as image:
+                image.convert("RGB").save(os.path.join(directory, poster_name), "JPEG", quality=90)
+        else:
+            poster_name = ""
+    except Exception:
+        poster_name = ""
+    video_record = _asset_record(directory, filename, subfolder)
+    poster_record = _asset_record(directory, poster_name, subfolder) if poster_name else None
+    asset = {
+        "name": "Final film",
+        "kind": "video",
+        "url": poster_record["url"] if poster_record else video_record["url"],
+        "video_url": video_record["url"],
+        "file": video_record["file"],
+        "frames": frame_count,
+        "width": width,
+        "height": height,
+        "audio": audio_stream is not None,
+    }
+    if crossfade_warning:
+        asset["warning"] = MULTITRACK_CROSSFADE_WARNING
+    assets["export"] = asset
+    return asset
+
+
+def _export_project(node_id, project, assets, settings):
+    """Join every rendered shot, with its saved audio, into one MP4."""
+    import av
+    import numpy as np
+    from fractions import Fraction
+    from PIL import Image
+
+    all_shots = project.get("shots") or []
+    if not all_shots:
+        raise RuntimeError("there are no shots to export")
+    # A partial film is still exportable: one finished shot is enough. Shots
+    # that have not rendered yet are left out instead of blocking the export.
+    shots = [
+        shot for shot in all_shots
+        if shot.get("status") == "rendered"
+        and _asset_exists({"file": shot.get("segment")})
+    ]
+    if not shots:
+        raise RuntimeError("render at least one shot before exporting")
+    if _multitrack_export(project):
+        return _export_multitrack(node_id, project, assets, settings, shots)
+    first_path = _asset_path({"file": shots[0].get("segment")})
+    with av.open(first_path) as probe:
+        source_stream = probe.streams.video[0]
+        width, height = int(source_stream.width or 0), int(source_stream.height or 0)
+    if width < 1 or height < 1:
+        raise RuntimeError("the first shot has no decodable video frame size")
+    width, height = width + (width % 2), height + (height % 2)
+    fps = int(settings.get("fps") or project.get("fps") or 24)
+    directory, subfolder = _output_paths(node_id, "exports", project.get("project_path") or "")
+    filename = "final_%s.mp4" % int(time.time() * 1000)
+    output_path = os.path.join(directory, filename)
+    container = av.open(output_path, mode="w")
+    frame_count = 0
+    transition_mode = str(settings.get("transition_mode") or "auto").lower()
+    adjustments = project.get("adjustments") or []
+    # Crossfade exports use a half-second overlap. The H3 transition prompt still
+    # shapes each shot; this is the final timeline transition between them.
+    crossfade_frames = (
+        max(1, round(fps * 0.5))
+        if transition_mode == "crossfade" and len(shots) > 1 else 0
+    )
+    audio_waveform, audio_rate = _concat_shot_audio(
+        shots, overlap_frames=crossfade_frames, fps=fps,
+    )
+    # The lane follows the timeline, so its waveform keeps the empty space and
+    # leaves out the export's dissolves; only the muxed audio is crossfaded.
+    lane_audio = (
+        _concat_shot_audio(shots, fps=fps)
+        if crossfade_frames > 0
+        else (audio_waveform, audio_rate)
+    )
+    _refresh_audio_waveform(assets, shots, prepared=lane_audio)
+    audio_stream = None
+    try:
+        video_stream = container.add_stream("libx264", rate=Fraction(fps, 1))
+        video_stream.width = width
+        video_stream.height = height
+        video_stream.pix_fmt = "yuv420p"
+        video_stream.options = {"preset": "veryfast", "crf": "18"}
+        if audio_waveform is not None and audio_rate:
+            channels = min(2, int(audio_waveform.shape[0]))
+            layout = "mono" if channels == 1 else "stereo"
+            audio_stream = container.add_stream("aac", rate=audio_rate, layout=layout)
+
+        def emit_frame(array):
+            nonlocal frame_count
+            # The adjustment layer sits above every video track, so it grades
+            # whatever the joined timeline has composited to at this moment.
+            if adjustments:
+                adjustment = adjustment_at(
+                    project, frame_count / max(1.0, float(fps)),
+                )
+                if adjustment is not None:
+                    array = _adjustment_frame(array, adjustment)
+            frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(array), format="rgb24")
+            frame.pts = frame_count
+            frame_count += 1
+            for packet in video_stream.encode(frame):
+                container.mux(packet)
+
+        def source_frames(path):
+            with av.open(path) as source:
+                for frame in source.decode(video=0):
+                    if frame.width != width or frame.height != height:
+                        frame = frame.reformat(width=width, height=height, format="rgb24")
+                    yield np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+
+        def segment_frames(path, shot):
+            opacity = shot_opacity(shot)
+            for array in _trimmed_segment_frames(source_frames(path), shot, fps):
+                array = _color_fx_frame(array, shot.get("color_fx"))
+                if opacity < 0.999:
+                    # A single-track export has nothing below the clip, so its
+                    # opacity fades it toward the same black the gaps use.
+                    array = _blend_frame(np.zeros_like(array), array, opacity)
+                yield array
+
+        def blend_frames(first, second, alpha):
+            return (
+                first.astype(np.float32) * (1.0 - alpha)
+                + second.astype(np.float32) * alpha
+            ).round().clip(0, 255).astype(np.uint8)
+
+        join_steps = _export_join_steps(shots, fps, crossfade_frames)
+        blank = None
+
+        def blank_frame():
+            # Empty space on the timeline is black of exactly the same length.
+            nonlocal blank
+            if blank is None:
+                blank = np.zeros((height, width, 3), dtype=np.uint8)
+            return blank.copy()
+
+        pending = []
+        for index, shot in enumerate(shots):
+            path = _asset_path({"file": shot.get("segment")})
+            frames = segment_frames(path, shot)
+            step = join_steps[index]
+            if step["crossfade_in"] and pending:
+                head = []
+                for _ in range(crossfade_frames):
+                    try:
+                        head.append(next(frames))
+                    except StopIteration:
+                        break
+                count = min(len(pending), len(head))
+                for index in range(count):
+                    alpha = (index + 1) / (count + 1)
+                    emit_frame(blend_frames(pending[index], head[index], alpha))
+                for array in pending[count:]:
+                    emit_frame(array)
+                for array in head[count:]:
+                    emit_frame(array)
+                pending = []
+            else:
+                # No blend here: whatever was held back for a crossfade is
+                # shown as it is, then the empty space before this clip is
+                # filled with black frames of its own length.
+                for array in pending:
+                    emit_frame(array)
+                pending = []
+                for _ in range(step["gap_frames"]):
+                    emit_frame(blank_frame())
+            tail = []
+            for array in frames:
+                if step["buffer_tail"]:
+                    tail.append(array)
+                    if len(tail) > crossfade_frames:
+                        emit_frame(tail.pop(0))
+                else:
+                    emit_frame(array)
+            pending = tail
+        for array in pending:
+            emit_frame(array)
+        for packet in video_stream.encode():
+            container.mux(packet)
+        if frame_count < 1:
+            raise RuntimeError("the rendered shots contain no video frames")
+        if audio_stream is not None:
+            channels = min(2, int(audio_waveform.shape[0]))
+            layout = "mono" if channels == 1 else "stereo"
+            pcm = np.clip(audio_waveform[:channels].T, -1.0, 1.0)
+            pcm = (pcm * 32767.0).round().astype(np.int16)
+            for offset in range(0, pcm.shape[0], 1024):
+                chunk = pcm[offset:offset + 1024].reshape(1, -1)
+                audio_frame = av.AudioFrame.from_ndarray(chunk, format="s16", layout=layout)
+                audio_frame.sample_rate = audio_rate
+                audio_frame.time_base = Fraction(1, audio_rate)
+                audio_frame.pts = offset
+                for packet in audio_stream.encode(audio_frame):
+                    container.mux(packet)
+            for packet in audio_stream.encode():
+                container.mux(packet)
+    except Exception:
+        container.close()
+        try:
+            os.remove(output_path)
+        except OSError:
+            pass
+        raise
+    else:
+        container.close()
+    poster_name = "final_%s.jpg" % int(time.time() * 1000)
+    try:
+        poster_source = _asset_path({"file": shots[0].get("thumb")})
+        if poster_source and os.path.isfile(poster_source):
+            with Image.open(poster_source) as image:
+                image.convert("RGB").save(os.path.join(directory, poster_name), "JPEG", quality=90)
+        else:
+            poster_name = ""
+    except Exception:
+        poster_name = ""
+    video_record = _asset_record(directory, filename, subfolder)
+    poster_record = _asset_record(directory, poster_name, subfolder) if poster_name else None
+    asset = {
+        "name": "Final film",
+        "kind": "video",
+        "url": poster_record["url"] if poster_record else video_record["url"],
+        "video_url": video_record["url"],
+        "file": video_record["file"],
+        "frames": frame_count,
+        "width": width,
+        "height": height,
+        "audio": audio_stream is not None,
+    }
+    assets["export"] = asset
+    return asset
+
+
+#: What the locked take says. H3 renders speech from quoted dialogue inside its
+#: soundscape, so the take needs one, and it has to finish well inside
+#: VOICE_PASS_SECONDS: H3's delivery pace is not ours to set, and anything that
+#: overruns is cut by the pass. A short, conversational line is both safer and a
+#: better voice sample than a long recitation.
+VOICE_SAMPLE_LINE = "Hey, good to finally meet you."
+#: Bumped when the take's prompt shape changes, so an older take is not reused.
+VOICE_PROMPT_VERSION = 4
+
+
+def _voice_prompt(entry):
+    """One spoken H3 take of a character: a portrait that says one line.
+
+    A character's own prompt is a still portrait with ``overall_soundscape:
+    quiet room tone``; H3 renders the soundscape it is given, so reusing that
+    prompt asks for room tone and the audio stream comes back flat. The take is
+    restated as quoted dialogue with the voice itself as the soundscape.
+    """
+    name = str(entry.get("name") or "the character").strip() or "the character"
+    body = _prompt_reference_body(entry.get("prompt") or "")
+    lines = []
+    skip = False
+    for line in body.splitlines():
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header is not None:
+            section = header.group(1).casefold()
+            skip = section in {"overall_soundscape", "non_diegetic_music"}
+            remainder = line[header.end():].strip()
+            if not skip and remainder:
+                lines.append(remainder)
+            continue
+        if not skip:
+            lines.append(line)
+    description = "\n".join(lines).strip()
+    spoken = (
+        "Medium close-up of %s facing the camera, talking to a friend just off "
+        "lens in a relaxed, natural way, lips moving with the words: \"%s\""
+        % (name, VOICE_SAMPLE_LINE)
+    )
+    # The soundscape is the audio channel: it has to contain the words that are
+    # heard. A take whose soundscape only describes a voice, or mentions room
+    # tone, is asked for a quiet room and the audio stream comes back silent --
+    # a latent that never changes from frame to frame, which decodes to a flat
+    # band no matter how it is scaled.
+    return "\n\n".join((
+        "integrated_multimodal_description: [Shot 1] "
+        + ("%s\n%s" % (description, spoken) if description else spoken),
+        "overall_soundscape: %s speaks in their own voice, close and clearly "
+        "audible, in a warm, conversational delivery at an easy pace, with the "
+        "natural intonation, breaths and small hesitations of real speech: \"%s\""
+        % (name, VOICE_SAMPLE_LINE),
+        "non_diegetic_music: N/A",
+    ))
+
+
+def _voice_signature(entry, seed, steps, sampler_name, scheduler, attempt=0):
+    # VOICE_PEAK is in the hash so a voice written before the clip was
+    # normalized is regenerated instead of reused at its old level.
+    return _hash_text("voice|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % (
+        entry.get("name"), entry.get("prompt"), int(seed), int(steps),
+        sampler_name, scheduler, VOICE_REFERENCE_SECONDS, VOICE_PASS_SECONDS,
+        VOICE_PEAK, VOICE_AUDIBILITY_FLOOR, VOICE_PROMPT_VERSION, int(attempt),
+    ))
+
+
+def _voice_latent_audit(sampled, initial=None):
+    """Statistics and CPU copies of one voice pass's sampled AV latent.
+
+    ``initial_audio_abs_max`` is the latent the pass started from: H3's empty AV
+    latent is all zeros, so if the sampled audio stream is still zeros the
+    sampler never denoised it.
+    """
+    samples = sampled.get("samples") if isinstance(sampled, dict) else sampled
+    if samples is None or not hasattr(samples, "unbind"):
+        return {}
+    try:
+        streams = samples.unbind()
+    except Exception:
+        return {}
+    if len(streams) < 2:
+        return {}
+    video, audio = streams[0], streams[-1]
+    audit = {
+        "video": video.detach().to("cpu"),
+        "audio": audio.detach().to("cpu"),
+        "audio_abs_max": round(float(audio.abs().max()), 6),
+        "audio_std": round(float(audio.std()), 6),
+        "audio_shape": "x".join(str(int(value)) for value in audio.shape),
+        "audio_time_corr": _audio_latent_time_correlation(audio),
+        # The video stream is [B, 24, T, H, W]: if it moves while the audio is
+        # a constant, the pass rendered video and chose silence; if both are
+        # constant, nothing in the pass was denoised.
+        "video_time_corr": _frame_axis_correlation(video, 2),
+    }
+    initial_samples = initial.get("samples") if isinstance(initial, dict) else initial
+    if initial_samples is not None and hasattr(initial_samples, "unbind"):
+        try:
+            initial_audio = initial_samples.unbind()[-1]
+            audit["initial_audio_abs_max"] = round(float(initial_audio.abs().max()), 6)
+        except Exception:
+            pass
+    return audit
+
+
+def _dump_voice_latent(node_id, audit, index, name, project_path=""):
+    """Save one failed voice pass's AV latent so its audio stream can be checked."""
+    if not isinstance(audit, dict) or "audio" not in audit:
+        return ""
+    try:
+        import torch
+
+        directory, _subfolder = _output_paths(node_id, "voice_debug", project_path)
+        path = os.path.join(
+            directory, "%02d_%s_latent.pt" % (int(index), _safe_component(name, "voice")),
+        )
+        torch.save(
+            {
+                "video": audit.get("video"),
+                "audio": audit.get("audio"),
+                "audio_abs_max": audit.get("audio_abs_max"),
+                "audio_std": audit.get("audio_std"),
+                "audio_shape": audit.get("audio_shape"),
+                "audio_time_corr": audit.get("audio_time_corr"),
+                "video_time_corr": audit.get("video_time_corr"),
+                "initial_audio_abs_max": audit.get("initial_audio_abs_max"),
+            },
+            path,
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] could not dump the voice latent: %s" % error)
+        return ""
+    print(
+        "[FilmAuteurStudio] voice latent dump: %s (audio latent %s %s -> %s max, "
+        "std %s, audio corr %s, video corr %s)"
+        % (path, audit.get("audio_shape"), audit.get("initial_audio_abs_max"),
+           audit.get("audio_abs_max"), audit.get("audio_std"),
+           audit.get("audio_time_corr"), audit.get("video_time_corr"))
+    )
+    return path
+
+
+def _run_voice_pass(*, model, clip, vae, audio_vae, prompt, seed, steps,
+                    sampler_name, scheduler, refs=None,
+                    ref_image_size="mixed", ref_alpha="white", label="",
+                    pass_seconds=None):
+    """One H3 AV pass used only to extract a locked character voice.
+
+    The pass must run at a trained clip length, not at the 2 seconds the
+    reference keeps: at 56 frames H3 sits far outside its 124-362 frame range
+    and the audio stream carries no speech to lock.
+
+    ``pass_seconds`` is the clip length to sample; a take that runs out of time
+    before the end of the line is re-rendered at a longer one.
+    """
+    from .nodes_film import H3FilmEngine
+    pass_seconds = float(pass_seconds or VOICE_PASS_SECONDS)
+    ref_alpha = _safe_reference_alpha(ref_alpha)
+    ref_token_short_edge = _reference_token_short_edge(refs)
+    ref_count = 0
+    try:
+        ref_count = int(refs.shape[0])
+    except Exception:
+        ref_count = 1 if refs is not None else 0
+    # Printed in the same shape as H3FilmEngine's per-shot line so the voice
+    # take can be compared with a shot pass that produced audible audio.
+    try:
+        from .nodes_film import _automatic_window_frames
+    except ImportError:
+        # A test stub of nodes_film may expose only the node itself.
+        _automatic_window_frames = None
+    active_window = (
+        _automatic_window_frames(pass_seconds, 22)
+        if _automatic_window_frames is not None else 39
+    )
+    print(
+        "[FilmAuteurStudio] voice pass %s: %.2fs, window_frames=%d overlap=%d "
+        "(automatic, sliding off), mode=%s, refs=%d image(s), audio refs=0, beats=none"
+        % (label or "voice", pass_seconds, int(active_window), 22,
+           "reference" if refs is not None else "text", ref_count)
+    )
+    result = H3FilmEngine.execute(
+        model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+        prompt=prompt,
+        aspect_ratio=VOICE_REFERENCE_ASPECT,
+        megapixels=VOICE_REFERENCE_MEGAPIXELS,
+        length_seconds=pass_seconds,
+        seed=int(seed), steps=int(steps),
+        sampler_name=sampler_name, scheduler=scheduler,
+        denoise=1.0,
+        window_frames=39, overlap_frames=22,
+        window_frames_mode="automatic", sliding_windows=False,
+        output_mode="video",
+        mode="reference" if refs is not None else "text",
+        keyframes=None,
+        ref_image_size=ref_image_size,
+        ref_alpha=ref_alpha,
+        ref_token_short_edge=ref_token_short_edge,
+        ref_image_batch=refs,
+        ref_videos=None, ref_video_audios=None, ref_audios=None,
+        story_beats="", shot_lengths=None,
+        transition_prompt="", transition_mode="auto",
+        enforce_cuts=False, cross_shot_context=False,
+        cross_shot_context_frames=22, voice_continuity=False,
+        audio_drive=False, drive_audio=None,
+    )
+    sampled = result.args[1]
+    if not sampled:
+        raise RuntimeError("the AI voice pass returned no H3 AV latent")
+    initial = result.args[2][0] if len(result.args) > 2 and result.args[2] else None
+    audit = _voice_latent_audit(sampled[0], initial)
+    audio = _decode_audio_latent(audio_vae, sampled[0], label=label or "voice")
+    if audio is None:
+        raise RuntimeError("the AI voice pass returned no decodable audio")
+    if "initial_audio_abs_max" in audit:
+        audio["latent_initial_abs_max"] = audit["initial_audio_abs_max"]
+    return audio, audit
+
+
+def _copy_voice_fields(asset, old):
+    for field in VOICE_ASSET_FIELDS:
+        if field in old:
+            asset[field] = old[field]
+        else:
+            asset.pop(field, None)
+
+
+def _ensure_character_voice(*, node_id, asset, old, entry, index, seed, steps,
+                           sampler_name, scheduler, model, clip, vae, audio_vae, refs,
+                           force=False, attempt=None, created_files=None,
+                           project_path=""):
+    """Keep a selected voice reference, generating and locking it with H3 if needed."""
+    old = old if isinstance(old, dict) else {}
+    choice = str(old.get("audio_ref") or "none")
+    asset["audio_ref"] = choice
+    if choice != CHARACTER_AUDIO_AI:
+        if choice == "none":
+            # No reference means no locked clip: the player and the WAV go too.
+            _discard_character_voice(asset, old, asset)
+        return
+    attempt = int(old.get("voice_attempt", 0) or 0) if attempt is None else int(attempt)
+    voice_seed = seed + 5000 + index + attempt * 104729
+    voice_hash = "%s_%s" % (
+        _voice_signature(entry, voice_seed, steps, sampler_name, scheduler, attempt),
+        _hash_text(project_path),
+    )
+    old_file = str(old.get("voice_file") or "")
+    if not force and old.get("voice_hash") == voice_hash and old_file and _asset_exists({"file": old_file}):
+        _copy_voice_fields(asset, old)
+        if "voice_attempt" in old:
+            asset["voice_attempt"] = old["voice_attempt"]
+        print("[FilmAuteurStudio] character voice: reuse %s" % entry["name"])
+        return
+    asset["voice_attempt"] = attempt
+    prompt = _voice_prompt(entry)
+    # Keep this WAV attempt local: a failed voice must not leave a partial file,
+    # overwrite the previous voice, or consume the whole-run cleanup tracker.
+    voice_files = _AssetFileTracker()
+    try:
+        print("[FilmAuteurStudio] character voice: generate %s" % entry["name"])
+        takes = []
+        for pass_seconds in (VOICE_PASS_SECONDS, VOICE_EXTENDED_PASS_SECONDS):
+            audio, audit = _run_voice_pass(
+                model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+                prompt=prompt, seed=voice_seed, steps=steps,
+                sampler_name=sampler_name, scheduler=scheduler, refs=refs,
+                label="voice %s" % entry["name"],
+                pass_seconds=pass_seconds,
+            )
+            try:
+                audio, voice_info = _normalize_voice(
+                    audio, limit_seconds=pass_seconds,
+                )
+            except Exception:
+                # A silent take is a sampler/decode question, so keep its AV latent.
+                _dump_voice_latent(node_id, audit, index, entry["name"], project_path)
+                raise
+            takes.append((float(pass_seconds), audio, voice_info))
+            if not voice_info.get("clipped"):
+                break
+            if pass_seconds < VOICE_EXTENDED_PASS_SECONDS:
+                print(
+                    "[FilmAuteurStudio] character voice %s: the take is still speaking "
+                    "at the end of its %.2fs pass; re-rendering once at %.2fs"
+                    % (entry["name"], float(pass_seconds),
+                       float(VOICE_EXTENDED_PASS_SECONDS))
+                )
+        # Keep the take that finishes before the end of its clip. If even the
+        # longest pass runs out mid-sentence, the longest take holds the most of
+        # it and the line itself is the thing to shorten.
+        pass_seconds, audio, voice_info = next(
+            (take for take in takes if not take[2].get("clipped")), takes[-1],
+        )
+        if voice_info.get("clipped"):
+            print(
+                "[FilmAuteurStudio] character voice %s: still speaking at the end of "
+                "a %.2fs pass (H3's trained maximum), so this reference may end "
+                "mid-sentence; shorten VOICE_SAMPLE_LINE to fix it"
+                % (entry["name"], float(pass_seconds))
+            )
+        print(
+            "[FilmAuteurStudio] character voice %s: pass %.2fs (peak %.3f, offset %.3f, "
+            "latent %.3f) -> reference %.2fs at %d Hz, peak %.2f"
+            % (
+                entry["name"], voice_info["pass_seconds"], voice_info["peak"],
+                voice_info["offset"], voice_info["latent_abs_max"],
+                voice_info["reference_seconds"], audio["sample_rate"], VOICE_PEAK,
+            )
+        )
+        voice_asset = _save_audio_asset(
+            node_id, audio, "character_audio", index, entry["name"],
+            created_files=voice_files, project_path=project_path,
+        )
+        if created_files is not None:
+            created_files.absorb(voice_files)
+        asset["voice_file"] = voice_asset["file"]
+        asset["voice_url"] = voice_asset["url"]
+        asset["voice_hash"] = voice_hash
+        asset["voice_asset"] = voice_asset
+        asset.pop("voice_error", None)
+        voice_files.discard()
+    except Exception as error:
+        voice_files.rollback()
+        _copy_voice_fields(asset, old)
+        asset["voice_error"] = str(error)
+        print("[FilmAuteurStudio] character voice %s failed: %s" % (entry["name"], error))
+    except BaseException:
+        voice_files.rollback()
+        raise
+
+
+def _regenerate_character_voice(*, node_id, project, values, assets, target,
+                                model, clip, vae, audio_vae, seed, steps,
+                                sampler_name, scheduler):
+    """Regenerate one character's AI voice without touching its reference image."""
+    target = str(target or "").strip()
+    if not target:
+        raise ValueError("choose a character before regenerating its voice")
+    entries = _list_entries(values.get("character_list"))
+    entry = next(
+        (item for item in entries
+         if item["name"] == target or target in _entry_legacy_names(item)),
+        None,
+    )
+    if entry is None:
+        raise ValueError("character not found in character_list: %s" % target)
+    characters = assets.get("character_list")
+    if not isinstance(characters, list):
+        raise ValueError("no generated character references to regenerate a voice from")
+    names = [target, entry["name"], *_entry_legacy_names(entry)]
+    index = next(
+        (position for position, asset in enumerate(characters, 1)
+         if isinstance(asset, dict) and asset.get("name") in names),
+        None,
+    )
+    if index is None:
+        raise ValueError("reference image is missing for character: %s" % target)
+    asset = characters[index - 1]
+    asset["name"] = entry["name"]
+    if str(asset.get("audio_ref") or "none") != CHARACTER_AUDIO_AI:
+        raise ValueError("select the AI voice for %s before regenerating it" % target)
+    refs = _load_asset_tensor(asset)
+    old_attempt = int(asset.get("voice_attempt", 0) or 0)
+    asset.pop("voice_error", None)
+    try:
+        _ensure_character_voice(
+            node_id=node_id, asset=asset, old=asset, entry=entry, index=index,
+            seed=seed, steps=steps, sampler_name=sampler_name, scheduler=scheduler,
+            model=model, clip=clip, vae=vae, audio_vae=audio_vae, refs=refs,
+            force=True, attempt=old_attempt + 1,
+            project_path=project.get("project_path") or "",
+        )
+    finally:
+        refs = None
+        _release_generation_memory()
+    project["assets"] = assets
+    _publish_project(node_id, project)
+    _publish_references(
+        node_id, values, assets=assets,
+        project_root=project.get("project_path") or "",
+        prompt_links=True,
+    )
+    if asset.get("voice_error"):
+        print("[FilmAuteurStudio] character voice %s was not regenerated: %s"
+              % (target, asset["voice_error"]))
+    else:
+        print("[FilmAuteurStudio] character voice regenerated: %s" % target)
+    return asset
+
+
+def _regenerate_asset(*, node_id, project, values, assets, target, model,
+                      image_model=None, location_model=None, clip, vae, audio_vae,
+                      image_vae=None, seed, steps, sampler_name, scheduler,
+                      aspect_ratio, megapixels, settings=None):
+    """Rebuild one generated still (or location reference) with a new seed.
+
+    ``target`` is ``<asset_key>:<name>``; storyboards use their shot id as the
+    name. A location plate adds its hour as ``<name>@<hour>`` so the same place
+    at another hour is left alone. Every other asset in the set is reused from
+    the cache.
+    """
+    key, _separator, target_text = str(target or "").partition(":")
+    key, target_text = key.strip(), target_text.strip()
+    name, at, hour_text = target_text.rpartition("@")
+    target_hour = _normalise_time_of_day(hour_text) if at else ""
+    name = name.strip() if target_hour else target_text
+    if key not in ("character_list", "prop_list", "location_list", "storyboards"):
+        raise ValueError("choose a reference image or storyboard keyframe to regenerate")
+    if not name:
+        raise ValueError("choose an asset to regenerate")
+    if key == "storyboards":
+        shot = next(
+            (item for item in (project.get("shots") or [])
+             if isinstance(item, dict) and item.get("id") == name),
+            None,
+        )
+        if shot is None:
+            raise ValueError("storyboard shot not found: %s" % name)
+    elif key == "location_list":
+        shots = [
+            shot for shot in (project.get("shots") or [])
+            if isinstance(shot, dict)
+        ]
+        entries = _location_plate_entries(
+            _list_entries(values.get(key)), shots,
+            _storyboard_scene_times(shots),
+        )
+        matches = [
+            entry for entry in entries
+            if entry["name"] == name or name in _entry_legacy_names(entry)
+        ]
+        if target_hour:
+            matches = [
+                entry for entry in matches
+                if _reference_time_of_day(entry) == target_hour
+            ]
+        else:
+            hours = {
+                _reference_time_of_day(entry) for entry in matches
+            }
+            hours.discard("")
+            if len(hours) > 1:
+                raise ValueError(
+                    "%s has plates at more than one hour; choose the plate's "
+                    "hour to regenerate" % name
+                )
+            if hours:
+                target_hour = next(iter(hours))
+        if not matches:
+            raise ValueError("%s not found in %s" % (name, key))
+    else:
+        entries = _list_entries(values.get(key))
+        if not any(
+            entry["name"] == name or name in _entry_legacy_names(entry)
+            for entry in entries
+        ):
+            raise ValueError("%s not found in %s" % (name, key))
+    print(
+        "[FilmAuteurStudio] regenerating %s: %s%s"
+        % (key, name, (" at %s" % target_hour) if target_hour else "")
+    )
+    _generate_assets(
+        node_id=node_id, project=project, values=values, assets=assets,
+        model=model, image_model=image_model, location_model=location_model,
+        clip=clip, vae=vae, audio_vae=audio_vae, image_vae=image_vae,
+        generate_references=key != "storyboards",
+        generate_storyboards=key == "storyboards",
+        force_references=False, force_storyboards=False,
+        regenerate=((key, name, target_hour)
+                    if target_hour and key == "location_list"
+                    else (key, name)),
+        seed=seed, steps=steps, sampler_name=sampler_name, scheduler=scheduler,
+        aspect_ratio=aspect_ratio, megapixels=megapixels, settings=settings,
+    )
+    print("[FilmAuteurStudio] %s regenerated: %s" % (key, name))
+
+
+class _AssetGenerationCancelled(Exception):
+    """Cooperative cancellation that keeps every asset the run already finished."""
+
+
+def _generate_assets(*, node_id, project, values, assets, model, image_model=None,
+                     location_model=None,
+                     clip, vae, audio_vae, image_vae=None,
+                     generate_references, generate_storyboards,
+                     force_references=False, force_storyboards=False,
+                     regenerate=None,
+                     seed, steps, sampler_name, scheduler,
+                     aspect_ratio, megapixels, settings=None):
+    """Generate and cache the internal character, prop, location and storyboard assets.
+
+    Each finished asset is published immediately so the editor's reference and
+    keyframe containers update while the set is being built. The previous set is
+    retained until commit for rollback: a failure restores and republishes it
+    before re-raising, while a cooperative interruption keeps every asset the run
+    finished, with its file still in storage, and returns.
+
+    ``regenerate`` is an optional ``(asset_key, name)`` pair. Only that asset is
+    rebuilt, with a new seed; every other asset is reused from the cache. For
+    storyboards ``name`` is the shot id.
+    """
+    import torch
+
+    settings = settings if isinstance(settings, dict) else {}
+    # The lists a run generates from are the record's own whenever its copy of
+    # them is missing, which is what keeps Generate references working on a
+    # project whose workflow copy lost the writer's lists.
+    values = _fill_missing_lists(values, _recorded_reference_lists(project))
+    project_path = project.get("project_path") or ""
+    # Both image sockets connected selects the MiniMax H3 Image graph for
+    # stills; either one missing keeps the H3 video image pass below.
+    use_h3_image = image_model is not None and image_vae is not None
+    image_model = model if image_model is None else image_model
+    image_vae = vae if image_vae is None else image_vae
+    location_model = model if location_model is None else location_model
+    location_ref_alpha = _safe_reference_alpha(settings.get("ref_alpha"))
+    still_reference_weight = _h3_image_reference_weight(settings)
+
+    asset_keys = ("character_list", "prop_list", "location_list", "storyboards")
+    old_lists = {
+        key: list(assets.get(key) or [])
+        for key in asset_keys
+    }
+    missing = object()
+    old_shots = [
+        (shot, shot.get("keyframe", missing), shot.get("frame", missing))
+        for shot in (project.get("shots") or [])
+        if isinstance(shot, dict)
+    ]
+    # Regenerated lists are replaced wholesale, so aliasing the snapshot here
+    # is safe and avoids a second copy of every previous asset list.
+    staged = dict(old_lists)
+    old_names = {
+        key: {
+            asset.get("name"): asset
+            for asset in old_lists[key]
+            if isinstance(asset, dict)
+        }
+        for key in ("character_list", "prop_list", "location_list")
+    }
+    refs = None
+    ref_hash = None
+    created_files = _AssetFileTracker()
+    completed_keys = set()
+
+    def restore_previous():
+        for key in asset_keys:
+            assets[key] = old_lists[key]
+        for shot, keyframe, frame in old_shots:
+            if keyframe is missing:
+                shot.pop("keyframe", None)
+            else:
+                shot["keyframe"] = keyframe
+            if frame is missing:
+                shot.pop("frame", None)
+            else:
+                shot["frame"] = frame
+        project["assets"] = assets
+
+    def publish_previous():
+        try:
+            _publish_project(node_id, project)
+            _publish_references(
+                node_id, values, assets=assets,
+                keyframes=assets.get("storyboards") or [],
+                project_root=project.get("project_path") or "",
+                prompt_links=True,
+            )
+        except Exception as error:
+            print("[FilmAuteurStudio] could not publish the previous assets: %s" % error)
+
+    def publish_progress(key, generated):
+        """Show each completed asset immediately while the set is still building."""
+        staged[key] = generated
+        assets[key] = generated
+        project["assets"] = assets
+        try:
+            _publish_project(node_id, project)
+            _publish_references(
+                node_id, values, assets=assets,
+                keyframes=assets.get("storyboards") or [],
+                project_root=project.get("project_path") or "",
+                prompt_links=True,
+            )
+        except Exception as error:
+            print("[FilmAuteurStudio] could not publish %s progress: %s" % (key, error))
+
+    def asset_identity(key, asset):
+        """The field that ties a saved asset to its list entry."""
+        return _asset_identity(key, asset)
+
+    def keep_finished_assets():
+        """Keep the assets a stopped run finished and the entries it never reached.
+
+        Entries still waiting for their turn keep their previous asset in its old
+        position, so stopping never drops a cached reference or deletes a file.
+        """
+        for key in asset_keys:
+            if key in completed_keys:
+                continue
+            finished = {
+                asset_identity(key, asset): asset
+                for asset in (staged.get(key) or [])
+                if isinstance(asset, dict) and asset_identity(key, asset)
+            }
+            merged = []
+            for asset in old_lists[key]:
+                if not isinstance(asset, dict):
+                    continue
+                identity = asset_identity(key, asset)
+                merged.append(finished.pop(identity, asset) if identity else asset)
+            merged.extend(finished.values())
+            staged[key] = merged
+        for key in asset_keys:
+            assets[key] = staged[key]
+        project["assets"] = assets
+        try:
+            _publish_project(node_id, project)
+            _publish_references(
+                node_id, values, assets=assets,
+                keyframes=assets.get("storyboards") or [],
+                project_root=project.get("project_path") or "",
+                prompt_links=True,
+            )
+        except Exception as error:
+            print(
+                "[FilmAuteurStudio] could not publish the assets finished before "
+                "stopping: %s" % error
+            )
+
+    try:
+        _require_generation_inputs(image_model, clip, vae, audio_vae)
+        if generate_references:
+            for key, label, offset in (
+                ("character_list", "character", 0),
+                ("prop_list", "prop", 1000),
+            ):
+                entries = _list_entries(values.get(key))
+                old = old_names.get(key, {})
+                generated = []
+                if entries:
+                    print("[FilmAuteurStudio] %ss: %d prompt(s)" % (label, len(entries)))
+                # Character references are identity sheets: enforce same_face and
+                # lock onto the most frontal detected face, regardless of the
+                # shot-level settings. Props and storyboards keep the global
+                # face controls.
+                character_reference = key == "character_list"
+                polish_settings = settings
+                if character_reference:
+                    polish_settings = dict(settings)
+                    polish_settings["same_face"] = True
+                    polish_settings["frontal_only_threshold"] = 0.75
+                for index, entry in enumerate(entries, 1):
+                    if _interrupted():
+                        raise _AssetGenerationCancelled(
+                            "generation interrupted while building %ss" % label
+                        )
+                    prompt = entry["prompt"]
+                    if character_reference:
+                        # The sheet is an identity and wardrobe reference: a prop
+                        # in frame is read as part of this character's look and
+                        # fights the prop references built on their own, so every
+                        # character still closes with the isolation clause.
+                        prompt = _character_reference_prompt(prompt)
+                    cached = _cached_asset_for_entry(old, entry)
+                    override = _override_asset(values, key, entry["name"])
+                    if override is not None:
+                        print("[FilmAuteurStudio] %s: supplied %s" % (label, entry["name"]))
+                        generated.append(_asset_with_entry_name(override, entry["name"]))
+                        continue
+                    is_target = _is_regenerate_target(regenerate, key, entry)
+                    attempt = int((cached or {}).get("image_attempt", 0) or 0)
+                    if is_target:
+                        attempt += 1
+                    if use_h3_image:
+                        digest, still_seed, still_base = _h3_image_digest(
+                            cached=cached, force=force_references or is_target,
+                            prompt=prompt,
+                            # The fixed image graph decides every still: the
+                            # polish controls cannot change it, so they are not
+                            # part of the key.
+                            settings_signature=H3_IMAGE_STILL_SIGNATURE,
+                            # Version 1 keyed every still on every polish
+                            # control; those saved stills stay as they are.
+                            legacy_signatures=(
+                                _polish_signature(polish_settings, volatile=True),
+                            ),
+                            project_path=project_path,
+                        )
+                        legacy_digests = ()
+                    else:
+                        still_seed = _reference_pass_seed(
+                            cached=cached, key="image_seed",
+                            regenerate=is_target,
+                            derived=(
+                                seed + offset + index
+                                + attempt * _STILL_REGENERATE_STEP
+                            ) % (1 << 64),
+                        )
+                        still_base = ""
+                        digest = _hash_text("%s|%s|%s|%s" % (
+                            prompt,
+                            _pass_signature(
+                                still_seed, steps, sampler_name, scheduler,
+                                REFERENCE_IMAGE_ASPECT, REFERENCE_IMAGE_MEGAPIXELS,
+                            ),
+                            _polish_signature(polish_settings),
+                            _hash_text(project_path),
+                        ))
+                        legacy_digests = (_hash_text("%s|%s|%s|%s" % (
+                            prompt,
+                            _pass_signature(
+                                still_seed, steps, sampler_name, scheduler,
+                                REFERENCE_IMAGE_ASPECT, REFERENCE_IMAGE_MEGAPIXELS,
+                            ),
+                            _polish_signature(polish_settings, volatile=True),
+                            _hash_text(project_path),
+                        )),)
+                    if _reuse_cached_asset(
+                        regenerate=bool(regenerate), is_target=is_target,
+                        force=force_references, cached=cached, digest=digest,
+                        legacy_digests=legacy_digests,
+                    ):
+                        print("[FilmAuteurStudio] %s: reuse %s" % (label, entry["name"]))
+                        generated.append(_asset_with_entry_name(cached, entry["name"]))
+                        continue
+                    print(
+                        "[FilmAuteurStudio] %s %d/%d: %s" % (label, index, len(entries), entry["name"])
+                    )
+                    if use_h3_image:
+                        # A character reference is a four-panel turnaround: the
+                        # prompt asks for it, but nothing makes the model keep
+                        # the count, so a sheet that came back with the wrong
+                        # number of panels is rendered again with a fresh seed
+                        # instead of being cached as a reference.
+                        attempts = (
+                            CHARACTER_SHEET_ATTEMPTS if character_reference else 1
+                        )
+                        panels = None
+                        for sheet_attempt in range(1, attempts + 1):
+                            images = _run_h3_image_pass(
+                                model=image_model, clip=clip, vae=image_vae,
+                                prompt=prompt, refs=None,
+                                seed=still_seed, settings=settings,
+                                aspect_ratio=REFERENCE_IMAGE_ASPECT,
+                            )
+                            if not character_reference:
+                                break
+                            panels = _sheet_panel_count(images)
+                            if panels is None or panels == CHARACTER_SHEET_PANELS:
+                                break
+                            if sheet_attempt >= attempts:
+                                break
+                            print(
+                                "[FilmAuteurStudio] %s: %s-panel sheet, "
+                                "re-rendering with a new seed (attempt %d/%d)"
+                                % (entry["name"], panels,
+                                   sheet_attempt + 1, attempts)
+                            )
+                            images = None
+                            _release_generation_memory()
+                            still_seed = _random_h3_image_seed()
+                            digest = _h3_image_still_digest(still_base, still_seed)
+                        if panels is not None and panels != CHARACTER_SHEET_PANELS:
+                            print(
+                                "[FilmAuteurStudio] %s: keeping the last "
+                                "%s-panel sheet after %d attempt(s)"
+                                % (entry["name"], panels, attempts)
+                            )
+                        positive = None
+                    else:
+                        images, positive = _run_image_pass(
+                            model=image_model, clip=clip, vae=image_vae, audio_vae=audio_vae,
+                            prompt=prompt, mode="text", refs=None,
+                            seed=still_seed, steps=steps,
+                            sampler_name=sampler_name, scheduler=scheduler,
+                            aspect_ratio=REFERENCE_IMAGE_ASPECT,
+                            megapixels=REFERENCE_IMAGE_MEGAPIXELS,
+                        )
+                        images = _polish_reference_image(
+                            images, positive, image_model, image_vae, polish_settings,
+                        )
+                    asset = _save_image_asset(
+                        node_id, images, key, index, entry["name"],
+                        created_files=created_files, project_path=project_path,
+                        face_crop=key == "character_list",
+                    )
+                    asset["hash"] = digest
+                    if use_h3_image:
+                        asset["h3_image_seed"] = still_seed
+                        asset["h3_image_base"] = still_base
+                    if attempt:
+                        asset["image_attempt"] = attempt
+                    if not use_h3_image:
+                        asset["image_seed"] = still_seed
+                    generated.append(asset)
+                    publish_progress(key, generated)
+                    if key == "character_list":
+                        _ensure_character_voice(
+                            node_id=node_id, asset=asset, old=cached, entry=entry,
+                            index=index, seed=seed, steps=steps,
+                            sampler_name=sampler_name, scheduler=scheduler,
+                            model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+                            refs=images[:1].detach().cpu(),
+                            created_files=created_files,
+                            project_path=project_path,
+                        )
+                    images = positive = None
+                    _release_generation_memory()
+                if not entries and not force_references:
+                    for asset in old_lists[key]:
+                        if isinstance(asset, dict) and _asset_exists(asset):
+                            generated.append(asset)
+                staged[key] = generated
+                completed_keys.add(key)
+
+            old = old_names.get("location_list", {})
+            generated = []
+            location_shots = project.get("shots") or []
+            location_times = _storyboard_scene_times(location_shots)
+            # A place used at two locked hours gets a plate for each one, so
+            # neither run has to borrow the other hour's light.
+            entries = _location_plate_entries(
+                _list_entries(values.get("location_list")),
+                location_shots, location_times,
+            )
+            if entries:
+                print("[FilmAuteurStudio] locations: %d plate prompt(s)" % len(entries))
+            for index, entry in enumerate(entries, 1):
+                if _interrupted():
+                    raise _AssetGenerationCancelled(
+                        "generation interrupted while building locations"
+                    )
+                _references, location_prompt = _select_location_references(
+                    staged, entry["prompt"],
+                )
+                # A location is built from its own words: no character or prop
+                # picture is attached to the still or the orbit video, and the
+                # prompt sent for both names none of them.
+                location_prompt = _empty_location_prompt(location_prompt)
+                # A place reference is made at the hour its shots play in, not
+                # at the hour its own description happened to mention: a night
+                # run must not generate (or attach) a daylight plate.
+                plate_time = (
+                    _normalise_time_of_day(entry.get("time_of_day"))
+                    or _locked_location_time(
+                        location_shots, location_times, entry["name"],
+                    )
+                    or _reference_time_of_day(
+                        entry.get("prompt") or entry["name"]
+                    )
+                )
+                if plate_time:
+                    location_prompt = _location_time_prompt(
+                        location_prompt, plate_time,
+                    )
+                # The video is the only pass that orbits the set; the still it
+                # starts from is one frozen view, so the orbit block stays out
+                # of the image prompt.
+                still_prompt = _empty_location_prompt(
+                    _location_still_prompt(location_prompt)
+                )
+                cached = _cached_location_for_time(
+                    old_lists.get("location_list") or [], entry,
+                )
+                if cached is None and not entry.get("time_of_day"):
+                    cached = _cached_asset_for_entry(old, entry)
+                override = _override_asset(
+                    values, "location_list", entry["name"],
+                    entry.get("time_of_day"),
+                )
+                if override is not None:
+                    print(
+                        "[FilmAuteurStudio] location: supplied %s%s"
+                        % (entry["name"], _location_hour_label(entry))
+                    )
+                    generated.append(_asset_with_entry_name(
+                        override, entry["name"], entry.get("time_of_day"),
+                    ))
+                    continue
+                is_target = _is_regenerate_target(regenerate, "location_list", entry)
+                attempt = int((cached or {}).get("image_attempt", 0) or 0)
+                if is_target:
+                    attempt += 1
+                video_seed = _reference_pass_seed(
+                    cached=cached, key="video_seed", regenerate=is_target,
+                    derived=(
+                        seed + 2000 + index
+                        + attempt * _STILL_REGENERATE_STEP
+                    ) % (1 << 64),
+                )
+                if use_h3_image:
+                    digest, still_seed, still_base = _h3_image_digest(
+                        cached=cached, force=force_references or is_target,
+                        prompt=location_prompt,
+                        settings_signature="|".join((
+                            _pass_signature(
+                                video_seed, steps,
+                                sampler_name, scheduler, aspect_ratio,
+                                megapixels,
+                            ),
+                            str(LOCATION_REFERENCE_SECONDS),
+                            str(LOCATION_REFERENCE_SELECT_EVERY_NTH),
+                            str(LOCATION_REFERENCE_SKIP_FIRST_IMAGES),
+                            LOCATION_PIPELINE,
+                            "location-still-prompt-v1",
+                            str(settings.get("ref_image_size") or "mixed"),
+                            str(settings.get("ref_alpha") or "off"),
+                        )),
+                        project_path=project_path,
+                    )
+                else:
+                    still_seed = _reference_pass_seed(
+                        cached=cached, key="image_seed",
+                        regenerate=is_target,
+                        derived=(
+                            seed + 2500 + index
+                            + attempt * _STILL_REGENERATE_STEP
+                        ) % (1 << 64),
+                    )
+                    still_base = ""
+                    digest = _hash_text("|".join((
+                        location_prompt,
+                        _pass_signature(
+                            still_seed, steps, sampler_name, scheduler,
+                            aspect_ratio, megapixels,
+                        ),
+                        _pass_signature(
+                            video_seed, steps, sampler_name, scheduler,
+                            aspect_ratio, megapixels,
+                        ),
+                        str(LOCATION_REFERENCE_SECONDS),
+                        str(LOCATION_REFERENCE_SELECT_EVERY_NTH),
+                        str(LOCATION_REFERENCE_SKIP_FIRST_IMAGES),
+                        _hash_text(project_path),
+                        LOCATION_PIPELINE,
+                        "location-still-prompt-v1",
+                        str(settings.get("ref_image_size") or "mixed"),
+                        str(settings.get("ref_alpha") or "off"),
+                    )))
+                if _reuse_cached_asset(
+                    regenerate=bool(regenerate), is_target=is_target,
+                    force=force_references, cached=cached, digest=digest,
+                ):
+                    print(
+                        "[FilmAuteurStudio] location: reuse %s%s"
+                        % (entry["name"], _location_hour_label(entry))
+                    )
+                    generated.append(_asset_with_entry_name(
+                        cached, entry["name"], entry.get("time_of_day"),
+                    ))
+                    continue
+                print(
+                    "[FilmAuteurStudio] location %d/%d: %s (transient still, then filtered video)"
+                    % (index, len(entries), entry["name"])
+                )
+                refs = None
+                images = positive = keyframes = frames = filtered = None
+                try:
+                    print(
+                        "[FilmAuteurStudio] location %s: rendered from its own "
+                        "description, with no other reference attached or named"
+                        % entry["name"]
+                    )
+                    if use_h3_image:
+                        images = _run_h3_image_pass(
+                            model=image_model, clip=clip, vae=image_vae,
+                            prompt=still_prompt, refs=refs,
+                            seed=still_seed, settings=settings,
+                            aspect_ratio=aspect_ratio,
+                        )
+                        positive = None
+                    else:
+                        images, positive = _run_image_pass(
+                            model=image_model, clip=clip, vae=image_vae, audio_vae=audio_vae,
+                            prompt=still_prompt, mode="text",
+                            refs=None, ref_alpha=location_ref_alpha,
+                            ref_image_size=str(settings.get("ref_image_size") or "mixed"),
+                            seed=still_seed, steps=steps,
+                            sampler_name=sampler_name, scheduler=scheduler,
+                            aspect_ratio=aspect_ratio, megapixels=megapixels,
+                        )
+                    # The still is written for review and also seeds the clip as
+                    # its first and last keyframe, so a wide or fisheye frame can
+                    # be traced to the still itself or to the video pass.
+                    still_asset = _save_image_asset(
+                        node_id, images, "location_images", index, entry["name"],
+                        created_files=created_files, project_path=project_path,
+                    )
+                    print(
+                        "[FilmAuteurStudio] location %s: still saved to %s"
+                        % (entry["name"], still_asset["file"])
+                    )
+                    keyframes = _keyframes_from_still(images)
+                    images = positive = refs = None
+                    _release_generation_memory()
+                    frames = _run_video_pass(
+                        model=location_model, clip=clip, vae=vae, audio_vae=audio_vae,
+                        prompt=location_prompt,
+                        mode="keyframes", refs=None, keyframes=keyframes,
+                        ref_alpha=location_ref_alpha,
+                        ref_image_size=str(settings.get("ref_image_size") or "mixed"),
+                        seed=video_seed, steps=steps,
+                        sampler_name=sampler_name, scheduler=scheduler,
+                        aspect_ratio=aspect_ratio, megapixels=megapixels,
+                    )
+                    filtered = _filter_location_frames(frames)
+                    if int(filtered.shape[0]) < 1:
+                        raise RuntimeError(
+                            "[FilmAuteurStudio] location %s decoded to no frames" % entry["name"]
+                        )
+                    # A slice keeps the full clip's storage alive; copy the
+                    # selected frames so the full 10-second batch can be freed.
+                    try:
+                        filtered = filtered.clone()
+                    except AttributeError:
+                        filtered = filtered.copy()
+                    frames = None
+                    _release_generation_memory()
+                    # Only the filtered reference video is written. Its file also
+                    # serves as reference_file so the shot loader does not filter it again.
+                    asset = _save_video_asset(
+                        node_id, filtered, "location_list", index, entry["name"],
+                        reference_batch=None, write_poster=False,
+                        created_files=created_files, project_path=project_path,
+                    )
+                    asset["reference_file"] = asset["file"]
+                    asset["reference_video_url"] = asset["video_url"]
+                    asset["reference_frames"] = int(filtered.shape[0])
+                    asset["reference_every_nth"] = LOCATION_REFERENCE_SELECT_EVERY_NTH
+                    asset["reference_skip_first"] = LOCATION_REFERENCE_SKIP_FIRST_IMAGES
+                    asset["image_file"] = still_asset["file"]
+                    asset["image_url"] = still_asset["url"]
+                    asset["pipeline"] = LOCATION_PIPELINE
+                    asset["hash"] = digest
+                    if use_h3_image:
+                        asset["h3_image_seed"] = still_seed
+                        asset["h3_image_base"] = still_base
+                    if attempt:
+                        asset["image_attempt"] = attempt
+                    asset["video_seed"] = video_seed
+                    if not use_h3_image:
+                        asset["image_seed"] = still_seed
+                    asset = _with_location_time(asset, plate_time)
+                    generated.append(asset)
+                    publish_progress("location_list", generated)
+                finally:
+                    frames = filtered = refs = keyframes = None
+                    images = positive = None
+                    _release_generation_memory()
+            if entries or force_references:
+                staged["location_list"] = generated
+            completed_keys.add("location_list")
+
+        if generate_storyboards:
+            # One storyboard is one frame: it is generated, guarded, reduced to
+            # the keyframe size and polished on its own. A batch only fixes the
+            # seed layout and the continuity chain, and nothing is composed.
+            sections = split_sections(values.get("prompt") or "")
+            prompts = _storyboard_shot_prompts(
+                project.get("shots", []), sections, values,
+            )
+            old = {
+                asset.get("shot_id"): asset for asset in old_lists["storyboards"]
+                if isinstance(asset, dict)
+            }
+            generated = []
+            storyboard_references = ()
+            sheet = None
+            reference_cache = None
+            chain_asset = None
+            previous_ref = None
+            previous_asset = None
+            # The still of each place this film has, so every storyboard in a
+            # location is drawn from the same set instead of inventing one.
+            location_stills = _storyboard_setting_stills(assets, staged)
+            # The place plate each location last produced: a storyboard's own
+            # frame with its people cropped away, so architecture carries into
+            # the next storyboard there and no cast does.
+            plates = {}
+            # The places the run has already storyboarded, whether or not a
+            # plate could be cut for them: a later batch that carries on in one
+            # of them is not the first storyboard there.
+            covered_places = set()
+            # The hour each storyboard plays in, over the whole film, so a
+            # batch boundary never picks a plate from the wrong run. A new
+            # section that opens at another hour is a full scene break.
+            storyboard_shots = project.get("shots", [])
+            storyboard_times = _storyboard_scene_times(storyboard_shots)
+            storyboard_breaks = _storyboard_scene_breaks(
+                storyboard_shots, storyboard_times,
+            )
+            storyboard_hour_changes = _storyboard_hour_changes(
+                storyboard_shots, storyboard_times,
+            )
+            # Where every shot opens and closes, and what it inherits from the
+            # shot before it, worked out over the whole film so a batch edge
+            # never breaks the chain.
+            continuity_states = _storyboard_continuity_states(
+                storyboard_shots, storyboard_breaks,
+            )
+            for position, (shot, shot_prompt) in enumerate(prompts):
+                if _interrupted():
+                    raise _AssetGenerationCancelled(
+                        "generation interrupted while building storyboards"
+                    )
+                cell = position % STORYBOARD_BATCH_SIZE
+                if cell == 0:
+                    batch_end = min(position + STORYBOARD_BATCH_SIZE, len(prompts))
+                    panel_texts = [
+                        _storyboard_panel_text(item[0], item[1])
+                        for item in prompts[position:batch_end]
+                    ]
+                    storyboard_references = _storyboard_sheet_reference_assets(
+                        assets, panel_texts,
+                    )
+                    # The storyboard before this batch is the frame this one
+                    # continues: it is the grade reference, not a picture.
+                    chain_asset = previous_asset if position else None
+                    sheet = _storyboard_sheet_batch(
+                        [item[0] for item in prompts[position:batch_end]],
+                        panel_texts,
+                        values, old, settings, aspect_ratio, project_path,
+                        force=bool(force_storyboards),
+                        regenerate_target=(
+                            regenerate[1]
+                            if regenerate and regenerate[0] == "storyboards"
+                            else ""
+                        ),
+                        references=storyboard_references,
+                        chain=chain_asset,
+                        location_stills=location_stills,
+                        covered=covered_places,
+                        states=continuity_states,
+                        scene_times=storyboard_times,
+                        scene_breaks=storyboard_breaks,
+                    )
+                    reference_cache = _StoryboardReferenceCache(
+                        picture
+                        for pictures in sheet["pictures"]
+                        for picture in pictures
+                    )
+                    print(
+                        "[FilmAuteurStudio] storyboard batch %d: %d "
+                        "storyboard(s) at %dx%d, reduced to %dx%d"
+                        % (
+                            position // STORYBOARD_BATCH_SIZE + 1,
+                            batch_end - position,
+                            STORYBOARD_PANEL_WIDTH, STORYBOARD_PANEL_HEIGHT,
+                            STORYBOARD_FINAL_WIDTH, STORYBOARD_FINAL_HEIGHT,
+                        )
+                    )
+                cached = old.get(shot["id"])
+                override = _override_asset(values, "storyboards", shot["id"])
+                if override is not None:
+                    print("[FilmAuteurStudio] storyboard: supplied %s" % shot["id"])
+                    shot["keyframe"] = override.get("file")
+                    shot["frame"] = override.get("url")
+                    asset = dict(override)
+                    supplied_place = _storyboard_place_key(
+                        sheet["panels"][cell]["places"]
+                    )
+                    if supplied_place:
+                        covered_places.add(supplied_place)
+                    generated.append(asset)
+                    previous_asset = asset
+                    previous_ref = None
+                    continue
+                plan = sheet["panels"][cell]
+                place_key = _storyboard_place_key(plan["places"])
+                # The plate is the previous scene's light. Keep it through a
+                # jump that stays in the same locked hour; drop it only when
+                # the hour actually changes.
+                plate = (
+                    None if shot.get("id") in storyboard_hour_changes
+                    else (plates.get(place_key) if place_key else None)
+                )
+                plate_hash = plate.get("hash") if isinstance(plate, dict) else ""
+                is_target = bool(regenerate) and regenerate == (
+                    "storyboards", shot["id"],
+                )
+                digest = _storyboard_panel_digest(
+                    sheet["hash"], shot["id"], cell, settings, aspect_ratio,
+                    project_path, plate_hash,
+                )
+                if _reuse_cached_asset(
+                    regenerate=False, is_target=is_target,
+                    force=force_storyboards, cached=cached, digest=digest,
+                    legacy_digests=(),
+                ):
+                    print("[FilmAuteurStudio] storyboard: reuse %s" % shot["id"])
+                    generated.append(cached)
+                    if place_key and cached.get("place_plate_file"):
+                        plates[place_key] = {
+                            "file": cached.get("place_plate_file"),
+                            "hash": cached.get("place_plate_hash") or "",
+                        }
+                    if place_key:
+                        covered_places.add(place_key)
+                    previous_asset = cached
+                    try:
+                        previous_ref = _downscale_reference_batch(
+                            _load_asset_tensor(cached),
+                            REFERENCE_CANVAS_SHORT_EDGE,
+                        )
+                    except Exception:
+                        previous_ref = None
+                    continue
+                storyboard_seed = (
+                    _storyboard_sheet_seed(sheet["hash"])
+                    + cell * (STORYBOARD_FACE_ATTEMPTS + 1)
+                )
+                label = "storyboard %02d of batch %d" % (
+                    cell + 1, position // STORYBOARD_BATCH_SIZE + 1,
+                )
+                print(
+                    "[FilmAuteurStudio] storyboard: %s (%s)"
+                    % (shot["id"], label)
+                )
+                plate_image = None
+                if isinstance(plate, dict):
+                    try:
+                        plate_image = _downscale_reference_batch(
+                            _load_asset_tensor({"file": plate.get("file")}),
+                            REFERENCE_CANVAS_SHORT_EDGE,
+                        )
+                    except Exception as error:
+                        print(
+                            "[FilmAuteurStudio] storyboard: place plate for "
+                            "%s cannot be read: %s" % (shot["id"], error)
+                        )
+                        plate_image = None
+                prompt = plan["prompt"]
+                if plate_image is not None:
+                    # A plate exists only for a place this run has already
+                    # storyboarded, so this frame does have a predecessor.
+                    prompt = _storyboard_panel_prompt(
+                        plan["text"], sheet["anchors"], plan["pictures"],
+                        plan["cast"], plan["places"], plate=True,
+                        camera=_storyboard_panel_camera(cell),
+                        previous=True,
+                        start_state=plan.get("start_state", ""),
+                        previous_end_state=plan.get("previous_end_state", ""),
+                    )
+                tile = frame = polished = None
+                try:
+                    tile = _render_storyboard(
+                        prompt=prompt, text=plan["text"], label=label,
+                        seed=storyboard_seed, pictures=plan["pictures"],
+                        plate=plate_image, cache=reference_cache,
+                        values=values, image_model=image_model, clip=clip,
+                        image_vae=image_vae, audio_vae=audio_vae,
+                        steps=steps, sampler_name=sampler_name,
+                        scheduler=scheduler, settings=settings,
+                        use_h3_image=use_h3_image,
+                    )
+                    plate_image = None
+                    source = previous_ref
+                    if cell == 0 and isinstance(chain_asset, dict):
+                        source = _storyboard_grade_reference(chain_asset)
+                    frame = _storyboard_final_frame(tile)
+                    tile = None
+                    frame = _storyboard_grade_lock(frame, source)
+                    polished = _polish_storyboard_image(
+                        frame, None, image_model, image_vae, settings,
+                        clip=clip, prompt=prompt,
+                    )
+                    frame = None
+                    asset = _save_image_asset(
+                        node_id, polished, "storyboards",
+                        int(shot.get("index") or 1), shot["id"],
+                        created_files=created_files, project_path=project_path,
+                    )
+                    asset["shot_id"] = shot["id"]
+                    asset["name"] = shot.get("label") or shot["id"]
+                    asset["hash"] = digest
+                    asset["storyboard"] = cell + 1
+                    asset["storyboard_batch"] = (
+                        position // STORYBOARD_BATCH_SIZE + 1
+                    )
+                    asset["storyboard_seed"] = storyboard_seed
+                    asset["storyboard_attempt"] = sheet["attempt"]
+                    asset["storyboard_references"] = [
+                        reference.get("name")
+                        for reference in storyboard_references
+                    ]
+                    if use_h3_image:
+                        asset["h3_image_seed"] = storyboard_seed
+                    else:
+                        asset["image_seed"] = storyboard_seed
+                    asset["place"] = place_key
+                    if place_key:
+                        covered_places.add(place_key)
+                    # The next storyboard in this place gets this frame as its
+                    # place plate, cropped so none of this one's people travel.
+                    plate_image = _storyboard_place_plate(
+                        polished, plan["places"], plan["cast"], settings,
+                    )
+                    if plate_image is not None:
+                        plate_image = _downscale_reference_batch(
+                            plate_image, REFERENCE_CANVAS_SHORT_EDGE,
+                        )
+                        plate_asset = _save_image_asset(
+                            node_id, plate_image, "storyboards", 0,
+                            "%s_place" % shot["id"],
+                            created_files=created_files,
+                            project_path=project_path,
+                        )
+                        plate_hash = _hash_text(
+                            "place-plate|%s|%s" % (
+                                digest,
+                                _storyboard_polish_signature(
+                                    settings, aspect_ratio,
+                                ),
+                            )
+                        )
+                        asset["place_plate_file"] = plate_asset["file"]
+                        asset["place_plate_hash"] = plate_hash
+                        if place_key:
+                            plates[place_key] = {
+                                "file": plate_asset["file"],
+                                "hash": plate_hash,
+                            }
+                    plate_image = None
+                    generated.append(asset)
+                    previous_asset = asset
+                    previous_ref = _downscale_reference_batch(
+                        polished, REFERENCE_CANVAS_SHORT_EDGE,
+                    )
+                    publish_progress("storyboards", generated)
+                finally:
+                    tile = frame = polished = plate_image = None
+                    _release_generation_memory()
+            staged["storyboards"] = generated
+            completed_keys.add("storyboards")
+
+        if _interrupted():
+            raise _AssetGenerationCancelled("generation interrupted before asset commit")
+
+        # Commit only after every requested list has completed. The previous
+        # assets and shot keyframes stay visible throughout the work above.
+        for key in asset_keys:
+            assets[key] = staged[key]
+        if generate_storyboards:
+            by_id = {
+                asset.get("shot_id"): asset for asset in staged["storyboards"]
+                if isinstance(asset, dict)
+            }
+            for shot in project.get("shots", []):
+                asset = by_id.get(shot.get("id"))
+                if asset:
+                    shot["keyframe"] = asset.get("file")
+                    shot["frame"] = asset.get("url")
+        project["assets"] = assets
+        _publish_project(node_id, project)
+        _publish_references(
+            node_id, values, assets=assets,
+            keyframes=assets.get("storyboards") or [],
+            project_root=project.get("project_path") or "",
+            prompt_links=True,
+        )
+        _flush_runtime(settings, "asset generation")
+        _release_generation_memory()
+        created_files.discard()
+        return True
+    except BaseException as error:
+        # A stop can surface from the cooperative checks between assets, or as
+        # ComfyUI's interrupt exception from inside a pass; both are a stop, so
+        # both keep everything the run already finished instead of rolling back.
+        if (isinstance(error, _AssetGenerationCancelled)
+                or _is_interrupt(error) or _interrupted()):
+            # Whatever surfaced the stop, every remaining call for this prompt
+            # has to see it, or the film restarts for the next list element.
+            _stop_current_prompt()
+            # A stop is not a failure: every file this run already wrote stays in
+            # storage, and the list keeps the asset that file belongs to.
+            created_files.discard()
+            keep_finished_assets()
+            _release_generation_memory()
+            print(
+                "[FilmAuteurStudio] %s; finished references and storyboards kept" % error
+            )
+            return False
+        restore_previous()
+        created_files.rollback()
+        publish_previous()
+        print(
+            "[FilmAuteurStudio] asset generation failed; previous references and "
+            "storyboards restored: %s" % error
+        )
+        _release_generation_memory()
+        raise
+
+
+LIST_DELIM = "\n\n| \n\n"
+
+
+def _list_entries(text):
+    """Split an H3 Screenwriter list into (name, prompt, legacy name) entries.
+
+    The visible name comes from a `Name:`, `Object Name:` or `Location Name:`
+    header when present and is removed from the prompt. `legacy_name` is the
+    old prompt-derived key, so assets saved before those headers can still be
+    matched and migrated without regenerating them. `legacy_full` keeps the
+    whole first body line, because saved assets were named from that line
+    before headers were introduced.
+    """
+    text = str(text or "").strip()
+    if not text:
+        return []
+    if LIST_DELIM in text:
+        parts = text.split(LIST_DELIM)
+    else:
+        parts = re.split(r"\n\s*\n", text)
+        # A blank-line fallback is for manually pasted lists. Without a header
+        # on every part, the blank lines belong to one prompt's sections, not
+        # to separate entries.
+        if len(parts) > 1 and not all(_has_entry_header(part) for part in parts):
+            parts = [text]
+    entries = []
+    for part in parts:
+        prompt = part.strip().strip("|").strip()
+        if not prompt:
+            continue
+        raw_lines = prompt.splitlines()
+        header_name = ""
+        body_start = 0
+        for index, raw_line in enumerate(raw_lines):
+            line = raw_line.strip().strip("|").strip()
+            if not line:
+                continue
+            for prefix in _ENTRY_NAME_PREFIXES:
+                if line.lower().startswith(prefix.lower()):
+                    header_name = _entry_name(line)
+                    body_start = index + 1
+                    break
+            break
+        body = "\n".join(raw_lines[body_start:]).strip()
+        legacy_full = _first_entry_line(body)
+        legacy_name = _entry_name(legacy_full)
+        name = header_name or legacy_name
+        entries.append({
+            "name": name or "Untitled",
+            "prompt": body,
+            "legacy_name": legacy_name,
+            "legacy_full": legacy_full,
+        })
+    return entries
+
+
+_ENTRY_NAME_PREFIXES = ("Name:", "Object Name:", "Location Name:")
+
+
+def _entry_name(line):
+    """Read the name from one Screenwriter entry header line."""
+    line = str(line or "").strip().strip("|").strip()
+    for prefix in _ENTRY_NAME_PREFIXES:
+        if line.lower().startswith(prefix.lower()):
+            line = line[len(prefix):].strip()
+            break
+    return line.split(" - ")[0].strip().strip("|").strip()
+
+
+def _first_entry_line(prompt):
+    """First content line of a prompt, as saved assets were named from it."""
+    for line in str(prompt or "").splitlines():
+        line = line.strip().strip("|").strip()
+        if line:
+            return line
+    return ""
+
+
+def _first_entry_name(prompt):
+    """Name from the first content line, matching the old prompt-derived key."""
+    return _entry_name(_first_entry_line(prompt))
+
+
+def _entry_legacy_names(entry):
+    """Every name a saved asset could have been given for this entry."""
+    out = []
+    for value in (entry.get("legacy_name"), entry.get("legacy_full")):
+        text = str(value or "").strip()
+        if text and text not in out:
+            out.append(text)
+        short = _entry_name(text)
+        if short and short not in out:
+            out.append(short)
+    return out
+
+
+def _cached_asset_for_entry(old, entry):
+    """Find a saved asset by its new header name, then by its old prompt name."""
+    old = old if isinstance(old, dict) else {}
+    cached = old.get(entry.get("name"))
+    if cached is None:
+        for legacy in _entry_legacy_names(entry):
+            cached = old.get(legacy)
+            if cached is not None:
+                break
+    return cached
+
+
+def _cached_location_for_time(assets, entry):
+    """The saved plate for this place at this hour, when one was kept."""
+    hour = _normalise_time_of_day(entry.get("time_of_day"))
+    if not hour:
+        return None
+    names = [entry.get("name"), *_entry_legacy_names(entry)]
+    matches = [
+        asset for asset in assets or ()
+        if isinstance(asset, dict) and asset.get("name") in names
+    ]
+    exact = [
+        asset for asset in matches
+        if _reference_time_of_day(asset) == hour
+    ]
+    return exact[-1] if exact else None
+
+
+def _asset_identity(key, asset):
+    """The field that ties a saved asset to its list entry.
+
+    A location can have one plate per locked hour under the same place name, so
+    its identity is the name and the hour together. Characters, props and
+    storyboards keep their single-field identity.
+    """
+    if not isinstance(asset, dict):
+        return ""
+    if key == "storyboards":
+        return str(asset.get("shot_id") or "")
+    name = str(asset.get("name") or asset.get("legacy_name") or "")
+    if not name:
+        return ""
+    if key == "location_list":
+        hour = _reference_time_of_day(asset)
+        return (name, hour) if hour else name
+    return name
+
+
+def _entry_asset_identity(key, entry):
+    """The identity a list entry asks a saved asset to carry."""
+    if not isinstance(entry, dict):
+        return ""
+    name = str(entry.get("name") or entry.get("legacy_name") or "")
+    if not name:
+        return ""
+    if key == "location_list":
+        hour = _normalise_time_of_day(entry.get("time_of_day"))
+        return (name, hour) if hour else name
+    return name
+
+
+def _asset_with_entry_name(asset, name, time_of_day=""):
+    """Migrate a reused asset's saved name and hour without touching its files."""
+    if not isinstance(asset, dict):
+        return asset
+    hour = _normalise_time_of_day(time_of_day)
+    if asset.get("name") == name and (
+            not hour or _reference_time_of_day(asset) == hour):
+        return asset
+    asset = dict(asset)
+    asset["name"] = name
+    if hour:
+        asset["time_of_day"] = hour
+    return asset
+
+
+def _reuse_cached_asset(*, regenerate, is_target, force, cached, digest,
+                        legacy_digests=()):
+    """Whether this entry keeps the asset already saved for it.
+
+    A normal run reuses an asset only while its cache key still matches, or a
+    key an older key version saved it with, so an update never rebuilds a
+    finished set. An
+    explicit regenerate rebuilds exactly one asset: every other asset still in
+    storage is kept as it is, whatever its cache key says. Without that, a set
+    whose saved keys no longer match (assets written before their seed was
+    recorded, for example) was rendered again from the first entry, so choosing
+    the third asset also rebuilt the first two.
+    """
+    if force or is_target or not isinstance(cached, dict):
+        return False
+    if not _asset_exists(cached):
+        return False
+    if regenerate:
+        return True
+    return cached.get("hash") in (digest,) + tuple(legacy_digests)
+
+
+def _is_regenerate_target(regenerate, key, entry):
+    """Accept a header name, an old prompt-derived key, or a plate's hour.
+
+    A location target may carry a third item, the hour, so choosing one plate
+    of a place does not also rebuild the plate at the other hour. A two-item
+    location target remains a wildcard for projects saved before hours were
+    named in the regenerate target.
+    """
+    if not regenerate or len(regenerate) < 2:
+        return False
+    name = str(regenerate[1] or "")
+    target_hour = (
+        _normalise_time_of_day(regenerate[2])
+        if len(regenerate) > 2 else ""
+    )
+    names = [str(entry.get("name") or ""), *_entry_legacy_names(entry)]
+    if not name or name not in names:
+        return False
+    if key == "location_list" and target_hour:
+        return _reference_time_of_day(entry) == target_hour
+    return True
+
+
+def _has_entry_header(part):
+    """True when a list part starts with a supported Screenwriter name header."""
+    for line in str(part or "").splitlines():
+        line = line.strip().lstrip("|").strip()
+        if not line:
+            continue
+        return bool(re.match(r"^(?:Name|Object Name|Location Name)\s*:", line, re.IGNORECASE))
+    return False
+
+
+def _list_names(text):
+    """Read the names out of an H3 Screenwriter list without touching its prompts."""
+    return [entry["name"] for entry in _list_entries(text)]
+
+
+def _list_preview(value):
+    entries = _list_entries(value)
+    return {
+        "width": 0,
+        "height": 0,
+        "count": len(entries),
+        "names": [entry["name"] for entry in entries][:32],
+    }
+
+
+def _recorded_reference_lists(project):
+    """The character, prop and location lists a project's writer locked in.
+
+    A write generates no reference files, so opening a project has no list value
+    to publish unless it comes from the write record the project file holds.
+    """
+    write = project.get("write") if isinstance(project, dict) else None
+    lists = write.get("lists") if isinstance(write, dict) else None
+    if not isinstance(lists, dict):
+        return {}
+    return {
+        key: lists[key]
+        for key in ("character_list", "prop_list", "location_list")
+        if lists.get(key) is not None
+    }
+
+
+def _nothing_to_generate_notice(action, project, values):
+    """The notice for a Generate run with nothing to build, or None.
+
+    A project whose writer never locked a cast, props or locations has no
+    entries to render, and a project with no shot text has nothing to
+    storyboard. Both states are repaired by the writing pass, so the editor is
+    told what is missing and which button writes it instead of watching a run
+    finish with no assets.
+    """
+    values = values if isinstance(values, dict) else {}
+    if action == "references":
+        entries = sum(
+            len(_list_entries(values.get(key)))
+            for key in ("character_list", "prop_list", "location_list")
+        )
+        if entries:
+            return None
+        return {
+            "tab": "references",
+            "message": (
+                "There is nothing to build: this project has no character, prop "
+                "or location lists. Re-run the writing pass to write them."
+            ),
+            "action": "write",
+            "label": "Write the screenplay",
+        }
+    if action == "storyboards":
+        shots = project.get("shots") if isinstance(project, dict) else None
+        if shots and str(values.get("prompt") or "").strip():
+            return None
+        return {
+            "tab": "storyboards",
+            "message": (
+                "There is nothing to storyboard: this project has no shot list. "
+                "Re-run the writing pass to plan the film."
+            ),
+            "action": "write",
+            "label": "Write the screenplay",
+        }
+    return None
+
+
+def _fill_missing_lists(target, recorded):
+    """Fill the reference-list keys ``target`` does not have from ``recorded``.
+
+    ``target`` is one mapping of list texts (a run's list inputs, or a write
+    record's ``lists``) and ``recorded`` the same shape. A key the target already
+    carries always wins, and an empty recorded text fills nothing, so a list the
+    project never named cannot turn into an "empty list" the editor would report
+    as supplied. The reference cards, the reference generation and a workflow
+    copy whose record lost a list all repair themselves through this.
+    """
+    target = dict(target) if isinstance(target, dict) else {}
+    for key, value in (recorded or {}).items():
+        if target.get(key) is None and str(value or "").strip():
+            target[key] = value
+    return target
+
+
+def _migrate_asset_names(assets, values):
+    """Rename saved prompt-named assets to their header names in place.
+
+    An unambiguous legacy match is always applied. Rewritten prompts can no
+    longer match, so the remaining prompt-named assets may take the entry
+    names by position, but only when a surviving prompt name proves the
+    entries really are in the saved assets' order. Assets that already have a
+    name, or whose old name could belong to more than one entry, are left
+    alone so a migration can never swap two references.
+    """
+    assets = assets if isinstance(assets, dict) else {}
+    values = values if isinstance(values, dict) else {}
+    for key in ("character_list", "prop_list", "location_list"):
+        entries = _list_entries(values.get(key))
+        generated = assets.get(key)
+        if not entries or not isinstance(generated, list):
+            continue
+        by_name = {entry["name"]: entry for entry in entries}
+        by_legacy = {}
+        ambiguous = set()
+        for entry in entries:
+            for legacy in _entry_legacy_names(entry):
+                if legacy == entry["name"]:
+                    continue
+                if legacy in by_legacy and by_legacy[legacy] is not entry:
+                    ambiguous.add(legacy)
+                else:
+                    by_legacy[legacy] = entry
+        # Prove the pairing before any rename changes the prompt names that
+        # establish it; otherwise a rewritten prompt would silently authorize
+        # a rename by position against a list that never produced the assets.
+        positional = _positional_entry_names(entries, generated)
+        for asset in generated:
+            if not isinstance(asset, dict):
+                continue
+            current = str(asset.get("name") or "")
+            entry = by_name.get(current)
+            if entry is None and current not in ambiguous:
+                entry = by_legacy.get(current)
+            if entry is not None:
+                asset["name"] = entry["name"]
+        for asset, name in zip(generated, positional):
+            asset["name"] = name
+
+
+_PROMPT_NAME_PREFIXES = (
+    "integrated_multimodal_description", "subject_definitions", "summary",
+    "retention_analysis", "detailed_description", "overall_soundscape",
+    "non_diegetic_music",
+)
+
+
+def _looks_like_prompt_name(name):
+    """True for the old asset names that were taken from a prompt's first line."""
+    text = str(name or "").strip().lstrip("|").strip().lower()
+    return any(text.startswith(prefix) for prefix in _PROMPT_NAME_PREFIXES)
+
+
+def _order_alignment(entries, generated):
+    """True when a saved prompt name proves the entries are in asset order.
+
+    A saved asset still carries the prompt-derived name it was generated with.
+    A name that points at its own position proves the lists and the assets came
+    from the same writer run, so the remaining assets may be paired by position.
+    A name that points at another position, or that several entries share,
+    disproves the pairing. Names that no longer appear at all were rewritten
+    and prove nothing, so on their own they cannot authorize a rename.
+    """
+    if not entries or len(entries) != len(generated):
+        return False
+    owners = {}
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            return False
+        for legacy in _entry_legacy_names(entry):
+            owners.setdefault(legacy, set()).add(index)
+    aligned = False
+    for index, asset in enumerate(generated):
+        if not isinstance(asset, dict):
+            return False
+        name = str(asset.get("name") or "").strip()
+        if not _looks_like_prompt_name(name):
+            continue
+        indexes = owners.get(name)
+        if not indexes:
+            continue
+        if indexes != {index}:
+            return False
+        aligned = True
+    return aligned
+
+
+def _positional_entry_names(entries, generated):
+    """Entry names in list order, when they can safely label prompt-named assets.
+
+    Assets are saved in list order, so a complete, unambiguous set of header
+    names can replace prompt-derived names only when a surviving prompt name
+    proves the cached lists belong to those assets (see `_order_alignment`).
+    Anything uncertain returns no names at all.
+    """
+    if not _order_alignment(entries, generated):
+        return []
+    names = [str(entry.get("name") or "").strip() for entry in entries]
+    if not all(names) or len(set(names)) != len(names):
+        return []
+    if any(name == "Untitled" or _looks_like_prompt_name(name) for name in names):
+        return []
+    if not all(
+        isinstance(asset, dict) and _looks_like_prompt_name(asset.get("name"))
+        for asset in generated
+    ):
+        return []
+    return names
+
+
+def _migrate_project_asset_names(project, names):
+    """Migrate prompt-named saved assets to the writer's real names.
+
+    Header-bearing writer entries are matched by their exact legacy prompt
+    name, independent of asset order. The cached asset_list order fills assets
+    whose prompt wording was rewritten, but only when a surviving prompt name
+    proves that order belongs to these assets; duplicate legacy names are
+    skipped rather than guessed. Complete current profiles are not proof of
+    order either, so they never authorize a positional rename.
+    """
+    if not isinstance(project, dict) or not isinstance(names, dict):
+        return project
+    assets = project.get("assets")
+    if not isinstance(assets, dict):
+        return project
+    for key in ("character_list", "prop_list", "location_list"):
+        generated = assets.get(key)
+        spec = names.get(key)
+        if not isinstance(generated, list) or not generated:
+            continue
+        entries = []
+        order = []
+        if isinstance(spec, list):
+            order = spec
+        elif isinstance(spec, dict):
+            entries = spec.get("entries") if isinstance(spec.get("entries"), list) else []
+            order = spec.get("order") if isinstance(spec.get("order"), list) else []
+        header_entries = [
+            entry for entry in entries
+            if isinstance(entry, dict)
+            and str(entry.get("name") or "").strip()
+            and str(entry.get("legacy_name") or "").strip()
+        ]
+        aligned = _order_alignment(entries, generated)
+        if header_entries:
+            by_legacy = {}
+            ambiguous = set()
+            for entry in header_entries:
+                name = str(entry.get("name") or "").strip()
+                if _looks_like_prompt_name(name):
+                    continue
+                for legacy in _entry_legacy_names(entry):
+                    if legacy in by_legacy and by_legacy[legacy] != name:
+                        ambiguous.add(legacy)
+                    else:
+                        by_legacy[legacy] = name
+            for asset in generated:
+                if not isinstance(asset, dict) or not _looks_like_prompt_name(asset.get("name")):
+                    continue
+                legacy = str(asset.get("name") or "").strip()
+                if legacy in ambiguous:
+                    continue
+                name = by_legacy.get(legacy)
+                if name:
+                    asset["name"] = name
+        # A re-run can change the prompt wording, so its saved asset names no
+        # longer match verbatim. Only a surviving prompt name proves the
+        # cached lists belong to these assets; without that proof a stale
+        # generation (or freshly edited profile order) must not rename them.
+        if not aligned:
+            continue
+        if len(order) == len(generated):
+            fallback = order
+        else:
+            fallback = [str(entry.get("name") or "").strip() for entry in entries]
+        clean = [str(name or "").strip() for name in fallback]
+        if not clean or len(clean) != len(generated):
+            continue
+        if not all(clean) or len(set(clean)) != len(clean):
+            continue
+        if any(_looks_like_prompt_name(name) for name in clean):
+            continue
+        for asset, name in zip(generated, clean):
+            if isinstance(asset, dict) and _looks_like_prompt_name(asset.get("name")):
+                asset["name"] = name
+    return project
+
+
+# Reference inputs each node has wired to another node, keyed by workflow id
+# and node id. The browser reports them when it registers or reconfigures a
+# node, and a queued prompt refreshes them, so a card's connected flag is right
+# even before the node has run.
+#
+# A node id only means something inside one workflow, and two workflows can
+# share a project folder, so the key carries the workflow's own id: the one
+# ComfyUI keeps on the graph and saves in the workflow JSON. An entry also
+# records the project folder it was registered for, and a publish against a
+# different folder does not trust it. The map is capped, so ids from closed
+# workflows cannot pile up.
+#
+# A wiring report that cannot name its workflow is dropped: without that id
+# the entry would be shared by every such workflow, and one workflow's wiring
+# would show up in another. The folder still registers and its cards still
+# republish, and a queued prompt still reports its own node's links.
+_REFERENCE_WIRING = {}
+_REFERENCE_WIRING_LIMIT = 128
+
+
+def _reference_wiring_key(node_id, workflow_id):
+    return (str(workflow_id or ""), str(node_id or ""))
+
+
+def _queued_workflow_id():
+    """The workflow id ComfyUI sent with the prompt being executed."""
+    extra = getattr(getattr(FilmAuteurStudio, "hidden", None), "extra_pnginfo", None)
+    workflow = extra.get("workflow") if isinstance(extra, dict) else None
+    return str(workflow.get("id") or "") if isinstance(workflow, dict) else ""
+
+
+def _current_reference_prompt():
+    """The prompt being executed, when there is one."""
+    return getattr(getattr(FilmAuteurStudio, "hidden", None), "prompt", None)
+
+
+def _reference_project_key(project_path):
+    """Compare project folders the way the files inside them are addressed."""
+    root = _clean_project_path(project_path)
+    return os.path.normcase(os.path.realpath(root)) if root else ""
+
+
+def _remember_reference_wiring(node_id, names, project_root="", workflow_id=""):
+    """Record which reference inputs the browser says are wired to this node."""
+    node_id = str(node_id or "")
+    if not node_id:
+        return
+    workflow_id = str(workflow_id or "")
+    if not workflow_id:
+        # A node id is only unique inside one workflow, so there is nothing to
+        # key this registration by and no honest way to guess.
+        return
+    key = _reference_wiring_key(node_id, workflow_id)
+    names = {str(name) for name in (names or []) if name}
+    _REFERENCE_WIRING.pop(key, None)
+    if not names:
+        # The browser says this node has no wired reference sockets, so any
+        # earlier registration for the same workflow and node id is gone.
+        return
+    _REFERENCE_WIRING[key] = (names, _reference_project_key(project_root))
+    while len(_REFERENCE_WIRING) > _REFERENCE_WIRING_LIMIT:
+        _REFERENCE_WIRING.pop(next(iter(_REFERENCE_WIRING)))
+
+
+def _wired_socket_names(node_id, keys, project_root="", prompt_links=False,
+                        workflow_id=None):
+    """Inputs of this node that another node feeds.
+
+    ComfyUI resolves inputs before calling execute, so a socket whose upstream
+    produced nothing arrives as None even though it is wired. The API prompt
+    still holds the link as [origin_node_id, output_slot], so a queued prompt is
+    the freshest record; the wiring the browser registered covers the time
+    before the node first runs.
+
+    Only a publish that runs the current prompt may read its links. The node ids
+    inside a prompt belong to the workflow that queued it, so a registration or
+    UI publish for another workflow would otherwise inherit them. Reading them
+    is opt-in, and the default is off, so a publish that forgets to ask cannot
+    silently inherit an older workflow's links.
+    """
+    keys = set(keys)
+    prompt = _current_reference_prompt() if prompt_links else None
+    if workflow_id is None:
+        # A publish that runs the queued prompt belongs to the workflow that
+        # queued it, so its registration can be found under the same id.
+        workflow_id = _queued_workflow_id() if prompt_links else ""
+    key = _reference_wiring_key(node_id, workflow_id)
+    registered = _REFERENCE_WIRING.get(key)
+    if registered and registered[1] == _reference_project_key(project_root):
+        wired = registered[0] & keys
+    else:
+        if registered:
+            # Registered for another project folder, so it says nothing about
+            # this node's sockets.
+            _REFERENCE_WIRING.pop(key, None)
+        wired = set()
+    entry = (
+        prompt.get(str(node_id))
+        if prompt_links and isinstance(prompt, dict) else None
+    )
+    inputs = entry.get("inputs") if isinstance(entry, dict) else None
+    if isinstance(inputs, dict):
+        wired |= {
+            key for key in keys
+            if isinstance(inputs.get(key), (list, tuple)) and len(inputs[key]) == 2
+        }
+    return wired
+
+
+def _publish_references(node_id, values, assets=None, keyframes=None, project_root="",
+                        prompt_links=False, workflow_id=None, notice=None):
+    """Send one card per reference slot, with generated assets or a temp thumbnail."""
+    assets = assets if isinstance(assets, dict) else {}
+    _migrate_asset_names(assets, values)
+    _attach_missing_thumbnails(assets)
+    keyframes = keyframes if isinstance(keyframes, list) else (assets.get("storyboards") or [])
+    wired = _wired_socket_names(
+        node_id, [slot[0] for slot in REFERENCE_SLOTS], project_root, prompt_links,
+        workflow_id,
+    )
+    items = []
+    for key, label, kind, tab in REFERENCE_SLOTS:
+        generated = keyframes if key == "keyframes" else (assets.get(key) or [])
+        if not isinstance(generated, list):
+            generated = []
+        item = {
+            "key": key,
+            "label": label,
+            "kind": kind,
+            "tab": tab,
+            "url": None,
+            "width": 0,
+            "height": 0,
+            "count": 0,
+            "entries": 0,
+            "names": [],
+            "assets": generated,
+            "connected": key in wired or values.get(key) is not None or bool(generated),
+            "supplied": values.get(key) is not None,
+        }
+        if kind == "list":
+            item.update(_list_preview(values.get(key)))
+            item["entries"] = item["count"]
+        if generated:
+            first = generated[0] if isinstance(generated[0], dict) else {}
+            item["url"] = first.get("url")
+            item["thumb"] = first.get("thumb") or first.get("url")
+            item["width"] = first.get("width", 0)
+            item["height"] = first.get("height", 0)
+            item["count"] = len(generated)
+            item["connected"] = True
+            if key == "keyframes":
+                item["entries"] = len(generated)
+                item["names"] = [
+                    str(asset.get("name") or asset.get("shot_id") or "Keyframe")
+                    for asset in generated if isinstance(asset, dict)
+                ][:32]
+        elif item["connected"] and kind != "list" and values.get(key) is not None:
+            try:
+                item.update(_save_reference_thumb(node_id, key, values[key], kind))
+            except Exception as error:
+                item["error"] = str(error)
+                print("[FilmAuteurStudio] could not preview %s: %s" % (key, error))
+        items.append(item)
+    try:
+        from server import PromptServer
+        PromptServer.instance.send_sync(
+            "film_auteur_studio.references",
+            {
+                "node_id": node_id,
+                "items": items,
+                "audio_options": _audio_file_options(),
+                # A Generate run with nothing to build leaves a notice here for
+                # the editor; every other publish clears it.
+                "notice": notice if isinstance(notice, dict) else None,
+            },
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] could not publish references: %s" % error)
+
+
+def _save_reference_thumb(node_id, key, value, kind):
+    """Write the first frame of a reference to ComfyUI's temp folder as JPEG."""
+    import numpy as np
+    from PIL import Image
+    import folder_paths
+
+    tensor = value
+    count = 1
+    if hasattr(tensor, "dim"):
+        if tensor.dim() == 4:                       # [B,H,W,C] image batch
+            count = max(1, int(tensor.shape[0]))
+            frame = tensor[0]
+        elif tensor.dim() == 3 and int(tensor.shape[-1]) in (1, 3, 4):
+            frame = tensor                        # single HxWxC image
+        elif tensor.dim() == 3:                   # [B,H,W] mask batch
+            count = max(1, int(tensor.shape[0]))
+            frame = tensor[0]
+        elif tensor.dim() == 2:                   # single HxW mask
+            frame = tensor
+        else:
+            raise ValueError("reference has shape %s" % (tuple(tensor.shape),))
+    else:
+        raise ValueError("reference is not a tensor")
+
+    array = frame.detach().float().cpu().numpy()
+    if array.ndim == 2:
+        array = np.stack([array] * 3, axis=-1)
+    elif array.ndim == 3 and array.shape[-1] == 1:
+        array = np.repeat(array, 3, axis=-1)
+    elif array.ndim == 3 and array.shape[-1] == 4:
+        array = array[..., :3]
+    if kind == "mask" and array.ndim == 3:
+        array = np.repeat(array.max(axis=-1, keepdims=True), 3, axis=-1)
+    height, width = int(array.shape[0]), int(array.shape[1])
+    array = np.clip(array, 0.0, 1.0)
+    image = Image.fromarray((array * 255.0).round().astype("uint8"), "RGB")
+    image.thumbnail((512, 512))
+
+    subfolder = "film_auteur_studio_refs"
+    directory = os.path.join(folder_paths.get_temp_directory(), subfolder)
+    os.makedirs(directory, exist_ok=True)
+    safe_key = "".join(character for character in str(key) if character.isalnum() or character in "_-")
+    name = "%s_%s_%s.jpg" % (
+        "".join(character for character in str(node_id) if character.isalnum() or character == "_") or "node",
+        safe_key,
+        uuid.uuid4().hex[:8],
+    )
+    image.save(os.path.join(directory, name), "JPEG", quality=88)
+    return {
+        "url": "/view?filename=%s&subfolder=%s&type=temp" % (quote(name), quote(subfolder)),
+        "width": width,
+        "height": height,
+        "count": count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Project folder browser and local media route.
+#
+# The browser cannot read a native folder path, so the ComfyUI server lists
+# directories for the picker. Media outside ComfyUI's output folder is served
+# by an absolute path, but only after its project root was registered by the
+# editor or by a queue. This keeps the route from becoming a general local-file
+# reader.
+
+_ROUTES_REGISTERED = False
+
+
+def _filesystem_roots():
+    roots = []
+    if os.name == "nt":
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            candidate = letter + ":\\"
+            if os.path.isdir(candidate):
+                roots.append(candidate)
+    else:
+        roots.append(os.path.abspath(os.sep))
+    home = os.path.abspath(os.path.expanduser("~"))
+    if home and home not in roots:
+        roots.insert(0, home)
+    return roots
+
+
+def _default_browse_path():
+    try:
+        import folder_paths
+        output = os.path.abspath(folder_paths.get_output_directory())
+        if os.path.isdir(output):
+            return output
+    except Exception:
+        pass
+    return os.path.abspath(os.path.expanduser("~"))
+
+
+def _browse_directory(path, project_files=False):
+    requested = _clean_project_path(path) or _default_browse_path()
+    if not os.path.isdir(requested):
+        raise ValueError("folder does not exist: %s" % requested)
+    entries = []
+    try:
+        with os.scandir(requested) as listing:
+            for entry in listing:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        entries.append({"name": entry.name, "path": os.path.abspath(entry.path)})
+                    elif project_files and _looks_like_project_file(entry.path):
+                        entries.append({
+                            "name": entry.name,
+                            "path": os.path.abspath(entry.path),
+                            "kind": "file",
+                        })
+                except OSError:
+                    continue
+    except OSError as error:
+        raise ValueError("cannot read folder %s: %s" % (requested, error)) from error
+    # Folders first so the picker still reads as a folder tree; project files
+    # are only listed when the Project Manager's load browser asks for them.
+    entries.sort(key=lambda item: (item.get("kind") == "file", item["name"].lower()))
+    parent = os.path.dirname(requested)
+    if not parent or parent == requested:
+        parent = ""
+    return {
+        "path": requested,
+        "parent": parent,
+        "directories": entries,
+        "roots": _filesystem_roots(),
+        "writable": os.access(requested, os.W_OK),
+        "separator": os.sep,
+    }
+
+
+def _validated_folder_name(name):
+    """Validate one folder name the way Windows and the browser agree on."""
+    if not isinstance(name, str):
+        raise ValueError("folder name must be text")
+    folder = name.strip()
+    if not folder:
+        raise ValueError("folder name is required")
+    if folder in (".", ".."):
+        raise ValueError("invalid folder name")
+    if any(character in '<>:"/|?*' + chr(92) or ord(character) < 32 for character in folder):
+        raise ValueError("folder name contains characters that are not allowed")
+    if folder.endswith("."):
+        raise ValueError("folder name cannot end with a dot")
+    if re.fullmatch(r"(?i)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", folder):
+        raise ValueError("folder name is reserved on Windows")
+    return folder
+
+
+def _create_project_folder(path, name):
+    """Create one new folder inside an existing browsable folder."""
+    parent = _clean_project_path(path) or _default_browse_path()
+    if not os.path.isdir(parent):
+        raise ValueError("parent folder does not exist: %s" % parent)
+    folder = _validated_folder_name(name)
+    target = os.path.abspath(os.path.join(parent, folder))
+    if os.path.normcase(os.path.dirname(target)) != os.path.normcase(parent):
+        raise ValueError("folder name cannot contain a path")
+    try:
+        os.makedirs(target, exist_ok=False)
+    except FileExistsError as error:
+        raise ValueError("a folder with that name already exists") from error
+    except OSError as error:
+        raise ValueError("cannot create folder: %s" % error) from error
+    return {"path": target, "parent": parent, "created": True}
+
+
+def _allowed_project_file(path):
+    """Return the real path only when it lies under a registered project root."""
+    real = os.path.realpath(os.path.abspath(path))
+    for root in list(_PROJECT_ROOTS):
+        try:
+            if os.path.commonpath([os.path.normcase(real), os.path.normcase(root)]) == os.path.normcase(root):
+                return real
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def _clear_project_media(node_id, project_path):
+    """Delete a project's generated media folders, keeping exported films.
+
+    Each category folder is removed as a whole, not just the files the editor
+    still references, so assets left behind by earlier runs leave storage too.
+    """
+    import shutil
+
+    root = _clean_project_path(project_path)
+    if root:
+        # Only a folder the editor registered can have its media removed.
+        directories = []
+        if _allowed_project_file(root):
+            directories = [
+                os.path.join(root, *relative.split("/"))
+                for category, relative in _PROJECT_SUBDIRS.items()
+                if category != "exports"
+            ]
+    else:
+        try:
+            import folder_paths
+            output = folder_paths.get_output_directory()
+        except Exception as error:
+            raise ValueError("ComfyUI's output folder is not available") from error
+        base = os.path.join(
+            output, "film_auteur_studio", _safe_component(node_id, "node"),
+        )
+        directories = [
+            os.path.join(base, _safe_component(category, "assets"))
+            for category in _PROJECT_SUBDIRS
+            if category != "exports"
+        ]
+    removed = 0
+    for directory in directories:
+        if not os.path.isdir(directory):
+            continue
+        try:
+            removed += sum(len(files) for _, _, files in os.walk(directory))
+            shutil.rmtree(directory)
+        except OSError as error:
+            print("[FilmAuteurStudio] could not clear %s: %s" % (directory, error))
+    return {"removed": removed}
+
+
+#: The generated asset lists a reset wipes, by scope. A reset is the editor's
+#: Reset button: it takes back the whole set so the next Generate run renders a
+#: fresh batch, and it leaves the screenplay, the timeline and the renders alone.
+_RESET_ASSET_KEYS = {
+    "references": ("character_list", "prop_list", "location_list"),
+    "storyboards": ("storyboards",),
+}
+
+#: The media folders behind each scope. A locked voice belongs to its
+#: character reference, so the voices go with the references; so do the
+#: location stills, which are written beside the location clips as an
+#: intermediate and linger after the clip exists.
+_RESET_MEDIA = {
+    "references": (
+        "character_list", "prop_list", "location_list", "character_audio",
+        "location_images",
+    ),
+    "storyboards": ("storyboards",),
+}
+
+
+def _clear_asset_folders(node_id, project_path, categories):
+    """Delete the media folders of one asset set, keeping every other folder.
+
+    Each folder is removed as a whole, not only the files the current lists
+    still name, so images from earlier runs (older names, hashes and seeds)
+    leave storage too. Exports and rendered shots are never touched.
+    """
+    import shutil
+
+    root = _clean_project_path(project_path)
+    if root:
+        if not _allowed_project_file(root):
+            # Only a folder the editor registered can have its media removed.
+            return 0
+        directories = [
+            os.path.join(
+                root,
+                *(_PROJECT_SUBDIRS.get(category)
+                  or "images/%s" % _safe_component(category, "assets")).split("/"),
+            )
+            for category in categories
+        ]
+    else:
+        try:
+            import folder_paths
+            output = folder_paths.get_output_directory()
+        except Exception as error:
+            raise ValueError("ComfyUI's output folder is not available") from error
+        base = os.path.join(
+            output, "film_auteur_studio", _safe_component(node_id, "node"),
+        )
+        directories = [
+            os.path.join(base, _safe_component(category, "assets"))
+            for category in categories
+        ]
+    removed = 0
+    for directory in directories:
+        if not os.path.isdir(directory):
+            continue
+        try:
+            removed += sum(len(files) for _, _, files in os.walk(directory))
+            shutil.rmtree(directory)
+        except OSError as error:
+            print("[FilmAuteurStudio] could not clear %s: %s" % (directory, error))
+    return removed
+
+
+def _reset_generated_assets(*, node_id, project, assets, scope):
+    """Wipe one generated asset set from the project, ComfyUI and disk."""
+    scope = str(scope or "").strip().lower()
+    keys = _RESET_ASSET_KEYS.get(scope)
+    if keys is None:
+        raise ValueError(
+            "reset takes references or storyboards, not %s"
+            % (scope or "nothing")
+        )
+    removed = _clear_asset_folders(
+        node_id, project.get("project_path") or "", _RESET_MEDIA[scope],
+    )
+    for key in keys:
+        assets[key] = []
+    if scope == "storyboards":
+        # A keyframe is also the shot's own storyboard record: with the file
+        # gone the timeline has nothing to show, and the shot's render digest
+        # no longer matches, so it renders from the fresh keyframe.
+        for shot in project.get("shots") or []:
+            if isinstance(shot, dict):
+                shot.pop("keyframe", None)
+                shot.pop("frame", None)
+    project["assets"] = assets
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# Project Manager: the project file and the project registry.
+#
+# Every project is a folder that holds ``h3_project.json``: the timeline state
+# plus a copy of every node setting, so a fresh workflow can open the project by
+# file. The server also keeps a small registry in ComfyUI's user folder, so the
+# Project Manager can list the projects this machine has created even when the
+# workflow no longer remembers them.
+
+PROJECT_FILE_NAME = "h3_project.json"
+PROJECT_FILE_KIND = "triXope_h3_project"
+_PROJECT_FILE_VERSION = 1
+_PROJECT_THUMB_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+
+
+def _project_file_path(project_path):
+    root = _clean_project_path(project_path)
+    return os.path.join(root, PROJECT_FILE_NAME) if root else ""
+
+
+def _project_registry_file():
+    """Where the Project Manager remembers the projects it created."""
+    base = ""
+    try:
+        import folder_paths
+        getter = getattr(folder_paths, "get_user_directory", None)
+        if callable(getter):
+            base = str(getter() or "")
+        else:
+            base = os.path.join(str(getattr(folder_paths, "base_path", "") or ""), "user")
+    except Exception:
+        base = ""
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".triXope")
+    return os.path.join(base, "triXope", "h3_projects.json")
+
+
+def _project_store_file():
+    """Where the Project Manager remembers the one folder projects live in."""
+    return os.path.join(os.path.dirname(_project_registry_file()), "h3_project_store.json")
+
+
+def _model_settings_file():
+    """Where the Models tab's choices live: one file for every project."""
+    return os.path.join(os.path.dirname(_project_registry_file()), "h3_model_settings.json")
+
+
+def _read_model_settings():
+    """The machine-wide model choices, or an empty record when none are saved."""
+    path = _model_settings_file()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    settings = data.get("settings") if isinstance(data, dict) else None
+    return settings if isinstance(settings, dict) else {}
+
+
+def _write_model_settings(settings):
+    """Merge the Models tab's choices into the machine-wide file."""
+    if not isinstance(settings, dict):
+        raise ValueError("settings must be an object")
+    path = _model_settings_file()
+    merged = _read_model_settings()
+    merged.update(settings)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "settings": merged}, handle, indent=2)
+        os.replace(temporary, path)
+    except OSError as error:
+        raise ValueError("cannot write the model settings file: %s" % error) from error
+    return merged
+
+
+def _default_projects_root():
+    """The projects folder used until one is chosen, beside the registry."""
+    return os.path.join(os.path.dirname(_project_registry_file()), "projects")
+
+
+def _read_projects_root():
+    """The chosen projects folder, or "" when the manager has never set one."""
+    try:
+        with open(_project_store_file(), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return _clean_project_path(data.get("root"))
+
+
+def _write_projects_root(root):
+    """Remember the single folder every project lives in."""
+    root = _clean_project_path(root)
+    if not root:
+        raise ValueError("a projects folder is required")
+    path = _project_store_file()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "root": root}, handle, indent=2)
+    except OSError as error:
+        raise ValueError("cannot save the projects folder: %s" % error) from error
+    return root
+
+
+def _projects_root():
+    """The one folder that holds every project, created when first needed."""
+    root = _read_projects_root() or _default_projects_root()
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError as error:
+        raise ValueError("cannot create the projects folder %s: %s" % (root, error)) from error
+    return root
+
+
+def _read_project_registry():
+    path = _project_registry_file()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    raw = data.get("projects") if isinstance(data, dict) else data
+    entries = []
+    seen = set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        root = _clean_project_path(item.get("path"))
+        if not root:
+            continue
+        key = os.path.normcase(os.path.realpath(root))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            created = float(item.get("created") or 0)
+        except (TypeError, ValueError):
+            created = 0.0
+        try:
+            updated = float(item.get("updated") or 0)
+        except (TypeError, ValueError):
+            updated = 0.0
+        entries.append({
+            "path": root,
+            "name": str(item.get("name") or os.path.basename(root) or "Project"),
+            "created": created,
+            "updated": updated,
+        })
+    return entries
+
+
+def _write_project_registry(entries):
+    path = _project_registry_file()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "projects": entries}, handle, indent=2)
+    except OSError as error:
+        print("[FilmAuteurStudio] could not write the project registry: %s" % error)
+
+
+def _remember_project(root, name="", created=None, updated=None):
+    """Add or refresh one project in the registry."""
+    root = _clean_project_path(root)
+    if not root:
+        return
+    key = os.path.normcase(os.path.realpath(root))
+    previous = next(
+        (entry for entry in _read_project_registry()
+         if os.path.normcase(os.path.realpath(entry["path"])) == key),
+        None,
+    )
+    now = time.time()
+    entries = [
+        entry for entry in _read_project_registry()
+        if os.path.normcase(os.path.realpath(entry["path"])) != key
+    ]
+    entries.append({
+        "path": root,
+        "name": str(name or (previous or {}).get("name") or os.path.basename(root) or "Project"),
+        "created": float(created or (previous or {}).get("created") or now),
+        "updated": float(updated or now),
+    })
+    _write_project_registry(entries)
+
+
+def _forget_project(root):
+    root = _clean_project_path(root)
+    if not root:
+        return
+    key = os.path.normcase(os.path.realpath(root))
+    entries = _read_project_registry()
+    kept = [
+        entry for entry in entries
+        if os.path.normcase(os.path.realpath(entry["path"])) != key
+    ]
+    if len(kept) != len(entries):
+        _write_project_registry(kept)
+
+
+def _looks_like_project_file(path):
+    """True for a JSON file that holds a saved triXope project."""
+    try:
+        if not path.lower().endswith(".json") or not os.path.isfile(path):
+            return False
+        if os.path.getsize(path) > 64 * 1024 * 1024:
+            return False
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if isinstance(data.get("project"), dict):
+        return True
+    return isinstance(data.get("shots"), list)
+
+
+def _read_project_payload(path):
+    """Read a project file, or the ``h3_project.json`` inside a project folder."""
+    target = _clean_project_path(path)
+    if target and os.path.isdir(target):
+        target = os.path.join(target, PROJECT_FILE_NAME)
+    if not target or not os.path.isfile(target):
+        raise ValueError("no project file at %s" % (target or path))
+    if os.path.getsize(target) > 64 * 1024 * 1024:
+        raise ValueError("project file is too large to be a triXope project")
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise ValueError("cannot read the project file: %s" % error) from error
+    if not isinstance(data, dict):
+        raise ValueError("this file does not contain a triXope project")
+    project = data.get("project")
+    if not isinstance(project, dict):
+        # A file holding only the timeline (an exported project_json) still opens.
+        project = data if isinstance(data.get("shots"), list) else None
+    if not isinstance(project, dict):
+        raise ValueError("this file does not contain a triXope project")
+    root = os.path.dirname(target)
+    project = _rebase_project_paths(project, root)
+    project = dict(project)
+    project["project_path"] = root
+    name = str(
+        data.get("name") or project.get("name")
+        or os.path.basename(root) or "Project"
+    )
+    project["name"] = name
+    settings = data.get("settings")
+    _register_project_root(root)
+    return {
+        "path": root,
+        "file": target,
+        "name": name,
+        "project": project,
+        "settings": settings if isinstance(settings, dict) else {},
+    }
+
+
+def _write_record_plans_a_film(written):
+    """True when a completed write carries the shot list a timeline is planned from.
+
+    The writer returns every output blank when its text model produced nothing:
+    no screenplay, no shot list, no cast, no props and no locations. That record
+    cannot plan a film, and taking it would replace the timeline with a single
+    default shot and empty the reference lists, so it never becomes the
+    project's own record.
+    """
+    if not isinstance(written, dict):
+        return False
+    return bool(str(written.get("shot_list") or "").strip())
+
+
+def _has_written_record(project):
+    """True when a project carries the writer's locked screenplay and lists."""
+    write = project.get("write") if isinstance(project, dict) else None
+    if not isinstance(write, dict) or not write:
+        return False
+    if (str(write.get("script") or "").strip()
+            or str(write.get("shot_list") or "").strip()):
+        return True
+    lists = write.get("lists")
+    return isinstance(lists, dict) and any(
+        str(value or "").strip() for value in lists.values()
+    )
+
+
+def _saved_project_payload(path, cache):
+    """The project file's payload, read at most once per run.
+
+    ``cache`` belongs to the run, so a run that repairs both its write record
+    and its assets parses the file once, and a run that needs neither never
+    opens it. A file that cannot be read is remembered as None, so a run does
+    not try again for the same file.
+    """
+    if not path:
+        return None
+    if path in cache:
+        return cache[path]
+    try:
+        payload = _read_project_payload(path)
+    except (OSError, ValueError):
+        payload = None
+    cache[path] = payload
+    return payload
+
+
+def _needs_saved_assets(project, values, assets):
+    """True when the project file could still repair something this run uses.
+
+    The file only supplies what the queued copy lacks: a reference or keyframe
+    the inputs ask for that the copy has no entry for, or the finished state of
+    a clip the copy does not report as rendered. A copy that already carries
+    every one of them has nothing to adopt, so its run never reads the file.
+    """
+    if not isinstance(project, dict) or not isinstance(assets, dict):
+        return True
+    wanted = {
+        key: [entry["name"] for entry in _list_entries(values.get(key))]
+        for key in ("character_list", "prop_list", "location_list")
+    }
+    for key, identities in wanted.items():
+        have = {
+            str(asset.get("name") or "")
+            for asset in (assets.get(key) or [])
+            if isinstance(asset, dict)
+        }
+        if any(identity and identity not in have for identity in identities):
+            return True
+    have_frames = {
+        str(asset.get("shot_id") or "")
+        for asset in (assets.get("storyboards") or [])
+        if isinstance(asset, dict)
+    }
+    for shot in project.get("shots") or []:
+        if not isinstance(shot, dict):
+            continue
+        if str(shot.get("id") or "") not in have_frames:
+            return True
+        if shot.get("status") != "rendered":
+            return True
+    return False
+
+
+def _write_record_lacks_lists(write):
+    """True when a write record is missing one of the three reference lists.
+
+    Only a missing list is repairable: a record that carries an empty text for a
+    list has already said that list names nothing, and another record's entries
+    would contradict it.
+    """
+    lists = write.get("lists") if isinstance(write, dict) else None
+    if not isinstance(lists, dict):
+        return True
+    return any(
+        lists.get(key) is None
+        for key in ("character_list", "prop_list", "location_list")
+    )
+
+
+def _restore_written_record(state, payloads=None):
+    """Put the project file's locked write record on a workflow copy that lost it.
+
+    The project file in the project folder is written after every change, so it
+    holds the screenplay and the writer's reference lists even when the project
+    JSON travelling with the workflow no longer does. Every run adopts that
+    record back before planning, and publishes it to the editor with the project.
+    A copy that kept its record but lost some of its lists takes those lists
+    from the file, so the reference bins and Generate references always read
+    the lists the project locked.
+    """
+    if not isinstance(state, dict):
+        return state
+    complete = _has_written_record(state)
+    # The file is the durable copy, not a second source of truth: a copy that
+    # already carries every list has nothing to repair, so its run never reads
+    # or parses the file.
+    if complete and not _write_record_lacks_lists(state.get("write")):
+        return state
+    path = _clean_project_path(state.get("project_path"))
+    if not path:
+        return state
+    payload = _saved_project_payload(
+        path, payloads if isinstance(payloads, dict) else {},
+    )
+    if not isinstance(payload, dict):
+        return state
+    saved = payload.get("project")
+    if not isinstance(saved, dict) or not _has_written_record(saved):
+        return state
+    if not complete:
+        state["write"] = saved["write"]
+        return state
+    # The copy has a record, and it can still be missing the lists: a record
+    # saved before they were part of it, or one a merge dropped them from. The
+    # file's record is the durable one, so its lists fill that gap and the
+    # reference cards and generation stop asking for a screenwriter list the
+    # project already holds.
+    write = state["write"]
+    write["lists"] = _fill_missing_lists(
+        write.get("lists"), (saved.get("write") or {}).get("lists"),
+    )
+    return state
+
+
+def _write_project_file(root, project, settings=None, name=""):
+    """Write the project file at the root of the chosen project folder."""
+    target_root = _project_root(root)
+    target = os.path.join(target_root, PROJECT_FILE_NAME)
+    previous = {}
+    if os.path.isfile(target):
+        try:
+            with open(target, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            previous = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            previous = {}
+    record = dict(project) if isinstance(project, dict) else {}
+    previous_project = (
+        previous.get("project") if isinstance(previous.get("project"), dict) else {}
+    )
+    # A project JSON that arrives without its locked write record must not erase
+    # the one the file already holds: a workflow copy can open without it, and
+    # the file is the durable copy of the screenplay and its reference lists.
+    if (record.get("shots") and not _has_written_record(record)
+            and _has_written_record(previous_project)):
+        record["write"] = previous_project["write"]
+    label = str(
+        name or record.get("name") or os.path.basename(target_root) or "Project"
+    ).strip() or "Project"
+    now = time.time()
+    record["name"] = label
+    record["project_path"] = target_root
+    record["updated"] = now
+    # Switching a character back to "No voice ref" only reaches the server as a
+    # project save, so the locked clip is dropped here: the WAV leaves the disk
+    # and the record stops naming it.
+    _register_project_root(target_root)
+    try:
+        _discard_unused_voices(record.get("assets"))
+    except Exception as error:
+        print("[FilmAuteurStudio] could not prune unused voices: %s" % error)
+    payload = {
+        "kind": PROJECT_FILE_KIND,
+        "version": _PROJECT_FILE_VERSION,
+        "name": label,
+        "created": float(previous.get("created") or now),
+        "updated": now,
+        "settings": settings if isinstance(settings, dict) else {},
+        "project": record,
+    }
+    temporary = target + ".tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+        os.replace(temporary, target)
+    except OSError as error:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise ValueError("cannot write the project file: %s" % error) from error
+    _remember_project(target_root, label, created=payload["created"], updated=now)
+    return payload
+
+
+def _project_thumbnail(root, project):
+    """First still in the project that can stand in for it in the manager."""
+    candidates = []
+    shots = project.get("shots")
+    for shot in shots if isinstance(shots, list) else []:
+        if isinstance(shot, dict):
+            candidates.extend(shot.get(field) for field in ("thumb", "keyframe", "frame"))
+    assets = project.get("assets") if isinstance(project.get("assets"), dict) else {}
+    for key in ("storyboards", "character_list", "prop_list", "location_list"):
+        generated = assets.get(key)
+        for asset in generated if isinstance(generated, list) else []:
+            if isinstance(asset, dict):
+                candidates.append(asset.get("file"))
+    # Last resort: any still already written under images/.
+    images = os.path.join(root, "images")
+    if os.path.isdir(images):
+        for directory, _subdirs, files in os.walk(images):
+            stills = [
+                name for name in sorted(files)
+                if name.lower().endswith(_PROJECT_THUMB_EXTENSIONS)
+            ]
+            if stills:
+                candidates.append(os.path.join(directory, stills[0]))
+                break
+    for candidate in candidates:
+        path = _asset_path({"file": candidate}) if candidate else ""
+        if not path or not os.path.isfile(path):
+            continue
+        if os.path.splitext(path)[1].lower() not in _PROJECT_THUMB_EXTENSIONS:
+            continue
+        if _allowed_project_file(path):
+            return _versioned_asset_url(_project_asset_url(path), path)
+    return ""
+
+
+def _project_summary(root, fallback_name=""):
+    """One Project Manager card: name, counters and a thumbnail."""
+    target = os.path.join(root, PROJECT_FILE_NAME)
+    summary = {
+        "path": root,
+        "file": target,
+        "name": str(fallback_name or os.path.basename(root) or "Project"),
+        "exists": os.path.isfile(target),
+        "shots": 0,
+        "duration": 0.0,
+        "created": 0.0,
+        "updated": os.path.getmtime(root) if os.path.isdir(root) else 0.0,
+        "thumbnail": "",
+    }
+    if not summary["exists"]:
+        return summary
+    _register_project_root(root)
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return summary
+    if not isinstance(data, dict):
+        return summary
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    project = _rebase_project_paths(project, root)
+    shots = project.get("shots") if isinstance(project.get("shots"), list) else []
+    duration = project.get("duration")
+    created = data.get("created")
+    updated = data.get("updated")
+    summary.update({
+        "name": str(data.get("name") or project.get("name") or summary["name"]),
+        "shots": len(shots),
+        "duration": float(duration) if isinstance(duration, (int, float)) else 0.0,
+        "created": float(created) if isinstance(created, (int, float)) else 0.0,
+        "updated": float(updated) if isinstance(updated, (int, float)) else summary["updated"],
+    })
+    try:
+        summary["thumbnail"] = _project_thumbnail(root, project)
+    except Exception as error:
+        print("[FilmAuteurStudio] could not build a project thumbnail: %s" % error)
+    return summary
+
+
+def _list_projects():
+    """Every project the registry knows, newest first, missing ones last."""
+    projects = []
+    seen = set()
+    for entry in _read_project_registry():
+        root = entry["path"]
+        key = os.path.normcase(os.path.realpath(root))
+        if key in seen:
+            continue
+        seen.add(key)
+        summary = _project_summary(root, entry.get("name"))
+        summary["name"] = str(entry.get("name") or summary["name"])
+        summary["created"] = entry.get("created") or summary["created"]
+        projects.append(summary)
+    projects.sort(key=lambda item: (
+        item.get("exists") is not True,
+        -float(item.get("updated") or 0),
+    ))
+    return projects
+
+
+def _create_h3_project(name):
+    """Create a project folder named for the project, in the projects folder."""
+    folder = _validated_folder_name(name)
+    parent = _projects_root()
+    target = os.path.abspath(os.path.join(parent, folder))
+    if os.path.normcase(os.path.dirname(target)) != os.path.normcase(os.path.abspath(parent)):
+        raise ValueError("the project name cannot contain a path")
+    if os.path.exists(target):
+        if os.path.isfile(os.path.join(target, PROJECT_FILE_NAME)):
+            raise ValueError("a project named %s already exists in that folder" % folder)
+        raise ValueError("a folder named %s already exists in that folder" % folder)
+    try:
+        os.makedirs(target, exist_ok=False)
+    except FileExistsError as error:
+        raise ValueError("a folder with that name already exists") from error
+    except OSError as error:
+        raise ValueError("cannot create the project folder: %s" % error) from error
+    for relative in _PROJECT_SUBDIRS.values():
+        os.makedirs(os.path.join(target, *relative.split("/")), exist_ok=True)
+    now = time.time()
+    project = {
+        "version": 1,
+        "name": folder,
+        "project_path": target,
+        "fps": 24,
+        "shots": [],
+        "order": [],
+        "assets": {},
+        "duration": 0,
+        "playhead": 0,
+        "zoom": 48,
+        "selected": None,
+        "updated": now,
+    }
+    payload = _write_project_file(target, project, {}, folder)
+    return {
+        "path": target,
+        "file": os.path.join(target, PROJECT_FILE_NAME),
+        "name": folder,
+        "project": payload["project"],
+        "settings": {},
+    }
+
+
+def _known_project_folders():
+    """Every project folder the manager owns: the registry plus the projects folder."""
+    folders = []
+    seen = set()
+
+    def add(root, name=""):
+        root = _clean_project_path(root)
+        if not root:
+            return
+        key = os.path.normcase(os.path.realpath(root))
+        if key in seen:
+            return
+        seen.add(key)
+        folders.append({
+            "path": root,
+            "name": str(name or os.path.basename(root) or "Project"),
+        })
+
+    for entry in _read_project_registry():
+        add(entry.get("path"), entry.get("name"))
+    current = _read_projects_root() or _default_projects_root()
+    try:
+        with os.scandir(current) as listing:
+            for entry in listing:
+                try:
+                    if (entry.is_dir(follow_symlinks=False)
+                            and os.path.isfile(os.path.join(entry.path, PROJECT_FILE_NAME))):
+                        add(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return folders
+
+
+def _rebase_project_strings(value, old_root, new_root):
+    """Rewrite the paths inside a project that name its previous folder.
+
+    A project file stores absolute asset paths and the file URLs built from
+    them, so moving its folder has to carry those across too. The URL form is
+    percent-encoded, which is why the encoded root is rewritten as well.
+    """
+    variants = []
+    olds = set()
+    for old, new, boundary in (
+        (old_root, new_root, r"(?=$|[/\\])"),
+        (old_root.replace(os.sep, "/"), new_root.replace(os.sep, "/"), r"(?=$|/)"),
+        (quote(old_root, safe=""), quote(new_root, safe=""), r"(?=$|%2[fF]|%5[cC])"),
+    ):
+        if old and new and old != new and old not in olds:
+            olds.add(old)
+            variants.append((old, new, boundary))
+
+    def rebase(item):
+        if isinstance(item, str):
+            for old, new, boundary in variants:
+                item = re.sub(re.escape(old) + boundary, lambda _match: new, item)
+            return item
+        if isinstance(item, list):
+            return [rebase(entry) for entry in item]
+        if isinstance(item, dict):
+            return {key: rebase(entry) for key, entry in item.items()}
+        return item
+
+    return rebase(value)
+
+
+def _rebase_project_paths(project, root):
+    """Point a project's stored paths at the folder it lives in now.
+
+    Only a folder that no longer exists is rewritten: a project file copied
+    somewhere else keeps naming the folder its assets still live in.
+    """
+    if not isinstance(project, dict):
+        return project
+    previous = _clean_project_path(project.get("project_path"))
+    root = _clean_project_path(root)
+    if not previous or not root:
+        return project
+    if os.path.normcase(previous) == os.path.normcase(root):
+        return project
+    if os.path.isdir(previous):
+        return project
+    return _rebase_project_strings(project, previous, root)
+
+
+def _rewrite_moved_project_file(root, old_root):
+    """Rewrite a moved project file's stored paths, now that it has moved.
+
+    The move is what makes the old folder disappear, so this is the one point
+    where every absolute path in the file is known to be stale.
+    """
+    target = os.path.join(root, PROJECT_FILE_NAME)
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    rebased = _rebase_project_strings(data, old_root, root)
+    if not isinstance(rebased, dict) or rebased == data:
+        return
+    temporary = target + ".tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(rebased, handle, indent=2)
+        os.replace(temporary, target)
+    except OSError as error:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        print("[FilmAuteurStudio] could not rewrite the moved project %s: %s" % (target, error))
+
+
+def _move_projects_root(new_root):
+    """Move every project folder into a new projects folder and remember it there."""
+    import shutil
+
+    target = _clean_project_path(new_root)
+    if not target:
+        raise ValueError("a projects folder is required")
+    previous = _read_projects_root() or _default_projects_root()
+    if os.path.normcase(os.path.realpath(target)) == os.path.normcase(os.path.realpath(previous)):
+        _write_projects_root(target)
+        return {
+            "root": target,
+            "previous": previous,
+            "moved": [],
+            "projects": _list_projects(),
+        }
+    target_real = os.path.normcase(os.path.realpath(target))
+    folders = [
+        entry for entry in _known_project_folders()
+        if os.path.isdir(entry["path"])
+    ]
+    # Checked before the folder is created, so a refused move leaves no trace.
+    for entry in folders:
+        source_real = os.path.normcase(os.path.realpath(entry["path"]))
+        if target_real == source_real or target_real.startswith(source_real + os.sep):
+            raise ValueError("the projects folder cannot be inside a project")
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as error:
+        raise ValueError("cannot create the new projects folder: %s" % error) from error
+    if not os.path.isdir(target):
+        raise ValueError("the projects folder is not a folder: %s" % target)
+    if not os.access(target, os.W_OK):
+        raise ValueError("the projects folder is not writable: %s" % target)
+    plan = []
+    planned = set()
+    for entry in folders:
+        source = entry["path"]
+        source_real = os.path.normcase(os.path.realpath(source))
+        if os.path.normcase(os.path.realpath(os.path.dirname(source))) == target_real:
+            # This project already lives in the new folder.
+            continue
+        destination = os.path.join(target, entry["name"])
+        key = os.path.normcase(os.path.realpath(destination))
+        if key in planned:
+            raise ValueError("two projects would share the folder %s" % destination)
+        planned.add(key)
+        if os.path.exists(destination):
+            raise ValueError("%s already exists in the new projects folder" % destination)
+        plan.append((source, destination))
+    done = []
+    try:
+        for source, destination in plan:
+            shutil.move(source, destination)
+            _PROJECT_ROOTS.discard(os.path.normcase(os.path.realpath(source)))
+            _rewrite_moved_project_file(destination, source)
+            done.append((source, destination))
+    except (OSError, shutil.Error) as error:
+        for source, destination in reversed(done):
+            try:
+                shutil.move(destination, source)
+                _register_project_root(source)
+            except (OSError, shutil.Error):
+                continue
+        raise ValueError("cannot move the projects: %s" % error) from error
+    moved = {
+        os.path.normcase(os.path.realpath(source)): destination
+        for source, destination in plan
+    }
+    entries = []
+    seen = set()
+    for entry in _read_project_registry():
+        source = _clean_project_path(entry.get("path"))
+        destination = moved.get(os.path.normcase(os.path.realpath(source))) if source else None
+        entry = dict(entry, path=destination) if destination else entry
+        key = os.path.normcase(os.path.realpath(entry["path"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(entry)
+    for _source, destination in plan:
+        key = os.path.normcase(os.path.realpath(destination))
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append({
+            "path": destination,
+            "name": os.path.basename(destination),
+            "created": 0.0,
+            "updated": 0.0,
+        })
+    _write_project_registry(entries)
+    _write_projects_root(target)
+    for _source, destination in plan:
+        _register_project_root(destination)
+    return {
+        "root": target,
+        "previous": previous,
+        "moved": [{"from": source, "to": destination} for source, destination in plan],
+        "projects": _list_projects(),
+    }
+
+
+def _delete_h3_project(path):
+    """Delete a project folder, everything it created, and its registry entry."""
+    import shutil
+
+    root = _clean_project_path(path)
+    if not root:
+        raise ValueError("a project path is required")
+    if not os.path.isdir(root):
+        _forget_project(root)
+        return {"deleted": False, "removed": 0, "path": root}
+    if not os.path.isfile(os.path.join(root, PROJECT_FILE_NAME)):
+        raise ValueError(
+            "this folder is not a triXope project; %s is missing" % PROJECT_FILE_NAME
+        )
+    home = os.path.expanduser("~")
+    forbidden = {os.path.normcase(os.path.realpath(os.sep))}
+    if home:
+        forbidden.add(os.path.normcase(os.path.realpath(home)))
+    if os.path.normcase(os.path.realpath(root)) in forbidden:
+        raise ValueError("refusing to delete %s" % root)
+    removed = sum(len(files) for _directory, _subdirs, files in os.walk(root))
+    try:
+        shutil.rmtree(root)
+    except OSError as error:
+        raise ValueError("cannot delete the project folder: %s" % error) from error
+    _PROJECT_ROOTS.discard(os.path.normcase(os.path.realpath(root)))
+    _forget_project(root)
+    return {"deleted": True, "removed": removed, "path": root}
+
+
+def _register_routes():
+    global _ROUTES_REGISTERED
+    if _ROUTES_REGISTERED:
+        return
+    from aiohttp import web
+    from server import PromptServer
+
+    existing = {getattr(route, "path", None) for route in PromptServer.instance.routes}
+
+    if "/film_auteur_studio/browse" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/browse")
+        async def browse_project_folder(request: web.Request) -> web.Response:
+            try:
+                payload = _browse_directory(
+                    request.query.get("path", ""),
+                    project_files=request.query.get("files") == "project",
+                )
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/create_folder" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/create_folder")
+        async def create_project_folder(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "folder request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "folder request must be an object"}, status=400)
+            try:
+                payload = _create_project_folder(body.get("path"), body.get("name"))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/register_project" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/register_project")
+        async def register_project_folder(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "registration must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "registration must be an object"}, status=400)
+            root = _clean_project_path(body.get("path"))
+            if not root or not os.path.isdir(root):
+                return web.json_response({"error": "project folder does not exist"}, status=400)
+            node_id = str(body.get("node_id") or "")
+            workflow_id = str(body.get("workflow_id") or "")
+            wired = body.get("wired")
+            # A node id only means something inside a workflow, so a report
+            # without the workflow's id is not stored: _remember_reference_
+            # wiring refuses to key it. The folder below is registered and its
+            # cards republished either way, because that is what this node's
+            # previews and file access need before it is first queued.
+            if isinstance(wired, list):
+                _remember_reference_wiring(node_id, wired, root, workflow_id)
+            _register_project_root(root)
+            if node_id:
+                # Open the project's cards now, so nothing has to wait for a queue
+                # to learn which reference inputs are wired.
+                try:
+                    project = _read_project_payload(root).get("project") or {}
+                    assets = project.get("assets") if isinstance(project.get("assets"), dict) else {}
+                    _publish_references(
+                        node_id, _recorded_reference_lists(project), assets=assets,
+                        keyframes=assets.get("storyboards") or [],
+                        project_root=root,
+                        workflow_id=workflow_id,
+                        # The last queue belongs to whichever workflow ran
+                        # before, so its links say nothing about this one
+                        # and are not read here.
+                    )
+                except Exception as error:
+                    print("[FilmAuteurStudio] could not publish the project's references: %s" % error)
+            return web.json_response({"path": root, "registered": True})
+
+    if "/film_auteur_studio/clear_project" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/clear_project")
+        async def clear_project_media(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "clear request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "clear request must be an object"}, status=400)
+            try:
+                payload = _clear_project_media(
+                    body.get("node_id"), body.get("project_path"),
+                )
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/model_settings" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/model_settings")
+        async def read_model_settings(request: web.Request) -> web.Response:
+            return web.json_response(
+                {"settings": _read_model_settings()},
+                headers={"Cache-Control": "no-store"},
+            )
+
+        @PromptServer.instance.routes.post("/film_auteur_studio/model_settings")
+        async def write_model_settings(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "settings request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "settings request must be an object"}, status=400)
+            try:
+                settings = _write_model_settings(body.get("settings"))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(
+                {"settings": settings}, headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/projects" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/projects")
+        async def list_projects(request: web.Request) -> web.Response:
+            return web.json_response(
+                {"projects": _list_projects()},
+                headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/projects/store" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/projects/store")
+        async def read_projects_store(request: web.Request) -> web.Response:
+            try:
+                root = _projects_root()
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response({"root": root}, headers={"Cache-Control": "no-store"})
+
+        @PromptServer.instance.routes.post("/film_auteur_studio/projects/store")
+        async def change_projects_store(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "projects folder request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "projects folder request must be an object"}, status=400)
+            try:
+                payload = _move_projects_root(body.get("root"))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/projects/create" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/projects/create")
+        async def create_project(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "project request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "project request must be an object"}, status=400)
+            try:
+                payload = _create_h3_project(body.get("name"))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/projects/load" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/projects/load")
+        async def load_project(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "project request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "project request must be an object"}, status=400)
+            try:
+                payload = _read_project_payload(body.get("path"))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/projects/prompts" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/projects/prompts")
+        async def project_prompts(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response(
+                    {"error": "prompt request must be JSON"}, status=400,
+                )
+            try:
+                payload = _planned_prompt_payload(body)
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            except RuntimeError as error:
+                return web.json_response({"error": str(error)}, status=500)
+            return web.json_response(
+                payload, headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/projects/save" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/projects/save")
+        async def save_project(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "project request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "project request must be an object"}, status=400)
+            try:
+                reply = _save_project_with_prompts(body)
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            except RuntimeError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(
+                reply, headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/projects/delete" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/projects/delete")
+        async def delete_project(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "project request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "project request must be an object"}, status=400)
+            try:
+                payload = _delete_h3_project(body.get("path"))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/migrate_asset_names" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/migrate_asset_names")
+        async def migrate_asset_names(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "migration request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "migration request must be an object"}, status=400)
+            project = body.get("project")
+            names = body.get("names")
+            if not isinstance(project, dict) or not isinstance(names, dict):
+                return web.json_response({"error": "project and names are required"}, status=400)
+            _migrate_project_asset_names(project, names)
+            return web.json_response(project, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/file" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/file")
+        async def serve_project_file(request: web.Request) -> web.StreamResponse:
+            path = _allowed_project_file(request.query.get("path", ""))
+            if not path or not os.path.isfile(path):
+                return web.json_response(
+                    {"error": "project file is not available"},
+                    status=404, headers={"Cache-Control": "no-store"},
+                )
+            content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            headers = {"Cache-Control": "no-store", "Content-Type": content_type}
+            if request.query.get("download"):
+                headers["Content-Disposition"] = 'attachment; filename="%s"' % os.path.basename(path)
+            return web.FileResponse(path, headers=headers)
+
+    _ROUTES_REGISTERED = True
+
+
+def _register_routes_if_server_available():
+    try:
+        from server import PromptServer
+    except ImportError:
+        return
+    if getattr(PromptServer, "instance", None) is not None:
+        _register_routes()
+
+
+_register_routes_if_server_available()
+
+
+# ---------------------------------------------------------------------------
+# Models, LoRAs and the Write tab.
+#
+# The Universal Loader is no longer wired into this node: the Models tab names
+# the files and these helpers load them once per configuration, then build the
+# four routed variants the pipeline uses.
+# ---------------------------------------------------------------------------
+
+_MODEL_CACHE: dict[str, dict] = {}
+
+
+def _lora_path(name):
+    try:
+        import folder_paths
+        return folder_paths.get_full_path("loras", str(name)) or ""
+    except Exception:
+        return ""
+
+
+def _lora_rows(raw):
+    """Read the video/image LoRA list: a JSON list of {name, strength} rows."""
+    try:
+        rows = json.loads(str(raw or "[]"))
+    except (TypeError, ValueError):
+        rows = []
+    if not isinstance(rows, list):
+        return []
+    cleaned = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "").strip()
+        if not name or name == "none":
+            continue
+        try:
+            strength = float(row.get("strength", 1.0))
+        except (TypeError, ValueError):
+            strength = 1.0
+        cleaned.append((name, strength))
+    return cleaned
+
+
+def _apply_lora_stack(model, rows):
+    """Apply (name, strength) pairs in order; a missing file is reported once."""
+    if model is None or not rows:
+        return model
+    try:
+        import comfy.sd
+        import comfy.utils
+    except Exception as error:
+        print("[FilmAuteurStudio] LoRA loading is unavailable: %s" % error)
+        return model
+    for name, strength in rows:
+        path = _lora_path(name)
+        if not path:
+            print("[FilmAuteurStudio] LoRA not found, skipped: %s" % name)
+            continue
+        try:
+            lora = comfy.utils.load_torch_file(path, safe_load=True)
+            patched, _ = comfy.sd.load_lora_for_models(
+                model, None, lora, float(strength), 0.0,
+            )
+            if patched is not None:
+                model = patched
+        except Exception as error:
+            print("[FilmAuteurStudio] could not apply LoRA %s: %s" % (name, error))
+    return model
+
+
+def _studio_model_key(settings):
+    return json.dumps({
+        name: settings.get(name)
+        for name in (
+            "video_model", "image_model_file", "h3_clip", "video_vae_file",
+            "image_vae_file", "audio_vae_file", "weight_dtype",
+            "distribution_mode", "manual_unet_device", "manual_clip_device",
+            "manual_vae_device", "model_attention_backend", "turbo_lora",
+            "turbo_lora_strength", "upscale_lora", "upscale_lora_strength",
+            "location_lora", "location_lora_strength", "video_loras_json",
+            "image_loras_json",
+        )
+    }, sort_keys=True)
+
+
+def _resolve_studio_models(settings):
+    """Load the Models tab's files and return the routed model variants."""
+    cache_key = _studio_model_key(settings)
+    cached = _MODEL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    video_model = str(settings.get("video_model") or "none").strip()
+    if video_model in ("", "none"):
+        raise RuntimeError(
+            "[FilmAuteurStudio] choose a video model in the Models tab before queueing"
+        )
+    from .nodes_loaders import TriXopeUniversalLoaderMultiGPU
+
+    loader = TriXopeUniversalLoaderMultiGPU()
+    model, image_model, clip, video_vae, image_vae, audio_vae = loader.load_all(
+        unet_name=video_model,
+        image_unet_name=str(settings.get("image_model_file") or "none"),
+        clip_name1=str(settings.get("h3_clip") or "none"),
+        clip_name2="none",
+        vae_name=str(settings.get("video_vae_file") or "none"),
+        image_vae_name=str(settings.get("image_vae_file") or "none"),
+        audio_vae_name=str(settings.get("audio_vae_file") or "none"),
+        model_type="minimax",
+        distribution_mode=str(settings.get("distribution_mode")
+                             or "Auto: UNet GPU0 / Encoders GPU1"),
+        weight_dtype=str(settings.get("weight_dtype") or "default"),
+        manual_unet_device=str(settings.get("manual_unet_device")
+                               or _default_device_name()),
+        manual_clip_device=str(settings.get("manual_clip_device")
+                               or _default_device_name(secondary=True)),
+        manual_vae_device=str(settings.get("manual_vae_device")
+                              or _default_device_name(secondary=True)),
+        model_attention_backend=str(settings.get("model_attention_backend")
+                                    or "ComfyUI default"),
+    )
+    if clip is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] choose an H3 CLIP in the Models tab before queueing"
+        )
+    if video_vae is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] choose a video VAE in the Models tab before queueing"
+        )
+    if audio_vae is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] choose an audio VAE in the Models tab before queueing"
+        )
+
+    turbo = str(settings.get("turbo_lora") or "none")
+    base_rows = []
+    if turbo not in ("", "none"):
+        base_rows.append((turbo, float(settings.get("turbo_lora_strength", 1.0) or 1.0)))
+    base_rows.extend(_lora_rows(settings.get("video_loras_json")))
+
+    shot_model = _apply_lora_stack(model, base_rows)
+    # A location reference video is the 360 look, not the shot's look: the
+    # speed/turbo LoRA and the 360 LoRA only, with every look LoRA in between
+    # deliberately left out.
+    location_rows = list(base_rows[:1])
+    location_lora = str(settings.get("location_lora") or "none")
+    if location_lora not in ("", "none"):
+        location_rows.append(
+            (location_lora, float(settings.get("location_lora_strength", 1.0) or 1.0))
+        )
+    location_model = _apply_lora_stack(model, location_rows)
+    # The upscale pass keeps the film's look and adds its own resizer LoRA.
+    upscale_rows = []
+    upscale_lora = str(settings.get("upscale_lora") or "none")
+    if upscale_lora not in ("", "none"):
+        upscale_rows.append(
+            (upscale_lora, float(settings.get("upscale_lora_strength", 1.0) or 1.0))
+        )
+    upscale_model = _apply_lora_stack(shot_model, upscale_rows)
+    image_rows = _lora_rows(settings.get("image_loras_json"))
+    if image_rows:
+        image_model = _apply_lora_stack(image_model, image_rows)
+
+    result = {
+        "model": shot_model,
+        "image_model": image_model,
+        "upscale_model": upscale_model,
+        "location_model": location_model,
+        "clip": clip,
+        "video_vae": video_vae,
+        "image_vae": image_vae,
+        "audio_vae": audio_vae,
+    }
+    _MODEL_CACHE.clear()
+    _MODEL_CACHE[cache_key] = result
+    print(
+        "[FilmAuteurStudio] models loaded: %s%s, %d video LoRA(s), 360 %s, upscale %s"
+        % (
+            video_model,
+            "" if str(settings.get("image_model_file") or "none") == "none"
+            else " + " + str(settings.get("image_model_file")),
+            len(base_rows), location_lora, upscale_lora,
+        )
+    )
+    return result
+
+
+def _run_write_stage(settings, *, script_override="", audio_override=None):
+    """Run the H3 Screenwriter's pipeline inside this node.
+
+    The Screenwriter node's own editor controls are widget values here, so the
+    same Python planning stages, prompts and caches are used unchanged. Only the
+    model picker moved to the Models tab (text_clip).
+    """
+    try:
+        from .nodes_writing import ScreenplayFormatterNode, _story_brief
+    except Exception as error:
+        raise RuntimeError(
+            "[FilmAuteurStudio] the screenwriter is unavailable: %s" % error
+        )
+    # The formatter routes every LLM prompt through this thread-local, and only
+    # its own process_screenplay sets it. Calling _process_screenplay directly
+    # (as this node does) has to set it too, or the prompts fall through to
+    # Ollama with no URL and fail with "unknown url type: '/api/generate'".
+    try:
+        from .nodes_writing import _SCREENPLAY_RUN
+    except Exception:
+        _SCREENPLAY_RUN = None
+    text_model = str(settings.get("text_clip") or "").strip()
+    if not text_model or text_model == "none":
+        raise RuntimeError(
+            "[FilmAuteurStudio] choose a text model in the Models tab "
+            "(Qwen3.8 27B or Gemma 4 12B)"
+        )
+    writer = ScreenplayFormatterNode()
+    clip = writer._resolve_local_llm(text_model)
+    if clip is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] %s is not a local text model" % text_model
+        )
+    source = str(settings.get("script_override_mode") or "off").strip().lower()
+    if source not in ("text", "audio"):
+        source = "off"
+    override_text = str(
+        script_override or settings.get("script_override_text") or ""
+    ).strip()
+    if source == "audio" and audio_override is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] script source is audio but audio_override is not connected"
+        )
+    raw_script = str(settings.get("write_raw_script") or "")
+    print(
+        "[FilmAuteurStudio] writing the screenplay with %s (source: %s)"
+        % (text_model, source)
+    )
+    output_format = str(settings.get("write_output_format") or "Standard Plain Text")
+    previous_clip = getattr(_SCREENPLAY_RUN, "clip", None) if _SCREENPLAY_RUN else None
+    if _SCREENPLAY_RUN is not None:
+        _SCREENPLAY_RUN.clip = clip
+    try:
+        result = writer._process_screenplay(
+            auto_capitalize_headers=bool(settings.get("write_auto_capitalize", True)),
+            output_format=output_format,
+            default_aspect_ratio=str(settings.get("write_aspect_ratio") or "16:9"),
+            use_ollama_ai=False,
+            ollama_model=text_model,
+            ollama_url="",
+            script_override_mode=source,
+            trigger_words=str(settings.get("write_trigger_words") or ""),
+            raw_script=raw_script,
+            characters_json=str(settings.get("write_characters_json") or "[]"),
+            locations_json=str(settings.get("write_locations_json") or "[]"),
+            # Every Write/Process Screenplay writes; the completed result is then
+        # locked into the project and reused by the timeline from there.
+        lock_last_generation=False,
+                script_override_text=override_text if source == "text" else "",
+            props_json=str(settings.get("write_props_json") or "[]"),
+            script_override_audio=audio_override if source == "audio" else None,
+            style_preset=str(settings.get("write_style_preset") or "Custom"),
+            custom_style=str(settings.get("write_custom_style") or ""),
+            clip=clip,
+            story_brief=_story_brief(
+                str(settings.get("write_story_genre") or ""),
+                str(settings.get("write_story_structure") or ""),
+                str(settings.get("write_story_flow") or ""),
+                str(settings.get("write_story_period") or ""),
+                str(settings.get("write_story_premise") or ""),
+            ),
+            target_minutes=int(settings.get("write_story_duration") or 1),
+        )
+    finally:
+        if _SCREENPLAY_RUN is not None:
+            if previous_clip is None:
+                try:
+                    del _SCREENPLAY_RUN.clip
+                except AttributeError:
+                    pass
+            else:
+                _SCREENPLAY_RUN.clip = previous_clip
+    outputs = result.get("result") if isinstance(result, dict) else None
+    if not isinstance(outputs, tuple) or len(outputs) < 11:
+        raise RuntimeError("[FilmAuteurStudio] the writer returned no screenplay")
+    (script, shot_list, story_beats, story_length, shot_count, shot_lengths,
+     characters, props, locations, palette, asset_list) = outputs[:11]
+    stored = ""
+    try:
+        stored = str((result.get("ui") or {}).get("stored_generation", [""])[0] or "")
+    except (AttributeError, IndexError, TypeError):
+        stored = ""
+    written = {
+        "script": str(script or ""),
+        "shot_list": str(shot_list or ""),
+        "story_beats": str(story_beats or ""),
+        "story_length": int(story_length or 0),
+        "shot_count": int(shot_count or 0),
+        "shot_lengths": [int(value) for value in (shot_lengths or [])],
+        "stored_generation": stored,
+        "lists": {
+            "character_list": str(characters or ""),
+            "prop_list": str(props or ""),
+            "location_list": str(locations or ""),
+            "color_palette": str(palette or ""),
+            "asset_list": str(asset_list or ""),
+        },
+    }
+    print(
+        "[FilmAuteurStudio] screenplay written: %d chars, %d shot(s), %d character(s), "
+        "%d prop(s), %d location(s)"
+        % (
+            len(written["script"]), written["shot_count"],
+            len(_list_entries(written["lists"]["character_list"])),
+            len(_list_entries(written["lists"]["prop_list"])),
+            len(_list_entries(written["lists"]["location_list"])),
+        )
+    )
+    if not any(
+        _list_entries(written["lists"][key])
+        for key in ("character_list", "prop_list", "location_list")
+    ):
+        print(
+            "[FilmAuteurStudio] the writer returned no characters, props or "
+            "locations, so reference generation has nothing to build; re-run the "
+            "screenplay after checking the text model and the writing log above"
+        )
+    return written
+
+
+# ---------------------------------------------------------------------------
+# Override batches.
+# ---------------------------------------------------------------------------
+
+def _override_asset(values, key, identity, time_of_day=""):
+    overrides = values.get("_override_assets") if isinstance(values, dict) else None
+    if not isinstance(overrides, dict):
+        return None
+    bucket = overrides.get(key)
+    if not isinstance(bucket, dict):
+        return None
+    wanted = _entry_asset_identity(key, {
+        "name": identity, "time_of_day": time_of_day,
+    })
+    asset = bucket.get(wanted)
+    return asset if isinstance(asset, dict) else None
+
+
+def _replace_asset(assets, key, asset):
+    if not isinstance(assets, dict):
+        return
+    entries = assets.get(key)
+    entries = list(entries) if isinstance(entries, list) else []
+    identity = _asset_identity(key, asset)
+    kept = [
+        item for item in entries
+        if _asset_identity(key, item) != identity
+    ]
+    kept.append(asset)
+    assets[key] = kept
+
+
+def _batch_images(batch):
+    """Split an IMAGE value (tensor or list) into one-frame batches."""
+    if batch is None:
+        return []
+    if isinstance(batch, (list, tuple)):
+        images = []
+        for item in batch:
+            images.extend(_batch_images(item))
+        return images
+    try:
+        count = int(batch.shape[0])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return [batch]
+    return [batch[index:index + 1] for index in range(max(0, count))]
+
+
+def _video_frame_batch(value):
+    """Decode a VIDEO input into an HxWxC float frame array."""
+    import numpy as np
+
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if item is not None:
+                return _video_frame_batch(item)
+        return None
+    getter = getattr(value, "get_components", None)
+    if callable(getter):
+        try:
+            components = getter()
+        except Exception:
+            components = None
+        images = getattr(components, "images", None)
+        if images is not None:
+            if hasattr(images, "detach"):
+                images = images.detach().float().cpu()
+                if images.ndim == 4 and images.shape[1] in (1, 3, 4):
+                    images = images.permute(0, 2, 3, 1)
+            frames = np.asarray(images, dtype=np.float32)
+            if frames.ndim == 3:
+                frames = frames[None, ...]
+            return np.clip(frames, 0.0, 1.0)
+    saver = getattr(value, "save_to", None)
+    if callable(saver):
+        import os
+        import tempfile
+        handle = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+        path = handle.name
+        handle.close()
+        try:
+            saver(path)
+            frames = []
+            import av
+            with av.open(path) as container:
+                for frame in container.decode(video=0):
+                    frames.append(frame.to_ndarray(format="rgb24"))
+            if frames:
+                return np.stack(frames).astype(np.float32) / 255.0
+        except Exception as error:
+            print("[FilmAuteurStudio] could not read the video override: %s" % error)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    print("[FilmAuteurStudio] the ref_video_batch_override value was not a readable video")
+    return None
+
+
+def _stage_override_assets(node_id, project, values, assets, *,
+                           ref_image_batch_override=None,
+                           ref_video_batch_override=None,
+                           keyframe_batch_override=None):
+    """Save the supplied batches as project assets, in list/shot order.
+
+    An override replaces that entry's generation: the identity is recorded here
+    and the generation loops keep the saved asset instead of rendering it.
+    """
+    overrides = {
+        "character_list": {}, "prop_list": {},
+        "location_list": {}, "storyboards": {},
+    }
+    project_path = project.get("project_path") or ""
+    character_entries = _list_entries(values.get("character_list"))
+    prop_entries = _list_entries(values.get("prop_list"))
+    reference_entries = character_entries + prop_entries
+
+    images = _batch_images(ref_image_batch_override)
+    if images:
+        if not reference_entries:
+            print("[FilmAuteurStudio] reference image override supplied but the script lists no characters or props")
+        if len(images) > len(reference_entries):
+            print("[FilmAuteurStudio] %d reference image(s) supplied; only %d list entries exist"
+                  % (len(images), len(reference_entries)))
+        for index, image in enumerate(images[:len(reference_entries)]):
+            entry = reference_entries[index]
+            key = "character_list" if index < len(character_entries) else "prop_list"
+            try:
+                asset = _save_image_asset(
+                    node_id, image, "override_references", index + 1,
+                    entry["name"], project_path=project_path,
+                )
+            except Exception as error:
+                print("[FilmAuteurStudio] could not save reference override %s: %s"
+                      % (entry["name"], error))
+                continue
+            asset["name"] = entry["name"]
+            asset["override"] = True
+            overrides[key][entry["name"]] = asset
+            _replace_asset(assets, key, asset)
+            print("[FilmAuteurStudio] reference override: %s" % entry["name"])
+
+    shots = [shot for shot in (project.get("shots") or []) if isinstance(shot, dict)]
+    frames = _batch_images(keyframe_batch_override)
+    if frames:
+        if not shots:
+            print("[FilmAuteurStudio] keyframe override supplied but the timeline has no shots")
+        for index, (shot, image) in enumerate(zip(shots, frames)):
+            try:
+                asset = _save_image_asset(
+                    node_id, image, "override_keyframes", index + 1,
+                    "shot_%02d" % index, project_path=project_path,
+                )
+            except Exception as error:
+                print("[FilmAuteurStudio] could not save keyframe override for %s: %s"
+                      % (shot.get("id"), error))
+                continue
+            asset["shot_id"] = str(shot.get("id") or "")
+            asset["override"] = True
+            overrides["storyboards"][asset["shot_id"]] = asset
+            _replace_asset(assets, "storyboards", asset)
+            shot["keyframe"] = asset.get("file")
+            shot["frame"] = asset.get("url")
+            print("[FilmAuteurStudio] keyframe override: %s" % shot.get("id"))
+
+    videos = (ref_video_batch_override
+              if isinstance(ref_video_batch_override, (list, tuple))
+              else [ref_video_batch_override])
+    videos = [video for video in videos if video is not None]
+    location_entries = _location_plate_entries(
+        _list_entries(values.get("location_list")), shots,
+        _storyboard_scene_times(shots),
+    )
+    if videos:
+        if not location_entries:
+            print("[FilmAuteurStudio] location video override supplied but the script lists no locations")
+        for index, (entry, video) in enumerate(zip(location_entries, videos), 1):
+            frame_batch = _video_frame_batch(video)
+            if frame_batch is None or len(frame_batch) < 1:
+                continue
+            filtered = _filter_location_frames(frame_batch)
+            if len(filtered) < 1:
+                print("[FilmAuteurStudio] location override %s decoded to no frames" % entry["name"])
+                continue
+            try:
+                asset = _save_video_asset(
+                    node_id, filtered, "location_list", index, entry["name"],
+                    reference_batch=None, write_poster=False,
+                    project_path=project_path,
+                )
+            except Exception as error:
+                print("[FilmAuteurStudio] could not save location override %s: %s"
+                      % (entry["name"], error))
+                continue
+            asset["name"] = entry["name"]
+            asset["override"] = True
+            asset = _with_location_time(asset, entry.get("time_of_day"))
+            asset["reference_file"] = asset["file"]
+            asset["reference_video_url"] = asset.get("video_url", "")
+            asset["reference_frames"] = int(len(filtered))
+            asset["reference_every_nth"] = LOCATION_REFERENCE_SELECT_EVERY_NTH
+            asset["reference_skip_first"] = LOCATION_REFERENCE_SKIP_FIRST_IMAGES
+            asset["image_file"] = ""
+            asset["image_url"] = ""
+            asset["pipeline"] = LOCATION_PIPELINE
+            overrides["location_list"][
+                _entry_asset_identity("location_list", entry)
+            ] = asset
+            _replace_asset(assets, "location_list", asset)
+            print(
+                "[FilmAuteurStudio] location override: %s%s"
+                % (entry["name"], _location_hour_label(entry))
+            )
+
+    return overrides
+
+
+__all__ = ["FilmAuteurStudio"]

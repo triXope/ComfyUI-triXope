@@ -14,6 +14,33 @@ from server import PromptServer
 
 # --- moved from nodes.py:scan/route/LoadText --------------------------------
 ROUTE_PATH = "/triXope/scan_directory"
+AUDIO_ROUTE_PATH = "/triXope/scan_audio_directory"
+TEXT_FILE_EXTENSIONS = (
+    ".data",
+    ".env",
+    ".info",
+    ".json",
+    ".log",
+    ".text",
+    ".txt",
+    ".yaml",
+    ".yml",
+)
+AUDIO_FILE_EXTENSIONS = (
+    ".aac",
+    ".aif",
+    ".aifc",
+    ".aiff",
+    ".caf",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".oga",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".wma",
+)
 
 
 def clean_path(p):
@@ -23,26 +50,15 @@ def clean_path(p):
   return str(p).strip(' \t\n\r"\'')
 
 
-def scan_text_files(directory_input):
-  """Scans absolute or relative paths for supported text files."""
+def scan_files(directory_input, valid_exts, default_subfolder):
+  """Scans absolute or relative paths for files with the given extensions."""
   exclude_folders = ["clipspace", "folder_to_exclude2"]
-  valid_exts = (
-      ".data",
-      ".env",
-      ".info",
-      ".json",
-      ".log",
-      ".text",
-      ".txt",
-      ".yaml",
-      ".yml",
-  )
   file_list = []
 
   directory_input = clean_path(directory_input)
   if not directory_input:
     directory_input = os.path.join(
-        folder_paths.get_input_directory(), "_film/input/text"
+        folder_paths.get_input_directory(), default_subfolder
     )
 
   resolved_dir = directory_input
@@ -66,6 +82,16 @@ def scan_text_files(directory_input):
   return sorted(file_list), resolved_dir
 
 
+def scan_text_files(directory_input):
+  """Scans absolute or relative paths for supported text files."""
+  return scan_files(directory_input, TEXT_FILE_EXTENSIONS, "_film/input/text")
+
+
+def scan_audio_files(directory_input):
+  """Scans absolute or relative paths for supported audio files."""
+  return scan_files(directory_input, AUDIO_FILE_EXTENSIONS, "_film/input/audio")
+
+
 if not any(
     getattr(route, "path", None) == ROUTE_PATH
     for route in PromptServer.instance.routes
@@ -78,13 +104,25 @@ if not any(
     return web.json_response({"files": files, "resolved_path": resolved_path})
 
 
+if not any(
+    getattr(route, "path", None) == AUDIO_ROUTE_PATH
+    for route in PromptServer.instance.routes
+):
+
+  @PromptServer.instance.routes.get(AUDIO_ROUTE_PATH)
+  async def api_scan_audio_directory(request):
+    directory = request.query.get("directory", "")
+    files, resolved_path = scan_audio_files(directory)
+    return web.json_response({"files": files, "resolved_path": resolved_path})
+
+
 class LoadText:
   DESCRIPTION = (
       "Load a text file containing screenplay or song lyrics from any path."
   )
   CATEGORY = "triXope/io"
   RETURN_TYPES = ("STRING",)
-  RETURN_NAMES = ("OUTPUT",)
+  RETURN_NAMES = ("text",)
   FUNCTION = "load_text"
 
   @classmethod
@@ -129,6 +167,101 @@ class LoadText:
 
     print(f"Failed to decode file {text_path} with any tested encodings.")
     return ("",)
+
+
+def load_audio_file(path):
+  """Reads an audio file into ComfyUI's AUDIO dict shape."""
+  import torch
+  if not path or not os.path.isfile(path):
+    raise FileNotFoundError("audio file is missing: %s" % path)
+  try:
+    import torchaudio
+    waveform, sample_rate = torchaudio.load(path)
+    waveform = waveform.detach().float().cpu()
+    if waveform.dim() == 1:
+      waveform = waveform.unsqueeze(0)
+    return {
+        "waveform": waveform.unsqueeze(0),
+        "sample_rate": int(sample_rate),
+    }
+  except Exception:
+    pass
+  import av
+  import numpy as np
+  with av.open(path) as container:
+    stream = container.streams.audio[0]
+    sample_rate = int(stream.rate or 44100)
+    chunks = []
+    for frame in container.decode(stream):
+      channels = max(1, len(getattr(frame.layout, "channels", ()) or ()))
+      array = frame.to_ndarray()
+      if array.dtype.kind in "iu":
+        if array.dtype.kind == "u":
+          midpoint = (np.iinfo(array.dtype).max + 1) / 2.0
+          array = (array.astype(np.float32) - midpoint) / midpoint
+        else:
+          array = array.astype(np.float32) / float(np.iinfo(array.dtype).max)
+      else:
+        array = array.astype(np.float32)
+      if array.ndim == 1:
+        array = array[None, :]
+      elif array.ndim == 2 and channels > 1:
+        if array.shape[0] == 1:
+          # Packed PyAV frames arrive as one interleaved row.
+          array = array.reshape(-1, channels).T
+        elif array.shape[1] == channels and array.shape[0] != channels:
+          array = array.T
+      chunks.append(array)
+  if not chunks:
+    raise RuntimeError("audio decoded to no samples: %s" % path)
+  waveform = torch.from_numpy(np.concatenate(chunks, axis=1).astype(np.float32))
+  return {"waveform": waveform.unsqueeze(0), "sample_rate": sample_rate}
+
+
+class LoadAudio:
+  DESCRIPTION = (
+      "Load an audio file (wav, mp3, aac, aiff and more) from any path."
+  )
+  CATEGORY = "triXope/io"
+  RETURN_TYPES = ("AUDIO",)
+  RETURN_NAMES = ("audio",)
+  FUNCTION = "load_audio"
+
+  @classmethod
+  def INPUT_TYPES(cls):
+    return {
+        "required": {
+            "directory": (
+                "STRING",
+                {"default": "_film/input/audio", "multiline": False},
+            ),
+            # Use "*" wildcard to bypass strict backend choice validation
+            "file": ("*",),
+        }
+    }
+
+  def load_audio(self, directory, file):
+    directory = clean_path(directory)
+    file = clean_path(file)
+
+    if not file or file == "None found":
+      print("Error: No valid audio file selected.")
+      return (None,)
+
+    files, resolved_dir = scan_audio_files(directory)
+    audio_path = os.path.join(resolved_dir, file)
+
+    try:
+      audio = load_audio_file(audio_path)
+    except FileNotFoundError:
+      print(f"Error: File not found at {audio_path}")
+      return (None,)
+    except Exception as e:
+      print(f"An unexpected error occurred: {e}")
+      return (None,)
+
+    print(f"Audio opened successfully: {audio_path}")
+    return (audio,)
 
 # --- moved from nodes.py:FilenameFromDirectory ------------------------------
 class FilenameFromDirectory:
@@ -551,6 +684,7 @@ class DirectoryFileSelector:
 
 __all__ = [
     "LoadText",
+    "LoadAudio",
     "FilenameFromDirectory",
     "FileCopier",
     "PathCombinerNode",

@@ -1,6 +1,7 @@
-"""Pure helpers for MiniMax H3 temporal windows and timestamped story beats."""
+"""Pure helpers for MiniMax H3 temporal windows, timestamped story beats and DLSS 5 sizes."""
 from __future__ import annotations
 
+import math
 import re
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
@@ -28,6 +29,63 @@ def parse_timestamp(value: str) -> float:
     if minutes >= 60 or seconds >= 60:
         raise ValueError(f"Invalid timestamp {value!r}; minutes and seconds must be below 60")
     return hours * 3600 + minutes * 60 + seconds
+
+
+def dlss_label_scale(label):
+    """The upscale factor of a DLSS 5 size label (``"1.5x (Quality)"`` -> 1.5), or None.
+
+    DLSS sizes are runtime presets with free-form names, so anything that needs a particular
+    factor reads the label's leading number here instead of hard-coding a string the runtime
+    owns. Labels with no leading number (a placeholder such as ``"Standard"``) have no factor.
+    """
+    digits = ""
+    for char in str(label).strip().lower():
+        if char.isdigit() or (char == "." and digits):
+            digits += char
+        elif digits:
+            break
+        else:
+            return None
+    try:
+        return float(digits)
+    except ValueError:
+        return None
+
+
+def dlss_size_label(value, labels):
+    """The entry in ``labels`` that matches a stored DLSS 5 size value, or the first entry.
+
+    A current label wins, so a saved workflow keeps its selection. Anything else is mapped to the
+    closest selection instead of being handed to the DLSS runtime: a value that carries a factor
+    ("1.5", "1.5x (Quality)") picks the nearest factor, and a value that only names a size
+    ("Quality") picks the label carrying that name. An unrecognisable value falls back to the
+    first entry, which is the native mode.
+    """
+    choices = [str(label) for label in (labels or [])]
+    if not choices:
+        return ""
+    text = str(value if value is not None else "").strip()
+    if text in choices:
+        return text
+    scale = dlss_label_scale(text)
+    if scale:
+        best = None
+        for label in choices:
+            known = dlss_label_scale(label)
+            if not known:
+                continue
+            score = abs(known - scale)
+            if best is None or score < best[0]:
+                best = (score, label)
+        if best is not None:
+            return best[1]
+    else:
+        folded = text.casefold()
+        if folded:
+            for label in choices:
+                if folded in label.casefold():
+                    return label
+    return choices[0]
 
 
 def format_timestamp(seconds: float) -> str:
@@ -192,6 +250,117 @@ def requested_frames_to_latents(requested_frames: int) -> int:
         raise ValueError("window and overlap must be at least 22 frames")
     groups = max(1, (requested_frames - 5 + 16) // 17)
     return 2 + 5 * groups
+
+
+#: Packed-sequence length at which ComfyUI's H3 audio stream stops being
+#: sampled. Upstream reports keep the video correct at 34k-38k packed tokens
+#: while the audio stream is already the model's silence latent, and decode
+#: normally just below that range. Keep the pack underneath it.
+H3_AUDIO_SAFE_TOKENS = 33000
+
+#: Longest automatic sampling window. 124 frames is H3's trained clip length
+#: and the length upstream reports as audio-safe; longer shots are sampled as
+#: overlapping windows so every pass stays in that range.
+H3_AUDIO_SAFE_WINDOW_FRAMES = 124
+
+#: H3 canvases, and therefore reference sizes, are multiples of this many pixels.
+H3_CANVAS_MULTIPLE = 32
+
+#: Smallest short edge a reference is scaled to when the audio-safe pack cannot
+#: hold it at full size. Below this a face reference stops steering identity.
+H3_REFERENCE_MIN_SHORT_EDGE = 256
+
+
+def h3_video_latents_for_frames(frame_count: int) -> int:
+    """H3 video-latent span of a frame count already snapped onto 17j+5."""
+    return 2 if int(frame_count) <= 5 else requested_frames_to_latents(int(frame_count))
+
+
+def h3_reference_rows(height, width, latent_frames=1):
+    """Rows one VAE-encoded reference adds to H3's packed sequence.
+
+    The DiT packs a reference latent on its 2x2 spatial patch grid, so a
+    reference at ``height`` x ``width`` pixels costs ``h/32 * w/32`` rows for
+    every latent frame it spans.
+    """
+    latent_h = max(1, int(height) // 16)
+    latent_w = max(1, int(width) // 16)
+    return max(1, int(latent_frames)) * math.ceil(latent_h / 2) * math.ceil(latent_w / 2)
+
+
+def h3_reference_pixels(width, height, scale):
+    """Scale a reference and snap it onto H3's 32px canvas grid."""
+    tw = max(
+        H3_CANVAS_MULTIPLE,
+        int(round(int(width) * scale / H3_CANVAS_MULTIPLE)) * H3_CANVAS_MULTIPLE,
+    )
+    th = max(
+        H3_CANVAS_MULTIPLE,
+        int(round(int(height) * scale / H3_CANVAS_MULTIPLE)) * H3_CANVAS_MULTIPLE,
+    )
+    return th, tw
+
+
+def h3_reference_sizes(sizes, budget_rows):
+    """Pick each reference's pixel size so the references fit a row budget.
+
+    ``sizes`` lists ``(height, width, latent_frames)`` in encode order. Every
+    reference shares one shrink factor, so the budget is spent in proportion to
+    the rows each one already costs: a 15s location clip gives up far more rows
+    than a still character sheet, and both settle on H3's 32px canvas grid.
+    Returns ``None`` when the references already fit -- or when the budget is
+    gone, since no reference size can rescue a window that is over on its own --
+    otherwise ``[(height, width), ...]`` in the same order.
+    """
+    current = [h3_reference_rows(height, width, frames) for height, width, frames in sizes]
+    if not sizes or budget_rows <= 0 or sum(current) <= budget_rows:
+        return None
+    scale = min(1.0, math.sqrt(budget_rows / float(max(1, sum(current)))))
+    chosen = []
+    previous = None
+    for _attempt in range(32):
+        chosen = []
+        for height, width, _frames in sizes:
+            th, tw = h3_reference_pixels(width, height, scale)
+            if min(th, tw) < H3_REFERENCE_MIN_SHORT_EDGE:
+                floor_scale = H3_REFERENCE_MIN_SHORT_EDGE / float(max(1, min(int(width), int(height))))
+                th, tw = h3_reference_pixels(width, height, min(1.0, floor_scale))
+            chosen.append((th, tw))
+        rows = sum(
+            h3_reference_rows(th, tw, frames)
+            for (th, tw), (_height, _width, frames) in zip(chosen, sizes)
+        )
+        if rows <= budget_rows or chosen == previous:
+            return chosen
+        previous = chosen
+        scale *= 0.85
+    return chosen
+
+
+def h3_reference_budget(width, height, frame_count, text_tokens):
+    """Rows left for references inside H3's audio-safe packed sequence.
+
+    The pack holds the prompt, one sampling window's video and audio rows, and
+    every reference. The window is capped at ``H3_AUDIO_SAFE_WINDOW_FRAMES``
+    (the sampler still measures the pass it actually runs), and the prompt
+    reserves the same beat allowance the sampler adds to timestamped prompts.
+    Returns ``(budget_rows, window_rows, prompt_rows)``; ``budget_rows`` is
+    negative when the window and prompt alone overrun the safe length.
+    """
+    window_tokens = min(
+        h3_video_latents_for_frames(frame_count),
+        requested_frames_to_latents(H3_AUDIO_SAFE_WINDOW_FRAMES),
+    )
+    rows_per_frame = (
+        math.ceil((max(1, int(height)) // 16) / 2)
+        * math.ceil((max(1, int(width)) // 16) / 2)
+    )
+    window_rows = window_tokens * rows_per_frame + 2 * frames_to_audio_latents(
+        video_frames_for_latents(window_tokens)
+    )
+    tokens = max(0, int(text_tokens))
+    prompt_rows = tokens + max(256, tokens // 4)
+    return H3_AUDIO_SAFE_TOKENS - window_rows - prompt_rows, window_rows, prompt_rows
 
 
 def plan_windows(total_latent_frames: int, window_latent_frames: int,

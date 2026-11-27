@@ -1,0 +1,734 @@
+"""triXope Film Auteur Studio — shot planning and project state.
+
+Pure helpers with no ComfyUI imports, so the node shell can plan placeholders and
+tests can exercise the rules without a GPU. The node routes the real sampler
+through the same shot list; the ids and the shape of a shot are the contract
+between the backend and the timeline UI.
+
+A shot is::
+
+    {"id": "shot_001", "index": 1, "section": 1, "label": "Shot 1",
+     "prompt": "...", "camera": "...", "action": "...", "duration": 5.0,
+     "status": "placeholder"}
+
+``camera`` and ``action`` are the shot's own line already taken apart: the camera phrase the H3
+shot-list formatter put first, and the action it frames. The editor renders the action, so a row
+starts with the shot rather than with a camera direction, and it never has to recognise camera
+words. A hand-written prompt that does not have the formatter's shape keeps an empty camera.
+
+The UI adds layout (``start``/``end``) and per-shot render fields when a shot is
+written out; ``merge_project`` keeps those fields when the plan still contains
+the same shot id.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+
+FPS_VALUES = [8, 12, 16, 24, 25, 30, 48, 50, 60]
+
+_SHOT_HEADER = re.compile(r"\[\s*shot\s+(\d+)\s*\]", re.IGNORECASE)
+_PIPE_SPLIT = re.compile(r"\s*\|\s*")
+# Where one shot's line ends: the next shot, or the H3 sections that follow the shot lines.
+_SECTION_HEADER = re.compile(
+    r"(?im)^[ \t]*(?P<name>subject_definitions|summary|retention_analysis|detailed_description|"
+    r"integrated_multimodal_description|overall_soundscape|non_diegetic_music)[ \t]*:[ \t]*"
+)
+# The shot-list formatter writes one shot line as a camera phrase and an action. One rule decides
+# whether the words before "as" are a camera phrase: the clause has to be about a camera.
+_CAMERA_WORD = re.compile(
+    r"\b(?:shot|angle|close[- ]?up|camera|lens|framing|frame|push|pull|zoom|pan|tilt|track|truck"
+    r"|dolly|crane|handheld|hand-held|overhead|pov|view|perspective|arc|whip|static|wide|medium"
+    r"|establishing|over-the-shoulder)\b",
+    re.IGNORECASE,
+)
+_WORD = re.compile(r"[A-Za-z][A-Za-z'\u2019-]*")
+# A finite verb is what turns a clause into action: "walks", "gets", "parked".
+_VERB_LIKE = re.compile(r"[a-z]{3,}(?:s|ed)", re.IGNORECASE)
+# The formatter gives such a clause an article ("an over Bob's shoulder"), so one is skipped.
+_ARTICLE = frozenset({"a", "an", "the"})
+# A clause that opens with a preposition and has no verb places the camera instead.
+_PREPOSITION = frozenset(
+    "over under behind above below through across inside outside beside between beyond from in on at"
+    " by near around along past against".split()
+)
+_AS_CLAUSE = re.compile(r"^(?P<camera>[^.]{1,120}?)\s+as\s+(?P<action>.+)$", re.IGNORECASE)
+_SENTENCE = re.compile(r"^(?P<camera>[^.]{1,160}\.)\s*(?P<action>.+)$")
+# A scene heading is "INT./EXT. <location>" with an optional time of day, the way the shot-list
+# formatter opens each shot line. It names where the shot plays, never a camera.
+_SCENE_SLUG = re.compile(
+    r"^(?:INT\.|EXT\.|INT\.\/EXT\.|EXT\.\/INT\.|EXT\/INT\.|I\/E\.|EST\.)", re.IGNORECASE,
+)
+_SCENE_TIME_OF_DAY = re.compile(
+    r"^[ \t][^\n]{1,80}?[-\u2013\u2014]\s*"
+    r"(?:DAY|NIGHT|DAWN|DUSK|CONTINUOUS|LATER|MORNING|AFTERNOON|EVENING|MIDNIGHT|MAGIC HOUR)\b",
+    re.IGNORECASE,
+)
+_BARE_HEADING = re.compile(r"^[ \t]+[^\n]{1,80}?(?=\.(?:\s|$)|$)")
+
+
+def split_scene_heading(text):
+    """(heading, rest) when a shot line opens with an INT./EXT. scene heading.
+
+    A heading ends at its time of day, or at the end of its own sentence when it has none
+    ("INT. VAN"), exactly as js/film_auteur_studio.js findSceneHeading reads it.
+    """
+    value = str(text or "")
+    slug = _SCENE_SLUG.match(value)
+    if slug is None:
+        return "", value
+    rest = value[slug.end():]
+    end = _SCENE_TIME_OF_DAY.match(rest) or _BARE_HEADING.match(rest)
+    if end is None:
+        return "", value
+    heading = value[:slug.end()] + end.group()
+    return heading, value[len(heading):]
+
+
+def _clause_heads_camera(clause):
+    """The one camera rule: a clause is a camera phrase when it is about a camera.
+
+    Its head noun is a camera word - the first one no finite verb comes before. So "a view of the
+    parked cars" is about the view, while "The crowd gets a view" is about the crowd and
+    "A car parked outside" never names a camera at all. A clause opening with a preposition and
+    carrying no verb of its own places the camera instead ("over Bob's shoulder", "from the
+    doorway").
+    """
+    tokens = [match.group().lower() for match in _WORD.finditer(clause)]
+    for position, token in enumerate(tokens):
+        if _CAMERA_WORD.search(token) is None:
+            continue
+        if not any(_VERB_LIKE.fullmatch(before) for before in tokens[:position]):
+            return True
+    opening = tokens[1:] if tokens and tokens[0] in _ARTICLE else tokens
+    return (
+        bool(opening)
+        and opening[0] in _PREPOSITION
+        and not any(_VERB_LIKE.fullmatch(token) for token in tokens)
+    )
+
+
+# Fields the timeline owns for a shot. Re-planning keeps them so a re-queue does
+# not forget which shots are already rendered, how they are graded, or the text
+# the user rewrote for them.
+_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx",
+                    "volume")
+
+#: The grade controls one clip or adjustment layer carries. Every one of them is
+#: zero at its neutral setting, so an untouched clip is passed through.
+COLOR_FX_KEYS = ("exposure", "contrast", "saturation", "temperature", "tint")
+_COLOR_FX_LIMITS = {
+    "exposure": (-2.0, 2.0),
+    "contrast": (-1.0, 1.0),
+    "saturation": (-1.0, 1.0),
+    "temperature": (-1.0, 1.0),
+    "tint": (-1.0, 1.0),
+}
+
+
+def _fx_value(value, low, high):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if number != number:
+        return 0.0
+    return round(max(low, min(high, number)), 3)
+
+
+def normalize_color_fx(value):
+    """One clip's grade, every control inside its range and neutral by default."""
+    value = value if isinstance(value, dict) else {}
+    return {key: _fx_value(value.get(key), *_COLOR_FX_LIMITS[key]) for key in COLOR_FX_KEYS}
+
+
+def has_color_fx(value):
+    return any(abs(amount) > 1e-6 for amount in normalize_color_fx(value).values())
+
+
+def shot_opacity(shot):
+    """A clip's opacity, 1.0 when it was never set."""
+    try:
+        number = float((shot or {}).get("opacity"))
+    except (TypeError, ValueError):
+        return 1.0
+    return round(max(0.0, min(1.0, number)), 3)
+
+
+def shot_volume(shot):
+    """A clip's audio gain, 1.0 (0 dB) when it was never set."""
+    try:
+        number = float((shot or {}).get("volume"))
+    except (TypeError, ValueError):
+        return 1.0
+    return round(max(0.0, min(2.0, number)), 3)
+
+
+def shot_description(shot):
+    """The prose a shot is rendered from: the user's own text wins over the plan."""
+    shot = shot if isinstance(shot, dict) else {}
+    return str(shot.get("description") or "").strip() or str(shot.get("action") or "").strip()
+
+
+def normalize_adjustment(entry):
+    """One adjustment-layer span, clamped to a real range."""
+    entry = entry if isinstance(entry, dict) else {}
+    try:
+        start = max(0.0, float(entry.get("start") or 0.0))
+    except (TypeError, ValueError):
+        start = 0.0
+    try:
+        end = float(entry.get("end"))
+    except (TypeError, ValueError):
+        end = start + 1.0
+    try:
+        strength = float(entry.get("strength"))
+    except (TypeError, ValueError):
+        strength = 1.0
+    return {
+        "id": str(entry.get("id") or "").strip(),
+        "start": round(start, 3),
+        "end": round(max(start + 0.1, end), 3),
+        "strength": round(max(0.0, min(1.0, strength)), 3),
+        "color_fx": normalize_color_fx(entry.get("color_fx")),
+    }
+
+
+def adjustment_at(project, seconds):
+    """(grade, strength) of the adjustment layer over this moment, or None.
+
+    The layer sits above every video track, so its grade applies to whatever the
+    tracks below composited to, never to one clip of them.
+    """
+    best = None
+    for entry in (project or {}).get("adjustments") or []:
+        if not isinstance(entry, dict):
+            continue
+        span = normalize_adjustment(entry)
+        if seconds + 0.0005 < span["start"] or seconds >= span["end"] - 0.0005:
+            continue
+        if span["strength"] <= 0.001 or not has_color_fx(span["color_fx"]):
+            continue
+        best = (span["color_fx"], span["strength"])
+    return best
+
+
+def split_sections(text):
+    """Split a prompt box on bare pipes; one section means the text is not split."""
+    raw = str(text or "")
+    if "|" not in raw:
+        return [raw]
+    sections = [section.strip() for section in _PIPE_SPLIT.split(raw)]
+    sections = [section for section in sections if section]
+    return sections or [raw]
+
+
+def shot_length_values(value):
+    """Flatten the screenwriter's list-valued integer seconds array."""
+    while isinstance(value, (list, tuple)) and len(value) == 1 and isinstance(value[0], (list, tuple)):
+        value = value[0]
+    if value is None or value == [] or value == [None]:
+        return None
+    if not isinstance(value, (list, tuple)):
+        value = [value]
+    try:
+        lengths = [int(item) for item in value]
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("shot_lengths must be the screenwriter's integer seconds list") from error
+    if not lengths or any(seconds <= 0 for seconds in lengths):
+        raise ValueError("shot_lengths must contain one positive duration in seconds per shot")
+    return lengths
+
+
+def shot_lines(section):
+    """(number, text) for every ``[Shot N]`` line in one prompt section.
+
+    A line stops at the next shot header or at the H3 section header that follows the shots, so
+    the soundscape and score trailing the list are never part of a shot.
+    """
+    text = str(section or "")
+    headers = list(_SHOT_HEADER.finditer(text))
+    lines = []
+    for position, header in enumerate(headers):
+        end = headers[position + 1].start() if position + 1 < len(headers) else len(text)
+        body = text[header.end():end]
+        stop = _SECTION_HEADER.search(body)
+        if stop is not None:
+            body = body[:stop.start()]
+        lines.append((int(header.group(1)), " ".join(body.split())))
+    return lines
+
+
+def split_shot_camera(text):
+    """Separate one shot line's camera phrase from the action it frames.
+
+    One rule decides the camera phrase (``_clause_heads_camera``): the clause before "as", or the
+    camera sentence before the action ("The camera pushes in. She closes the door."). When no clause
+    is about a camera, the whole line comes back as the action, which is what a hand-written prompt
+    gets. js/film_auteur_studio.js splitShotCamera applies the same rule; the two are kept in step
+    by tests/test_film_auteur_studio_camera_parity.py.
+    """
+    value = " ".join(str(text or "").split())
+    if not value:
+        return "", ""
+    heading, line = split_scene_heading(value)
+    if heading:
+        line = line.lstrip(" ,;:.\u2013\u2014").strip()
+    else:
+        line = value
+    camera = action = ""
+    clause = _AS_CLAUSE.match(line)
+    if clause is not None and _clause_heads_camera(clause.group("camera")):
+        camera, action = clause.group("camera"), clause.group("action")
+    else:
+        sentence = _SENTENCE.match(line)
+        if sentence is not None and _clause_heads_camera(sentence.group("camera")):
+            camera, action = sentence.group("camera"), sentence.group("action")
+    # Only the punctuation joining the camera phrase to the action comes off; the action's own full
+    # stop stays.
+    camera = " ".join(camera.split())
+    action = " ".join(action.split()).lstrip(" ,;:.\u2013\u2014").strip()
+    if not camera or not action:
+        camera, action = "", line
+    if heading:
+        # The heading stays on the action: it is the row's setup line, not a camera phrase.
+        action = f"{heading}. {action}" if action else f"{heading}."
+    return camera, action
+
+
+#: The shot line states both arrangements in one sentence, so a plan read back
+#: from the prompt recovers them as fields the Shot List can edit.
+_SPATIAL_LINE = re.compile(
+    r"Spatial continuity:\s*at the first frame\s+(?P<start>.+?)"
+    r"(?:;\s*by the last frame\s+(?P<end>.+?))?\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+def split_spatial_states(action):
+    """(start_state, end_state, action) for a shot line that carries both."""
+    text = str(action or "")
+    match = _SPATIAL_LINE.search(text)
+    if match is None:
+        return "", "", text
+    keep = text[:match.start()].strip()
+    return (
+        " ".join((match.group("start") or "").split()).strip(" .;,"),
+        " ".join((match.group("end") or "").split()).strip(" .;,"),
+        keep,
+    )
+
+
+def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
+               total_seconds=None):
+    """Placeholders for every shot the prompt describes.
+
+    The rules mirror the H3FilmEngine planner for the common cases: a prompt split
+    with ``|`` is one independent section per prompt, ``[Shot N]`` headers split a
+    section into shots, and a connected shot_lengths array supplies the durations.
+    A connected story-beats sheet can also supply the shot count when the prompt
+    has no headers. ``total_seconds`` is the screenwriter's story_length: when it
+    is connected without shot_lengths, the total runtime is split evenly across
+    the planned shots. Story-beat parsing stays in the sampler; placeholders only
+    need shot count and length, so a missing or partial beat sheet still produces
+    a usable timeline.
+    """
+    sections = split_sections(prompt)
+    lengths = shot_length_values(shot_lengths)
+    default_seconds = max(0.5, float(length_seconds or 5.0))
+    beats_text = str(story_beats or "")
+    beat_headers = sorted({int(number) for number in _SHOT_HEADER.findall(beats_text)})
+    beat_count = max(beat_headers) if beat_headers else 0
+    total = None
+    if total_seconds not in (None, ""):
+        try:
+            total = float(total_seconds)
+        except (TypeError, ValueError):
+            total = None
+        if total is not None and total <= 0:
+            total = None
+    planned_sections = []
+    total_count = 0
+    for section in sections:
+        headers = sorted({int(number) for number in _SHOT_HEADER.findall(section)})
+        count = max(headers) if headers else 1
+        if len(sections) == 1:
+            count = max(count, beat_count)
+            if lengths:
+                count = max(count, len(lengths))
+        planned_sections.append((section, count))
+        total_count += count
+    per_shot_total = (total / total_count) if total is not None and total_count else None
+    shots = []
+    index = 0
+    for section_index, (section, count) in enumerate(planned_sections):
+        if len(sections) == 1 and lengths:
+            # One section: the screenwriter's array is authoritative, exactly as
+            # the sampler treats it.
+            durations = [float(seconds) for seconds in lengths]
+            durations += [default_seconds] * (count - len(durations))
+        elif per_shot_total is not None:
+            durations = [per_shot_total] * count
+        else:
+            durations = [default_seconds] * count
+        texts = dict(shot_lines(section))
+        for local in range(count):
+            index += 1
+            line = texts.get(local + 1, "")
+            camera, action = split_shot_camera(line)
+            # The heading names the place the shot plays in. It is kept on the
+            # shot itself so shot-to-shot decisions never have to read it back
+            # out of prose: continuity compares two shots' places, not their
+            # wording.
+            heading, _rest = split_scene_heading(line)
+            heading = " ".join(heading.split())
+            start_state, end_state, action = split_spatial_states(action)
+            shot = {
+                "id": "shot_%03d" % index,
+                "index": index,
+                "section": section_index + 1,
+                "label": "Shot %d" % index,
+                "prompt": section.strip(),
+                "camera": camera,
+                "action": action,
+                "start_state": start_state,
+                "end_state": end_state,
+                "duration": round(max(0.5, durations[local]), 3),
+                "status": "placeholder",
+            }
+            if heading:
+                shot["heading"] = heading
+            shots.append(shot)
+    return shots
+
+
+def beats_for_shot(story_beats, shot_index, shot_count):
+    """Return one screenwriter story-beat line as a single-shot beat script.
+
+    The screenwriter emits one ``[Shot N] [00:00.000] ...`` line per shot. A shot
+    pass is sampled on its own, so its beats have to use shot-local timestamps and
+    a single-shot header. Rewriting the header to ``[Shot 1]`` lets H3FilmEngine
+    parse this shot's local beat sheet without colliding with the other shots.
+    """
+    text = str(story_beats or "").strip()
+    if not text:
+        return ""
+    try:
+        index = int(shot_index)
+        count = int(shot_count)
+    except (TypeError, ValueError):
+        return ""
+    if index < 1 or count < 1:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    # A sheet edited in the Shot List keeps one numbered block per shot. Read the
+    # shot's own header first, so removing one shot's beats never shifts every
+    # later shot onto its neighbour's line; a sheet without headers still falls
+    # back to the writer's one-line-per-shot order.
+    numbered = {}
+    current = None
+    for line in lines:
+        header = re.match(r"^\[\s*shot\s+(\d+)\s*\]", line, flags=re.IGNORECASE)
+        if header:
+            current = int(header.group(1))
+            numbered.setdefault(current, []).append(line)
+        elif current is not None:
+            # A block runs from its own header to the next one: the timed
+            # beat lines under it belong to this shot.
+            numbered[current].append(line)
+    block = numbered.get(index)
+    if block:
+        line = " ".join(block)
+    elif count == 1:
+        line = " ".join(lines)
+    elif len(lines) == count:
+        line = lines[index - 1]
+    else:
+        return ""
+    body = re.sub(r"^\s*\[\s*shot\s+\d+\s*\]\s*", "", line, flags=re.IGNORECASE).strip()
+    return "[Shot 1] " + body if body else ""
+
+
+_BEAT_RANGE = re.compile(
+    r"\[\s*(?P<start>\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d+)?)"
+    r"(?:\s*[-\u2013]\s*(?P<end>\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d+)?))?\s*\]"
+)
+
+
+def _beat_seconds(value):
+    total = 0.0
+    for part in str(value).replace(",", ".").split(":"):
+        total = total * 60.0 + float(part)
+    return total
+
+
+def _beat_stamp(seconds):
+    seconds = max(0.0, float(seconds))
+    minutes = int(seconds // 60)
+    return "%02d:%06.3f" % (minutes, seconds - minutes * 60)
+
+
+def trim_beats_to_duration(story_beats, seconds):
+    """Keep only the story beats that fall inside a shot's own duration.
+
+    A saved clip can be shorter than the beat sheet it was planned from (a
+    trimmed clip, or a length the writer never saw). The sampler rejects a beat
+    that starts at or beyond its shot's length, so the beats that fit are kept,
+    the one straddling the end is clipped, and later beats are dropped.
+    """
+    text = str(story_beats or "").strip()
+    if not text:
+        return ""
+    try:
+        limit = float(seconds)
+    except (TypeError, ValueError):
+        return text
+    if not (limit > 0):
+        return text
+    markers = list(_BEAT_RANGE.finditer(text))
+    if not markers:
+        return text
+    prefix = text[:markers[0].start()]
+    lines = []
+    for position, marker in enumerate(markers):
+        stop = markers[position + 1].start() if position + 1 < len(markers) else len(text)
+        body = text[marker.end():stop].strip(" \t\r\n.;")
+        start = _beat_seconds(marker.group("start"))
+        if start >= limit:
+            continue
+        end = _beat_seconds(marker.group("end")) if marker.group("end") else None
+        if end is not None:
+            end = min(end, limit)
+            if end <= start:
+                end = None
+        stamp = ("[%s-%s]" % (_beat_stamp(start), _beat_stamp(end))
+                 if end is not None else "[%s]" % _beat_stamp(start))
+        lines.append(("%s %s" % (stamp, body)) if body else stamp)
+    if not lines:
+        return ""
+    return prefix + "\n".join(lines)
+
+
+def beats_for_window(story_beats, window_start, window_end):
+    """Rebase the beats overlapping a time window into a shot-local block.
+
+    A tail extension only renders the seconds a slot gained, but the shot's
+    beat sheet is timed from the slot's start. Keep every beat that reaches
+    into the new window, clip it at the window's edges, and move the window
+    to zero so H3 accepts the beats for the short extension pass. H3 requires
+    its first beat to begin at zero, so a window that opens between beats
+    starts the first one at the window's beginning.
+    """
+    text = str(story_beats or "").strip()
+    if not text:
+        return ""
+    try:
+        start_limit = max(0.0, float(window_start))
+        end_limit = float(window_end)
+    except (TypeError, ValueError):
+        return ""
+    if end_limit - start_limit <= 0.001:
+        return ""
+    markers = list(_BEAT_RANGE.finditer(text))
+    if not markers:
+        return ""
+    entries = []
+    for position, marker in enumerate(markers):
+        stop = markers[position + 1].start() if position + 1 < len(markers) else len(text)
+        body = text[marker.end():stop].strip(" \t\r\n.;")
+        if not body:
+            continue
+        start = _beat_seconds(marker.group("start"))
+        if marker.group("end"):
+            end = _beat_seconds(marker.group("end"))
+        elif position + 1 < len(markers):
+            end = _beat_seconds(markers[position + 1].group("start"))
+        else:
+            end = end_limit
+        if end <= start_limit or start >= end_limit:
+            continue
+        clipped_start = max(start, start_limit) - start_limit
+        clipped_end = min(end, end_limit) - start_limit
+        if clipped_end <= clipped_start:
+            continue
+        entries.append([clipped_start, clipped_end, body])
+    if not entries:
+        return ""
+    if entries[0][0] > 0.0:
+        entries[0][0] = 0.0
+    lines = []
+    for position, (start, end, body) in enumerate(entries):
+        next_start = entries[position + 1][0] if position + 1 < len(entries) else None
+        if next_start is not None:
+            end = min(end, next_start)
+        if end <= start:
+            end = None
+        stamp = ("[%s-%s]" % (_beat_stamp(start), _beat_stamp(end))
+                 if end is not None else "[%s]" % _beat_stamp(start))
+        lines.append("%s %s" % (stamp, body))
+    return "[Shot 1] " + " ".join(lines) if lines else ""
+
+
+def decode_project(text):
+    """Parse the timeline's project_json, tolerating an empty or stale payload."""
+    if not text:
+        return {}
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def merge_project(state, shots, fps, name=""):
+    """Lay the planned shots out on the timeline, keeping the editor's state.
+
+    The shot id is positional (shot_001, shot_002, ...), so editing a prompt that
+    keeps the same shot count keeps each shot's rendered status. Playhead, zoom,
+    selection and the project name come from the editor, which owns them.
+    """
+    state = state if isinstance(state, dict) else {}
+    previous = {}
+    for shot in state.get("shots") or []:
+        if isinstance(shot, dict) and shot.get("id"):
+            previous[shot["id"]] = shot
+    # A plan can be empty while the project is not: a prompt socket with no saved
+    # run yet, or a stale widget. An empty plan never deletes the timeline.
+    if not shots:
+        shots = [shot for shot in state.get("shots") or []
+                 if isinstance(shot, dict) and shot.get("id")]
+    ordered = []
+    by_id = {shot.get("id"): shot for shot in shots}
+    for shot_id in state.get("order") or []:
+        shot = by_id.get(shot_id)
+        if shot is not None and shot not in ordered:
+            ordered.append(shot)
+    for shot in shots:
+        if shot not in ordered:
+            ordered.append(shot)
+    shots = ordered
+    try:
+        video_tracks = max(1, min(int(state.get("video_tracks") or 1), 8))
+    except (TypeError, ValueError):
+        video_tracks = 1
+    try:
+        audio_tracks = max(1, min(int(state.get("audio_tracks") or 1), 8))
+    except (TypeError, ValueError):
+        audio_tracks = 1
+    merged = []
+    for shot in shots:
+        entry = dict(shot)
+        old = previous.get(shot["id"]) or {}
+        for field in _KEPT_SHOT_FIELDS:
+            if field in old:
+                entry[field] = old[field]
+        try:
+            entry["video_track"] = max(0, min(int(entry.get("video_track") or 0), video_tracks - 1))
+        except (TypeError, ValueError):
+            entry["video_track"] = 0
+        try:
+            entry["audio_track"] = max(0, min(int(entry.get("audio_track") or 0), audio_tracks - 1))
+        except (TypeError, ValueError):
+            entry["audio_track"] = 0
+        entry["start"] = entry.get("start") or 0.0
+        merged.append(entry)
+    # Each video track lays out on its own, so V2 can overlap V1. Within a
+    # track a clip keeps its place and touching clips never overlap.
+    by_track = {}
+    for entry in merged:
+        by_track.setdefault(entry["video_track"], []).append(entry)
+    total = 0.0
+    for track in by_track.values():
+        track.sort(key=lambda item: float(item.get("start") or 0.0))
+        cursor = 0.0
+        for entry in track:
+            try:
+                kept_start = float(entry.get("start") or 0.0)
+            except (TypeError, ValueError):
+                kept_start = 0.0
+            start = max(cursor, kept_start)
+            entry["start"] = round(start, 3)
+            cursor = start + float(entry["duration"])
+            entry["end"] = round(cursor, 3)
+            total = max(total, cursor)
+    total = round(total, 3)
+    playhead = state.get("playhead")
+    try:
+        playhead = max(0.0, min(float(playhead or 0.0), total))
+    except (TypeError, ValueError):
+        playhead = 0.0
+    zoom = state.get("zoom")
+    try:
+        zoom = max(2.0, min(float(zoom or 48.0), 400.0))
+    except (TypeError, ValueError):
+        zoom = 48.0
+    adjustments = []
+    if isinstance(state.get("adjustments"), list):
+        for entry in state["adjustments"]:
+            if not isinstance(entry, dict) or not str(entry.get("id") or "").strip():
+                continue
+            adjustments.append(normalize_adjustment(entry))
+    adjustment_ids = {entry["id"] for entry in adjustments}
+    selected = state.get("selected")
+    if not isinstance(selected, str) or selected not in (
+            {shot["id"] for shot in merged} | adjustment_ids):
+        selected = None
+    assets = state.get("assets")
+    if not isinstance(assets, dict):
+        assets = {}
+    project_path = state.get("project_path")
+    project_path = str(project_path).strip() if project_path else ""
+    return {
+        "version": 1,
+        "name": str(state.get("name") or name or "Untitled film"),
+        "project_path": project_path,
+        # The text the timeline was planned from. A reload restores the project
+        # but not the prompt socket, and an empty prompt plans no shots and
+        # makes every saved clip look out of date.
+        "prompt": str(state.get("prompt") or ""),
+        "story_beats": str(state.get("story_beats") or ""),
+        # The settings group's collapsed state is view state, but it belongs to
+        # the project: a reload has to come back the way the node was left.
+        "settings_open": bool(state.get("settings_open", True)),
+        # View state too: the editor's view, its settings tab and the cards it
+        # had folded, so a merge never drops where the editor was left.
+        "view": str(state.get("view") or "write"),
+        "tab": str(state.get("tab") or "models"),
+        "card_open": dict(state.get("card_open"))
+        if isinstance(state.get("card_open"), dict) else {},
+        "fps": int(fps),
+        "video_tracks": video_tracks,
+        "audio_tracks": audio_tracks,
+        # The adjustment layer sits above every video track and grades whatever
+        # composited below it; its spans are timeline data, like the clips.
+        "adjustments": adjustments,
+        "shots": merged,
+        "order": [shot["id"] for shot in merged],
+        "assets": assets,
+        "duration": total,
+        "playhead": round(playhead, 3),
+        "zoom": round(zoom, 2),
+        "selected": selected,
+        "updated": round(time.time(), 3),
+    }
+
+
+def project_summary(project):
+    """One log line describing a plan, used by the node's console output."""
+    shots = project.get("shots") or []
+    return "%d shot(s), %.2fs at %d fps" % (
+        len(shots), float(project.get("duration") or 0.0), int(project.get("fps") or 24),
+    )
+
+
+__all__ = [
+    "FPS_VALUES",
+    "decode_project",
+    "merge_project",
+    "plan_shots",
+    "project_summary",
+    "shot_length_values",
+    "split_sections",
+]

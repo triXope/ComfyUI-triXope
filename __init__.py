@@ -60,11 +60,10 @@ for module in modules_used:
 
 import server
 from aiohttp import web
-from comfy_api.latest import ComfyExtension
 
 from .nodes_audio import *
 from .nodes_film import *
-from .nodes_film import FilmAuteurH3Extension
+from .nodes_film_auteur_studio import *
 from .nodes_image import *
 from .nodes_io import *
 from .nodes_latent import *
@@ -72,9 +71,6 @@ from .nodes_loaders import *
 from .nodes_utilities import *
 from .nodes_video import *
 from .nodes_writing import *
-
-async def comfy_entrypoint() -> FilmAuteurH3Extension:
-    return FilmAuteurH3Extension()
 
 @server.PromptServer.instance.routes.get("/gemini/get_files")
 async def get_files_in_directory(request):
@@ -110,13 +106,11 @@ NODE_CLASS_MAPPINGS = {
     "triXope EnsureDirectoryNode": EnsureDirectoryNode,
     "triXope File Copier": FileCopier,
     "triXope FilenameFromDirectory": FilenameFromDirectory,
-    "triXope FilmAuteurH3": FilmAuteurH3,
     "triXope FilmAuteur_LTX": FilmAuteur_LTX,
     "triXope FinalFrameSelector": FinalFrameSelector,
     "triXope FirstFrameSelector": FirstFrameSelector,
     "triXope GroupMonitor": GroupMonitor,
-#    "triXope H3FL2VAandRef2VA": H3FL2VAandRef2VA,
-#    "triXope H3SlidingContextSampler": H3SlidingContextSampler,
+    "triXope FilmAuteurStudio": FilmAuteurStudio,
     "triXope HistogramMatchHSV": HistogramMatchNode,
     "triXope Image Sequence Preview": PreviewAnimation,
     "triXope ImageBatchSelector": ImageBatchSelector,
@@ -125,6 +119,7 @@ NODE_CLASS_MAPPINGS = {
     "triXope Load (Outfit) Image": ImageOutfitLoader,
     "triXope Load (Scene) Image": ImageSceneLoader,
     "triXope LoadAndConcatVideoLatentsFromDir": LoadAndConcatVideoLatentsFromDir,
+    "triXope LoadAudio": LoadAudio,
     "triXope LoadText": LoadText,
     "triXope LTXV_ETA_Display": LTXV_ETA_Display,
     "triXope LTXVDirectoryVideoDecoder": LTXVDirectoryVideoDecoder,
@@ -148,12 +143,10 @@ NODE_CLASS_MAPPINGS = {
     "triXope text_switch": text_switch,
     "triXope TextSaver": triXopeTextSaver,
     "triXope ToggleFolderSaver": ToggleFolderSaver,
-    "triXope UltimateSDUpscaleMiniMaxH3": UltimateSDUpscaleMiniMaxH3,
     "triXope UniversalLoaderMultiGPU": TriXopeUniversalLoaderMultiGPU,
     "triXope VAEDecodeBatched_Native": Trixope_VAEDecodeBatched_Native,
     "triXope Video_Upscale_To_Dimensions": Video_Upscale_To_Dimensions,
     "triXope VideoPreview": triXope_VideoPreview,
-    "triXope VideoTimelineEditor": VideoTimelineEditor,
     "triXope WanDirectoryVideoDecoder": WanDirectoryVideoDecoder,
     "triXope WanVAEDecodeBatched": Trixope_WanVAEDecodeBatched,
     "triXope WanVAEEncodeBatched": Trixope_WanVAEEncodeBatched,
@@ -175,13 +168,11 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "triXope EnsureDirectoryNode": "Δ Create Directory",
     "triXope File Copier": "Δ File Copier",
     "triXope FilenameFromDirectory": "Δ Filename Extractor",
-    "triXope FilmAuteurH3": "Δ Film Auteur (H3)",
     "triXope FilmAuteur_LTX": "Δ Film Auteur (LTX)",
     "triXope FinalFrameSelector": "Δ Final Frame Selector",
     "triXope FirstFrameSelector": "Δ First Frame Selector",
     "triXope GroupMonitor": "Δ Group Monitor",
-#    "triXope H3FL2VAandRef2VA": "Δ H3 Conditioner",
-#    "triXope H3SlidingContextSampler": "Δ H3 Sampler",
+    "triXope FilmAuteurStudio": "Δ Film Auteur Studio",
     "triXope HistogramMatchHSV": "Δ HSV 🎨",
     "triXope Image Sequence Preview": "Δ Image Sequence Preview",
     "triXope ImageBatchSelector": "Δ Image Batch Filter",
@@ -190,6 +181,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "triXope Load (Outfit) Image": "Δ Load (Outfit) Image",
     "triXope Load (Scene) Image": "Δ Load (Scene) Image",
     "triXope LoadAndConcatVideoLatentsFromDir": "Δ Load Video Latent",
+    "triXope LoadAudio": "Δ Load Audio",
     "triXope LoadText": "Δ Load Text",
     "triXope LTXV_ETA_Display": "Δ LTXV Real-Time ETA",
     "triXope LTXVDirectoryVideoDecoder": "Δ LTXV Directory Video Decoder",
@@ -213,12 +205,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "triXope text_switch": "Δ Text Switch",
     "triXope TextSaver": "Δ Text Saver",
     "triXope ToggleFolderSaver": "Δ Save Image",
-    "triXope UltimateSDUpscaleMiniMaxH3": "Δ H3 Upscaler",
     "triXope UniversalLoaderMultiGPU": "Δ Universal Loader (MultiGPU)",
     "triXope VAEDecodeBatched_Native": "Δ VAE Decode Batched (Native)",
     "triXope Video_Upscale_To_Dimensions": "Δ Video Upscale To Dimensions",
     "triXope VideoPreview": "Δ Video Preview",
-    "triXope VideoTimelineEditor": "Δ Video Timeline Editor",
     "triXope WanDirectoryVideoDecoder": "Δ Wan Directory Video Decoder",
     "triXope WanVAEDecodeBatched": "Δ VAE Decode Batched (WanVideo)",
     "triXope WanVAEEncodeBatched": "Δ VAE Encode Batched (WanVideo)",

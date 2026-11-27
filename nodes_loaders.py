@@ -17,7 +17,11 @@ import folder_paths
 import comfy.sd
 import comfy.utils
 import comfy.model_management as mm
-from .device_manager import get_available_devices, select_optimal_devices
+from .device_manager import (
+    get_available_devices,
+    preferred_device,
+    select_optimal_devices,
+)
 from .autogpu_pytorch import resolve_clip_type, FULL_MODEL_TYPES
 from .gguf_support import (
     is_gguf_file,
@@ -30,6 +34,73 @@ from .gguf_support import (
 )
 
 logger = logging.getLogger("AutoMultiGPU.triXope")
+
+
+def _load_diffusion_model(unet_name, device, weight_dtype):
+    """Load one UNet/DiT (safetensors or GGUF) onto the requested device."""
+    unet_path = resolve_unet_path(unet_name)
+    if is_gguf_file(unet_path):
+        dequant = weight_dtype if weight_dtype in ["float16", "bfloat16", "float32"] else "default"
+        return load_unet_gguf_on_device(unet_path, target_device=device, dequant_dtype=dequant)
+    model_options = {
+        "load_device": torch.device(device),
+        "offload_device": mm.unet_offload_device(),
+    }
+    if weight_dtype == "fp8_e4m3fn":
+        model_options["dtype"] = torch.float8_e4m3fn
+    elif weight_dtype == "fp8_e4m3fn_fast":
+        model_options["dtype"] = torch.float8_e4m3fn
+        model_options["fp8_optimizations"] = True
+    elif weight_dtype == "fp8_e5m2":
+        model_options["dtype"] = torch.float8_e5m2
+    elif weight_dtype == "float16":
+        model_options["dtype"] = torch.float16
+    elif weight_dtype == "bfloat16":
+        model_options["dtype"] = torch.bfloat16
+    elif weight_dtype == "float32":
+        model_options["dtype"] = torch.float32
+    return comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
+
+
+def _load_vae(vae_name):
+    """Load one VAE file, or return None for the 'none' placeholder."""
+    if not vae_name or vae_name == "none":
+        return None
+    vae_path = folder_paths.get_full_path("vae", vae_name)
+    return comfy.sd.VAE(sd=comfy.utils.load_torch_file(vae_path))
+
+
+def _apply_attention_backend(model, backend):
+    """Pin one loaded model to the selected dense attention implementation.
+
+    Mirrors ComfyUI's ModelAttentionBackend node. ``ComfyUI default`` (and an
+    empty selection) leaves the process-wide backend from the startup flags
+    untouched. Older ComfyUI builds do not expose the backend registry, so
+    there the model is returned unchanged as well.
+    """
+    if model is None or backend in (None, "", "ComfyUI default"):
+        return model
+    try:
+        from comfy.ldm.modules import attention
+    except ImportError:
+        return model
+    name = {
+        "comfy kitchen attention": "comfy_kitchen_int8",
+        "pytorch attention": "pytorch",
+    }.get(backend, "pytorch")
+    if name == "comfy_kitchen_int8" and not getattr(attention, "COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE", False):
+        logger.warning("Comfy Kitchen attention is unavailable; using PyTorch attention for this model.")
+        name = "pytorch"
+    pick = getattr(attention, "get_attention_function", None)
+    if pick is None or not hasattr(model, "set_model_optimized_attention"):
+        return model
+    attention_function = pick(name, None)
+    if attention_function is None:
+        logger.warning("Attention backend '%s' is unavailable; using PyTorch attention.", backend)
+        attention_function = pick("pytorch")
+    patched = model.clone()
+    patched.set_model_optimized_attention(attention_function)
+    return patched
 
 
 class TriXopeUniversalLoaderMultiGPU:
@@ -49,9 +120,11 @@ class TriXopeUniversalLoaderMultiGPU:
         return {
             "required": {
                 "unet_name": (unet_files, {"tooltip": "Select UNet / DiT model (.safetensors or .gguf)"}),
+                "image_unet_name": (["none"] + unet_files, {"default": "none", "tooltip": "Optional separate UNet / DiT for IMAGE_MODEL; none reuses the video UNet"}),
                 "clip_name1": (clip_files, {"default": clip_files[1] if len(clip_files) > 1 else "none", "tooltip": "First Text Encoder (.safetensors or .gguf)"}),
                 "clip_name2": (clip_files, {"default": "none", "tooltip": "Optional Second Text Encoder (e.g. T5 / CLIP-G / Llama)"}),
-                "vae_name": (vae_files, {"default": vae_files[1] if len(vae_files) > 1 else "none", "tooltip": "Primary VAE model (for Image/Video)"}),
+                "vae_name": (vae_files, {"default": vae_files[1] if len(vae_files) > 1 else "none", "tooltip": "Primary VAE model for video"}),
+                "image_vae_name": (vae_files, {"default": "none", "tooltip": "Optional VAE model for images"}),
                 "audio_vae_name": (vae_files, {"default": "none", "tooltip": "Optional Audio VAE model"}),
                 "model_type": (FULL_MODEL_TYPES, {"default": "auto", "tooltip": "Comprehensive Architecture Model Type"}),
                 "distribution_mode": ([
@@ -62,23 +135,26 @@ class TriXopeUniversalLoaderMultiGPU:
             },
             "optional": {
                 "weight_dtype": (["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2", "float16", "bfloat16", "float32"], {"default": "default"}),
-                "manual_unet_device": (devices, {"default": "cuda:0" if "cuda:0" in devices else "cpu"}),
-                "manual_clip_device": (devices, {"default": "cuda:1" if "cuda:1" in devices else "cpu"}),
-                "manual_vae_device": (devices, {"default": "cuda:1" if "cuda:1" in devices else "cpu"}),
+                "manual_unet_device": (devices, {"default": preferred_device(devices)}),
+                "manual_clip_device": (devices, {"default": "cuda:1" if "cuda:1" in devices else preferred_device(devices)}),
+                "manual_vae_device": (devices, {"default": "cuda:1" if "cuda:1" in devices else preferred_device(devices)}),
+                "model_attention_backend": (["ComfyUI default", "pytorch attention", "comfy kitchen attention"], {"default": "ComfyUI default", "tooltip": "Leave on ComfyUI default to keep the app-wide attention backend; the other choices pin both loaded models"}),
             }
         }
 
-    RETURN_TYPES = ("MODEL", "CLIP", "VAE", "VAE")
-    RETURN_NAMES = ("MODEL", "CLIP", "VAE", "AUDIO_VAE")
+    RETURN_TYPES = ("MODEL", "MODEL", "CLIP", "VAE", "VAE", "VAE")
+    RETURN_NAMES = ("MODEL", "IMAGE_MODEL", "CLIP", "VIDEO_VAE", "IMAGE_VAE", "AUDIO_VAE")
     FUNCTION = "load_all"
     CATEGORY = "triXope/loaders"
     TITLE = "triXope Universal Loader (MultiGPU + Audio VAE)"
-    DESCRIPTION = "Loads UNet, Dual/Single CLIP, Image/Video VAE, and optional Audio VAE with multi-GPU distribution."
+    DESCRIPTION = "Loads video and image UNets, Dual/Single CLIP, video/image/audio VAEs, and applies the selected attention backend."
 
-    def load_all(self, unet_name, clip_name1, clip_name2, vae_name, audio_vae_name="none",
-                 model_type="auto", distribution_mode="Auto: UNet GPU0 / Encoders GPU1",
+    def load_all(self, unet_name, image_unet_name, clip_name1, clip_name2, vae_name,
+                 image_vae_name, audio_vae_name, model_type="auto",
+                 distribution_mode="Auto: UNet GPU0 / Encoders GPU1",
                  weight_dtype="default", manual_unet_device="cuda:0",
-                 manual_clip_device="cuda:1", manual_vae_device="cuda:1"):
+                 manual_clip_device="cuda:1", manual_vae_device="cuda:1",
+                 model_attention_backend="ComfyUI default"):
 
         unet_dev, clip_dev, vae_dev = select_optimal_devices(
             mode=distribution_mode,
@@ -89,30 +165,12 @@ class TriXopeUniversalLoaderMultiGPU:
 
         logger.info(f"triXope Loader: Starting loading for {model_type} (UNet->{unet_dev}, CLIP->{clip_dev}, VAEs->{vae_dev})...")
 
-        # 1. Load UNet
-        unet_path = resolve_unet_path(unet_name)
-        if is_gguf_file(unet_path):
-            dequant = weight_dtype if weight_dtype in ["float16", "bfloat16", "float32"] else "default"
-            model = load_unet_gguf_on_device(unet_path, target_device=unet_dev, dequant_dtype=dequant)
-        else:
-            model_options = {
-                "load_device": torch.device(unet_dev),
-                "offload_device": mm.unet_offload_device()
-            }
-            if weight_dtype == "fp8_e4m3fn":
-                model_options["dtype"] = torch.float8_e4m3fn
-            elif weight_dtype == "fp8_e4m3fn_fast":
-                model_options["dtype"] = torch.float8_e4m3fn
-                model_options["fp8_optimizations"] = True
-            elif weight_dtype == "fp8_e5m2":
-                model_options["dtype"] = torch.float8_e5m2
-            elif weight_dtype == "float16":
-                model_options["dtype"] = torch.float16
-            elif weight_dtype == "bfloat16":
-                model_options["dtype"] = torch.bfloat16
-            elif weight_dtype == "float32":
-                model_options["dtype"] = torch.float32
-            model = comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
+        # 1. Load the video UNet and the optional image UNet
+        model = _load_diffusion_model(unet_name, unet_dev, weight_dtype)
+        same_image_model = image_unet_name in (None, "", "none") or image_unet_name == unet_name
+        image_model = model if same_image_model else _load_diffusion_model(
+            image_unet_name, unet_dev, weight_dtype
+        )
 
         # 2. Load CLIP
         clip = None
@@ -142,20 +200,28 @@ class TriXopeUniversalLoaderMultiGPU:
                     model_options={"load_device": torch.device(clip_dev), "offload_device": torch.device("cpu")}
                 )
 
-        # 3. Load Image/Video VAE
-        vae = None
-        if vae_name != "none":
-            vae_path = folder_paths.get_full_path("vae", vae_name)
-            vae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(vae_path))
+        # 3. Load the video VAE and the optional image VAE
+        video_vae = _load_vae(vae_name)
+        image_vae = None
+        if image_vae_name and image_vae_name != "none":
+            image_vae = video_vae if image_vae_name == vae_name else _load_vae(image_vae_name)
 
         # 4. Load Audio VAE
-        audio_vae = None
-        if audio_vae_name != "none":
-            audio_vae_path = folder_paths.get_full_path("vae", audio_vae_name)
-            audio_vae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(audio_vae_path))
+        audio_vae = _load_vae(audio_vae_name)
 
-        logger.info(f"✅ triXope Loader: Successfully loaded components (Image/Video VAE: {vae_name != 'none'}, Audio VAE: {audio_vae_name != 'none'})")
-        return (model, clip, vae, audio_vae)
+        # 5. Pin the selected attention backend on every loaded model
+        model = _apply_attention_backend(model, model_attention_backend)
+        image_model = model if same_image_model else _apply_attention_backend(
+            image_model, model_attention_backend
+        )
+
+        logger.info(
+            "✅ triXope Loader: Successfully loaded components (Image model: %s, "
+            "Video VAE: %s, Image VAE: %s, Audio VAE: %s, Attention: %s)",
+            not same_image_model, vae_name != "none",
+            image_vae is not None, audio_vae_name != "none", model_attention_backend,
+        )
+        return (model, image_model, clip, video_vae, image_vae, audio_vae)
 
 # --- moved from EfficientImageBatchLoader.py --------------------------------
 import os

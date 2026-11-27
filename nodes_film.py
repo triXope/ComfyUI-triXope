@@ -1,16 +1,19 @@
 """triXope ComfyUI nodes — MiniMax H3 and LTXV film generation pipelines.
 
-Every node class in this module is registered in the pack's top-level
-``__init__.py`` and appears in the ComfyUI node menu under ``triXope/film``.
-The module also holds the private helpers those nodes need.
+``FilmAuteur_LTX`` is the only node class in this module; it is registered in
+the pack's top-level ``__init__.py`` and appears in the ComfyUI node menu
+under ``triXope/film``. The rest of the module holds the helpers that node
+needs, plus the internal MiniMax H3 render engine (``H3Conditioner``,
+``H3SlidingSampler``, ``H3FilmEngine`` and ``H3UpscaleEngine``) that Film
+Auteur Studio calls directly. Those engine classes are deliberately not
+ComfyUI nodes and never appear in the node menu.
 """
 
 # --- moved from Film_Auteur_H3.py -------------------------------------------
-# Combined MiniMax H3 conditioner and sampler node.
-# This node composes the existing H3 FL2VA/Ref2VA conditioner and sliding
-# context sampler in sequence, while exposing their controls and outputs from one
-# node. The original nodes remain available as independent backups.
-# 
+# MiniMax H3 render engine behind Film Auteur Studio: a conditioning pass, a
+# sliding-context sampling pass and the per-shot film pass that composes them.
+# None of these classes is registered as a ComfyUI node.
+
 import math
 import re
 
@@ -18,12 +21,13 @@ import torch
 import nodes
 import node_helpers
 import comfy.model_management
+import comfy.model_sampling
 import comfy.nested_tensor
 import comfy.samplers
 import comfy.sample
 import comfy.utils
 import latent_preview
-from comfy_api.latest import ComfyExtension, io
+from comfy_api.latest import io
 from comfy_extras.nodes_minimax_h3 import (
     _empty_av_latent,
     _resize,
@@ -36,9 +40,19 @@ from comfy_extras.nodes_minimax_h3 import (
 
 from .core import (
     AUDIO_LATENT_FPS,
+    dlss_label_scale,
+    dlss_size_label,
     explicit_transition_mode,
     FRAME_PER_TOKEN,
+    H3_AUDIO_SAFE_TOKENS,
+    H3_AUDIO_SAFE_WINDOW_FRAMES,
+    H3_REFERENCE_MIN_SHORT_EDGE,
     frames_to_audio_latents,
+    h3_reference_budget,
+    h3_reference_pixels,
+    h3_reference_rows,
+    h3_reference_sizes,
+    h3_video_latents_for_frames,
     parse_timestamp,
     parse_timestamped_beats,
     plan_windows,
@@ -107,10 +121,31 @@ def _prompt_runtime_seconds(prompt):
     return max(ends, default=0.0)
 
 
-class H3FL2VAandRef2VA(io.ComfyNode):
+def _h3_prompt_tokens(clip, prompt):
+    """Text tokens H3's pack spends on this prompt, before any reference rows."""
+    try:
+        encoded = clip.encode_from_tokens_scheduled(clip.tokenize(prompt))
+        return int(encoded[0][0].shape[1])
+    except Exception as error:  # a measurement must never block a render
+        print(f"[H3Conditioner] could not measure the prompt ({error}); "
+              "estimating its H3 token count from length")
+        return max(256, len(str(prompt or "")) // 4)
+
+
+def _h3_reference_video_frames(frames):
+    """Pixel frames H3 reads from a reference video: up to 15s on its 17j+5 grid."""
+    n = min(int(frames.shape[0]), 15 * FPS)
+    if n < 5:
+        raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
+    while n % 17 != 5:
+        n -= 1
+    return n
+
+
+class H3Conditioner:
     """
     Union of MiniMaxH3ImageToVideo (fl2va keyframes) and
-    MiniMaxH3ReferenceToVideo (ref2va references) inputs, in one node.
+    MiniMaxH3ReferenceToVideo (ref2va references) inputs, in one pass.
 
     - keyframes: a batch of N images anchored at real frame positions, spread
       evenly across the clip (image 1 = first frame, image N = last frame,
@@ -124,98 +159,12 @@ class H3FL2VAandRef2VA(io.ComfyNode):
     """
 
     @classmethod
-    def define_schema(cls):
-        return io.Schema(
-            node_id="H3FL2VAandRef2VA",
-            display_name="Δ H3 Conditioner",
-            description=(
-                "Combined fl2va + ref2va conditioning for MiniMax H3. "
-                "Supports N evenly-spaced keyframes (first..last) AND <Picture i> / <Video k> / "
-                "<Audio j> references in the same conditioning payload."
-            ),
-            category="triXope/film",
-            inputs=[
-                io.Clip.Input("clip"),
-                io.Vae.Input("vae"),
-                io.Vae.Input("audio_vae"),
-                io.String.Input("prompt", multiline=True, dynamic_prompts=True),
-                io.Int.Input("width", default=1344, min=32, max=nodes.MAX_RESOLUTION, step=32),
-                io.Int.Input("height", default=768, min=32, max=nodes.MAX_RESOLUTION, step=32),
-                io.Int.Input(
-                    "length", default=124, min=5, max=1000008, step=17,
-                    tooltip="Frame count at 24 fps, snapped up to the model's 17k+5 grid "
-                            "(124 = ~5s; trained range is ~124-362, longer is untested)",
-                ),
-                io.Combo.Input("mode", options=["text", "reference", "keyframes", "all"], default="reference",
-                               tooltip="text: prompt only; reference: text plus reference inputs, no keyframes; keyframes: text plus keyframes, no reference inputs; all: keyframes and reference inputs together, so a pinned shot keeps its identity references."),
-
-                # --- keyframes (generalised fl2va) ---
-                io.Image.Input(
-                    "keyframes", optional=True,
-                    tooltip="Batch of keyframe images, evenly distributed across the clip. "
-                            "Image 1 = first frame, last image = last frame, the rest are "
-                            "spaced evenly in between (3 images -> start/middle/end; "
-                            "4 images in 9s -> 0s, 3s, 6s, 9s). A single image is the first frame.",
-                ),
-
-                # --- from MiniMaxH3ReferenceToVideo (ref2va) ---
-                io.Combo.Input(
-                    "ref_image_size", options=["match", "max", "mixed"], default="mixed",
-                    tooltip="Reference image sizing. 'match' scales each ref (down only, "
-                            "keeping aspect) to the generation's pixel area; 'max' uses the "
-                            "reference pipeline's 2048px short edge for best identity "
-                            "fidelity; 'mixed' keeps character sheets at 'max' and everything "
-                            "else at 'match'. Reference tokens ride through every sampling "
-                            "step, so 'max' can be several times slower.",
-                ),
-                io.Combo.Input(
-                    "ref_alpha", options=["off", "white", "black", "gray", "transparent"], default="off",
-                    tooltip="off applies no alpha compositing or background removal; H3 still aligns image size and VAE-encodes it, so this is not pixel pass-through and alpha is not preserved as alpha. 'transparent' uses input alpha or removes an opaque background with ComfyUI BiRefNet, then composites onto black. Opaque images need a model in models/background_removal.",
-                ),
-                io.Image.Input(
-                    "ref_image_batch", optional=True,
-                    tooltip="Single batch of reference images. Frame 1 becomes ref_image_1, "
-                            "Frame 2 becomes ref_image_2, etc.",
-                ),
-                io.Autogrow.Input(
-                    "ref_videos", optional=True,
-                    template=io.Autogrow.TemplateNames(
-                        input=io.Image.Input(
-                            "ref_video", tooltip="Reference video frames at 24 fps (2-15s)"
-                        ),
-                        names=[f"ref_video_{i}" for i in range(1, 5)], # 1 through 4
-                        min=0,
-                    ),
-                ),
-                io.Autogrow.Input(
-                    "ref_video_audios", optional=True,
-                    template=io.Autogrow.TemplateNames(
-                        input=io.Audio.Input(
-                            "ref_video_audio",
-                            tooltip="Soundtrack of the same-numbered reference video",
-                        ),
-                        names=[f"ref_video_audio_{i}" for i in range(1, 5)], # 1 through 4
-                        min=0,
-                    ),
-                ),
-                io.Autogrow.Input(
-                    "ref_audios", optional=True,
-                    template=io.Autogrow.TemplateNames(
-                        input=io.Audio.Input("ref_audio", tooltip="Standalone reference audio"),
-                        names=[f"ref_audio_{i}" for i in range(1, 5)], # 1 through 4
-                        min=0,
-                    ),
-                ),
-            ],
-            outputs=[io.Conditioning.Output(display_name="positive"), io.Latent.Output()],
-        )
-
-    @classmethod
     def execute(
         cls, clip, vae, audio_vae, prompt, width, height, length,
         mode="reference", keyframes=None,
         ref_image_size="mixed",
         ref_alpha="off",
+        ref_token_short_edge=1024,
         ref_image_batch=None,
         ref_videos=None, ref_video_audios=None, ref_audios=None,
         cross_shot_video_reference=None,
@@ -248,7 +197,7 @@ class H3FL2VAandRef2VA(io.ComfyNode):
         timed_length = math.ceil(runtime_seconds * FPS) if runtime_seconds else length
         effective_length = max(length, timed_length)
         if effective_length > length:
-            print(f"[H3FL2VAandRef2VA] Extending latent to {runtime_seconds:.3f}s ({effective_length} requested frames) from timed prompt.")
+            print(f"[H3Conditioner] Extending latent to {runtime_seconds:.3f}s ({effective_length} requested frames) from timed prompt.")
         latent, frame_count = _empty_av_latent(width, height, effective_length)
 
         # ---------- keyframes: N images evenly spread over the clip ----------
@@ -276,15 +225,19 @@ class H3FL2VAandRef2VA(io.ComfyNode):
                 raw_ref_images.append(ref_image_batch[i:i + 1])
 
         # --- diagnostics: what actually arrived as references ---
-        print(f"[H3FL2VAandRef2VA] keyframes={0 if keyframes is None else keyframes.shape[0]} "
+        print(f"[H3Conditioner] keyframes={0 if keyframes is None else keyframes.shape[0]} "
               f"ref_images={len(raw_ref_images)} ref_image_size={ref_image_size}")
         _warn_dangling_references(
             prompt, len(raw_ref_images),
             len([name for name in (ref_videos or {}) if name != "ref_video_cross_shot"]),
         )
         for _i, _img in enumerate(raw_ref_images, 1):
-            print(f"[H3FL2VAandRef2VA]   ref {_i}: shape={tuple(_img.shape)} "
+            print(f"[H3Conditioner]   ref {_i}: shape={tuple(_img.shape)} "
                   f"min={float(_img.min()):.3f} max={float(_img.max()):.3f} mean={float(_img.mean()):.3f}")
+        if len(raw_ref_images) > 4 and int(ref_token_short_edge or 0) > 0:
+            print(f"[H3Conditioner] ref tokenizer cap: {int(ref_token_short_edge)}px short edge "
+                  f"for {len(raw_ref_images)} references; the VAE copy is sized by the "
+                  "audio-safe pack budget")
 
         # "off" intentionally leaves each input tensor untouched here; the
         # normal H3 size alignment and VAE encoding still happen below.
@@ -310,57 +263,126 @@ class H3FL2VAandRef2VA(io.ComfyNode):
             # cheap size with no hint, so treat cited pictures as identity-bearing instead.
             if re.search(r"<Picture\s+\d+>", str(prompt or "")):
                 character_pictures = set(range(1, len(raw_ref_images) + 1))
-                print("[H3FL2VAandRef2VA] ref_image_size=mixed found no character-sheet note; "
+                print("[H3Conditioner] ref_image_size=mixed found no character-sheet note; "
                       "sizing every cited reference at the 2048px character target.")
             else:
-                print("[H3FL2VAandRef2VA] ref_image_size=mixed found no <Picture N> citations; "
+                print("[H3Conditioner] ref_image_size=mixed found no <Picture N> citations; "
                       "references use the cheaper match size.")
+        # ---------- reference sizing: decided before either encoder runs ----------
+        # H3 packs the prompt, one sampling window's video and audio rows, and
+        # every reference into one sequence. Past ~34k packed tokens its audio
+        # branch returns the silence latent while the video stays correct, so
+        # each reference is sized here, at the pixel level, before the Qwen
+        # vision tokens and the VAE latents exist. Keyframes are left alone: a
+        # pinned frame has to keep the shot's own canvas.
+        image_pixels = []
         for index, img in enumerate(raw_ref_images, 1):
-            h, w = img.shape[1], img.shape[2]
+            h, w = int(img.shape[1]), int(img.shape[2])
             if ref_image_size == "match" or (ref_image_size == "mixed" and index not in character_pictures):
                 scale = min(1.0, math.sqrt((width * height) / (w * h)))
             else:
                 scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(w, h))
-            tw = max(CANVAS_MULTIPLE, round(w * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-            th = max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-            resized = _resize(img, tw, th, "disabled")
-            z = vae.encode(resized)
-            # In off mode, let the vision-token path see the original reference
-            # tensor; keep the aligned copy only for H3's required VAE latent.
-            tokenizer_image = img if ref_alpha == "off" else resized
-            ref_items.append({"type": "image", "data": tokenizer_image})
-            ref_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
+            image_pixels.append(h3_reference_pixels(w, h, scale))
 
-        ref_video_audios = ref_video_audios or {}
+        video_pixels = {}
         for name, video_frames in (ref_videos or {}).items():
             if video_frames is None:
                 continue
-            soundtrack = ref_video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
-            vh, vw = video_frames.shape[1], video_frames.shape[2]
+            vh, vw = int(video_frames.shape[1]), int(video_frames.shape[2])
             cw, ch = adapt_canvas(vw, vh)
             if vw * vh < cw * ch:
                 cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
                 ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-            frames = _resize(video_frames, cw, ch, "disabled")
-            if frames.shape[0] > frame_count:
-                frames = frames[:frame_count]
-            n = frames.shape[0]
-            if n < 5:
-                raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
-            while n % 17 != 5:
-                n -= 1
-            frames = frames[:n]
+            video_pixels[name] = (
+                ch, cw, h3_video_latents_for_frames(_h3_reference_video_frames(video_frames)),
+            )
+
+        references = [(f"ref {index}", th, tw, 1)
+                      for index, (th, tw) in enumerate(image_pixels, 1)]
+        references += [(f"video {name}", ch, cw, frames)
+                       for name, (ch, cw, frames) in video_pixels.items()]
+        budget_rows, window_rows, prompt_rows = h3_reference_budget(
+            width, height, frame_count, _h3_prompt_tokens(clip, prompt)
+        )
+        targets = h3_reference_sizes(
+            [(th, tw, frames) for _label, th, tw, frames in references], budget_rows
+        )
+        print(
+            "[H3Conditioner] H3 audio-safe pack (%d tokens): one window ~%d rows + "
+            "prompt/beats ~%d rows leaves ~%d rows for %d reference%s"
+            % (H3_AUDIO_SAFE_TOKENS, window_rows, prompt_rows, max(0, budget_rows),
+               len(references), "" if len(references) == 1 else "s")
+        )
+        if budget_rows <= 0:
+            print(
+                "[H3Conditioner] the window and prompt alone fill the audio-safe "
+                "pack; references keep their full size and the sampler reports "
+                "the real length"
+            )
+        chosen = targets or [(th, tw) for _label, th, tw, _frames in references]
+        for (label, th, tw, frames), (chosen_h, chosen_w) in zip(references, chosen):
+            change = "" if (chosen_h, chosen_w) == (th, tw) else " -> %dx%d" % (chosen_w, chosen_h)
+            print(
+                "[H3Conditioner]   reference %s: %dx%d (%d frame%s)%s = %d packed rows"
+                % (label, tw, th, frames, "" if frames == 1 else "s",
+                   change, h3_reference_rows(chosen_h, chosen_w, frames))
+            )
+        if targets is not None and sum(
+            h3_reference_rows(chosen_h, chosen_w, frames)
+            for (_label, _th, _tw, frames), (chosen_h, chosen_w) in zip(references, chosen)
+        ) > budget_rows:
+            print(
+                "[H3Conditioner] references are at their %dpx minimum short edge "
+                "and still over the budget; this pass stays above the audio-safe "
+                "length" % H3_REFERENCE_MIN_SHORT_EDGE
+            )
+
+        image_targets = chosen[:len(image_pixels)]
+        for index, (img, (th, tw)) in enumerate(zip(raw_ref_images, image_targets), 1):
+            resized = _resize(img, tw, th, "disabled")
+            z = vae.encode(resized)
+            # In off mode, let the vision-token path see the original reference
+            # tensor; keep the aligned copy only for H3's required VAE latent.
+            # A reference the budget shrank goes to the tokenizer at that size,
+            # or the Qwen vision tokens would carry the full-resolution cost the
+            # pack is trying to shed.
+            capped = (th, tw) != image_pixels[index - 1]
+            tokenizer_image = img if ref_alpha == "off" and not capped else resized
+            token_edge = int(ref_token_short_edge or 0)
+            if token_edge > 0 and len(raw_ref_images) > 4:
+                token_h, token_w = int(tokenizer_image.shape[1]), int(tokenizer_image.shape[2])
+                if min(token_h, token_w) > token_edge:
+                    token_scale = token_edge / float(min(token_h, token_w))
+                    token_w = max(CANVAS_MULTIPLE, round(token_w * token_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                    token_h = max(CANVAS_MULTIPLE, round(token_h * token_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                    tokenizer_image = _resize(tokenizer_image, token_w, token_h, "disabled")
+            ref_items.append({"type": "image", "data": tokenizer_image})
+            ref_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
+
+        # Reference-video audio is never used. A reference clip's track is not
+        # a voice reference, and a silent one steers H3 to render silence;
+        # only the character voice references below are encoded as audio.
+        if any(audio is not None for audio in (ref_video_audios or {}).values()):
+            print(
+                "[H3Conditioner] reference-video audio ignored: only character "
+                "voice references are used"
+            )
+        ref_video_audios = {}
+        cross_shot_video_audio = None
+        for name, video_frames in (ref_videos or {}).items():
+            if video_frames is None:
+                continue
+            ch, cw, _latent_frames = video_pixels[name]
+            # A reference video is read whole: H3 takes up to 15s of it, so a
+            # 360 location orbit is not cut down to the shot's own length
+            # (which kept only the first moment of the turn).
+            frames = _resize(
+                video_frames[:_h3_reference_video_frames(video_frames)], cw, ch, "disabled"
+            )
             z = vae.encode(frames)
+            # A reference video is visual only: no audio latent and no audio
+            # reference item is ever attached to it.
             audio_latent, ref_audio_t = (None, 0)
-            if soundtrack is not None:
-                audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, soundtrack)
-                ref_items.append({"type": "audio"})
-            elif name == "ref_video_cross_shot" and cross_shot_video_audio is not None:
-                # Voice continuity: the previous shot's own audio rides with its visual tail,
-                # so the next shot keeps the same voice, accent and room tone.
-                audio_latent = cross_shot_video_audio
-                ref_audio_t = int(audio_latent.shape[-1])
-                ref_items.append({"type": "audio"})
             sample_idx = list(range(0, frames.shape[0], FPS // 2))
             qwen_frames = frames[sample_idx]
             ref_items.append({
@@ -674,47 +696,137 @@ def _denoise_sigmas(model, scheduler, steps, denoise=1.0):
     return sigmas[-(steps + 1):]
 
 
-class H3SlidingContextSampler(io.ComfyNode):
-    @classmethod
-    def define_schema(cls):
-        return io.Schema(
-            node_id="H3SlidingContextSampler",
-            display_name="Δ H3 Sampler",
-            category="triXope/film",
-            description=(
-                "Sampler replacement for MiniMax H3. Sliding windows continue from generated AV overlap by default; "
-                "explicit cut/dissolve cues can change the join."
-            ),
-            inputs=[
-                io.Model.Input("model"),
-                io.Conditioning.Input("positive"),
-                io.Latent.Input("latent"),
-                io.Clip.Input("clip", optional=True,
-                              tooltip="Connect the same MiniMax H3 CLIP used to encode the static base conditioning when timestamped beats are provided."),
-                io.String.Input("story_beats", default="", multiline=True,
-                                tooltip="Optional timestamp script: [00:00:05-00:00:12] beat or [00:00:12] beat. Keep this script out of the base conditioning prompt."),
-                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff,
-                             control_after_generate=True),
-                io.Int.Input("steps", default=20, min=1, max=1000),
-                io.Combo.Input("sampler_name", options=comfy.samplers.SAMPLER_NAMES,
-                               default="euler"),
-                io.Combo.Input("scheduler", options=comfy.samplers.SCHEDULER_NAMES,
-                               default="beta"),
-                io.Int.Input("window_frames", default=124, min=22, max=362, step=17,
-                             tooltip="H3-aligned frames per window; 124 frames is about 5.2 seconds."),
-                io.Int.Input("overlap_frames", default=39, min=22, max=192, step=17,
-                             tooltip="H3-aligned overlap; 39 frames is about 1.6 seconds."),
-                io.String.Input("transition_prompt", default="", multiline=True,
-                                tooltip="Paste any transition wording from the actual positive prompt here for mode detection. This text does not alter conditioning; encoded positive text cannot be read back by the sampler."),
-                io.Combo.Input("transition_mode", options=["auto", "continue", "crossfade"], default="auto",
-                               tooltip="Auto continues by default; explicit timestamped story-beat cues override the join. transition_prompt can request a global cut/crossfade. Continue ignores cues; crossfade always blends."),
-                io.Boolean.Input("sliding_windows", default=True,
-                                 tooltip="Off runs one H3 sampling pass. On samples sequential windows and carries the previous AV overlap as preserved context."),
-                io.Boolean.Input("enforce_cuts", default=True,
-                                 tooltip="When enabled, a story-beat start within a sliding overlap forces a hard cut there; previous AV context is not carried across that boundary."),
-            ],
-            outputs=[io.Latent.Output(display_name="output")],
+#: MiniMax H3's trained video/audio flow shifts. The stock workflow applies
+#: them with the MiniMaxH3SigmaShift node; H3FilmEngine replaces that
+#: workflow, so it has to apply them itself.
+H3_SIGMA_SHIFT_VIDEO = 12.0
+H3_SIGMA_SHIFT_AUDIO = 3.0
+
+
+def _h3_sampling_object(model):
+    """The model's ``model_sampling``, from a ModelPatcher or a bare model."""
+    getter = getattr(model, "get_model_object", None)
+    if callable(getter):
+        try:
+            sampling = getter("model_sampling")
+        except Exception:
+            sampling = None
+        if sampling is not None:
+            return sampling
+    base = getattr(model, "model", model)
+    return getattr(base, "model_sampling", None)
+
+
+def _apply_h3_sigma_shift(model, shift_video=H3_SIGMA_SHIFT_VIDEO,
+                          shift_audio=H3_SIGMA_SHIFT_AUDIO):
+    """Give H3 its video/audio flow shifts, as MiniMaxH3SigmaShift does.
+
+    The video shift drives the sampler's sigma schedule and both values are
+    handed to the DiT, which inverts the video schedule onto the shared base
+    grid and derives the audio schedule from it. The sampler then carries the
+    audio latent scaled by ``shift_video / shift_audio`` (ModelSamplingAV),
+    and the DiT undoes that scale before it runs. Without this pairing the
+    audio stream is sampled on the video schedule: the model cannot denoise
+    it, returns its silence latent, and every shot decodes to about -76 dBFS
+    while its video is fine.
+
+    A model that already carries an audio shift (the stock node is wired, or
+    this helper ran) keeps its values and only has the DiT options topped up,
+    so a tuned shift is never overwritten. The patch goes on a clone; the
+    caller's model is left untouched.
+    """
+    sampling = _h3_sampling_object(model)
+    existing_audio_shift = getattr(sampling, "audio_shift", None)
+    already = (
+        isinstance(sampling, comfy.model_sampling.ModelSamplingAV)
+        and existing_audio_shift is not None
+    )
+    if already:
+        shift_video = float(getattr(sampling, "shift", shift_video))
+        shift_audio = float(existing_audio_shift)
+
+    options = dict(getattr(model, "model_options", None) or {})
+    transformer_options = dict(options.get("transformer_options") or {})
+    options_current = (
+        transformer_options.get("minimax_h3_sigma_shift_video") == float(shift_video)
+        and transformer_options.get("minimax_h3_sigma_shift_audio") == float(shift_audio)
+    )
+    if already and options_current:
+        return model
+
+    add_patch = getattr(model, "add_object_patch", None)
+    if not already and not callable(add_patch):
+        # Not a ComfyUI model patcher (a test double, or a bare model): there
+        # is nothing to patch and no schedule to change.
+        return model
+
+    patched = model.clone() if callable(getattr(model, "clone", None)) else model
+    if not already:
+        class _ModelSamplingAdvanced(comfy.model_sampling.ModelSamplingAV,
+                                     comfy.model_sampling.CONST):
+            pass
+
+        base = getattr(model, "model", model)
+        config = getattr(base, "model_config", None)
+        advanced = _ModelSamplingAdvanced(config)
+        advanced.set_parameters(shift=float(shift_video), audio_shift=float(shift_audio))
+        if hasattr(sampling, "noise_scale"):
+            advanced.set_noise_scale(sampling.noise_scale)
+        # Patch the clone, never the caller: add_object_patch mutates the
+        # patcher it is called on.
+        add_patch = getattr(patched, "add_object_patch", None)
+        if not callable(add_patch):
+            return patched
+        add_patch("model_sampling", advanced)
+        print(
+            "[H3FilmEngine] H3 flow shift applied: video %g / audio %g "
+            "(the audio stream is carried at %gx on the video schedule)"
+            % (float(shift_video), float(shift_audio),
+               float(shift_video) / float(shift_audio))
         )
+
+    options = dict(getattr(patched, "model_options", None) or {})
+    transformer_options = dict(options.get("transformer_options") or {})
+    transformer_options["minimax_h3_sigma_shift_video"] = float(shift_video)
+    transformer_options["minimax_h3_sigma_shift_audio"] = float(shift_audio)
+    options["transformer_options"] = transformer_options
+    patched.model_options = options
+    return patched
+
+
+def _h3_guide_rows(guide):
+    """Rows one H3 conditioning guide adds to the packed sequence."""
+    rows = 0
+    latent = guide.get("latent")
+    if latent is not None and latent.ndim == 5:
+        rows += (
+            int(latent.shape[2])
+            * math.ceil(int(latent.shape[3]) / 2)
+            * math.ceil(int(latent.shape[4]) / 2)
+        )
+    audio = guide.get("audio_latent")
+    if audio is not None:
+        rows += 2 * int(audio.shape[-1])
+    return rows
+
+
+def _h3_conditioning_rows(metadata):
+    """Rows H3's keyframe and reference blocks add to the packed sequence."""
+    if not isinstance(metadata, dict):
+        return 0
+    return sum(
+        _h3_guide_rows(guide)
+        for guide in list(metadata.get("minimax_keyframes") or [])
+        + list(metadata.get("minimax_refs") or [])
+    )
+
+
+class H3SlidingSampler:
+    """Sliding-window MiniMax H3 sampler used by the H3 film engine.
+
+    Internal helper: ``H3FilmEngine.execute`` calls it per window and Film
+    Auteur Studio reaches it through that pass. It is not a ComfyUI node.
+    """
 
     @classmethod
     def execute(cls, model, positive, latent, seed, steps, sampler_name,
@@ -728,6 +840,12 @@ class H3SlidingContextSampler(io.ComfyNode):
             )
         if latent["samples"].tensors[0].shape[0] != 1:
             raise ValueError("MiniMax H3 supports batch size 1")
+
+        # The H3 flow shifts are part of the model, not the prompt: without
+        # them the audio stream is denoised on the video schedule and comes
+        # back as the silence latent. Applied here so every H3 sampling path
+        # (shot, extension and voice passes) carries them.
+        model = _apply_h3_sigma_shift(model)
 
         beats = parse_timestamped_beats(story_beats) if story_beats.strip() else None
         if transition_mode not in {"auto", "continue", "crossfade"}:
@@ -748,6 +866,51 @@ class H3SlidingContextSampler(io.ComfyNode):
             )
         else:
             windows = [(0, latent["samples"].tensors[0].shape[2])]
+        # The DiT packs text, reference/keyframe rows, target audio and target
+        # video into one sequence. ComfyUI's H3 audio branch collapses to its
+        # silence latent once that pack gets long (video stays correct), so
+        # measure exactly what this pass will run. H3Conditioner has already
+        # sized the references for this shot; this is the real check.
+        metadata = positive[0][1] if positive and len(positive[0]) > 1 else {}
+        stream_video, stream_audio = latent["samples"].unbind()
+        text_tokens = int(positive[0][0].shape[1]) if positive else 0
+        if beats is not None:
+            # _encode_chunk_conditioning appends each window's beat text to the
+            # base prompt, so the DiT sees both pieces of text.
+            text_tokens += max(256, text_tokens // 4)
+        rows_per_frame = (
+            math.ceil(int(stream_video.shape[3]) / 2)
+            * math.ceil(int(stream_video.shape[4]) / 2)
+        )
+        video_tokens = int(stream_video.shape[2])
+        target_rows = 0
+        for start, end in windows:
+            audio_start = frames_to_audio_latents(video_frames_for_latents(start))
+            audio_end = frames_to_audio_latents(video_frames_for_latents(end))
+            if end == video_tokens:
+                # _slice_window gives the final window all remaining audio.
+                audio_end = int(stream_audio.shape[-1])
+            target_rows = max(
+                target_rows,
+                (end - start) * rows_per_frame
+                + 2 * max(0, audio_end - audio_start),
+            )
+        reference_rows = _h3_conditioning_rows(metadata)
+        packed_tokens = text_tokens + target_rows + reference_rows
+        print(
+            "[H3SlidingSampler] packed sequence ~%d tokens "
+            "(text %d + video/audio %d + refs %d, %d window%s)"
+            % (packed_tokens, text_tokens, target_rows, reference_rows,
+               len(windows), "" if len(windows) == 1 else "s")
+        )
+        if packed_tokens > H3_AUDIO_SAFE_TOKENS:
+            print(
+                "[H3SlidingSampler] WARNING: ~%d packed tokens is above the "
+                "audio-safe %d; H3's audio stream can collapse to silence while "
+                "the video stays correct (a known ComfyUI H3 regression). Lower "
+                "window_frames, use shorter or smaller references, or render at "
+                "a smaller canvas." % (packed_tokens, H3_AUDIO_SAFE_TOKENS)
+            )
 
         sampler = comfy.samplers.sampler_object(sampler_name)
         sigmas = _denoise_sigmas(model, scheduler, steps, denoise)
@@ -764,7 +927,7 @@ class H3SlidingContextSampler(io.ComfyNode):
         audio_ranges = []
 
         for index, (start, end) in enumerate(windows):
-            print(f"[H3SlidingContextSampler] Generating chunk {index + 1}/{len(windows)}")
+            print(f"[H3SlidingSampler] Generating chunk {index + 1}/{len(windows)}")
             chunk_positive = positive
             if beats is not None:
                 chunk_prompt = select_beats_for_latent_window(beats, start, end)
@@ -1165,12 +1328,12 @@ def _warn_dangling_references(prompt, image_count, video_count):
     """Report prompt citations that have no matching reference attached."""
     pictures = [int(n) for n in re.findall(r"<Picture\s+(\d+)>", str(prompt or ""))]
     if pictures and max(pictures) > image_count:
-        print(f"[H3FL2VAandRef2VA] \u26a0\ufe0f prompt cites <Picture {max(pictures)}> but only "
+        print(f"[H3Conditioner] \u26a0\ufe0f prompt cites <Picture {max(pictures)}> but only "
               f"{image_count} reference image(s) are attached; connect them in registry order, "
               "or switch the prompt to text mode.")
     videos = [int(n) for n in re.findall(r"<Video\s+(\d+)>", str(prompt or ""))]
     if videos and max(videos) > video_count:
-        print(f"[H3FL2VAandRef2VA] \u26a0\ufe0f prompt cites <Video {max(videos)}> but only "
+        print(f"[H3Conditioner] \u26a0\ufe0f prompt cites <Video {max(videos)}> but only "
               f"{video_count} reference video(s) are attached.")
 
 
@@ -1368,7 +1531,7 @@ def _filter_definitions(block, used_subjects, shot_total):
     if shot_total <= 1:
         return block
     if not used_subjects:
-        print("[FilmAuteurH3] this shot cites no <Subject N>; only the palette definition is kept")
+        print("[H3FilmEngine] this shot cites no <Subject N>; only the palette definition is kept")
     lines = block.splitlines()
     header, body = "", []
     if lines and not _DEF_SUBJECT_RE.match(lines[0]):
@@ -1528,10 +1691,17 @@ def _seconds_to_frames(seconds):
 
 
 def _automatic_window_frames(duration_seconds, overlap_frames):
-    """Fit one shot and reserve at least a valid 5-token step beyond overlap."""
+    """Fit one shot and reserve at least a valid 5-token step beyond overlap.
+
+    A shot longer than one audio-safe window is sampled in overlapping windows
+    instead of one long pass: ComfyUI's current H3 audio branch returns its
+    silence latent once the packed sequence gets long, while the video stays
+    correct, so a long single pass can pay for a correct picture with no sound.
+    """
     shot_frames = _frame_grid(math.ceil(float(duration_seconds) * FPS))
     minimum_window = _frame_grid(overlap_frames) + 17
-    return min(362, max(shot_frames, minimum_window))
+    maximum_window = max(minimum_window, _frame_grid(H3_AUDIO_SAFE_WINDOW_FRAMES))
+    return min(maximum_window, max(shot_frames, minimum_window))
 
 
 def _drive_audio_segment(audio, start_seconds, frame_count):
@@ -1552,7 +1722,7 @@ def _drive_audio_segment(audio, start_seconds, frame_count):
     segment = waveform[..., start:start + needed]
     if segment.shape[-1] < needed:
         print(
-            f"[FilmAuteurH3] audio_drive: drive audio ends at {total_samples / sample_rate:.2f}s; "
+            f"[H3FilmEngine] audio_drive: drive audio ends at {total_samples / sample_rate:.2f}s; "
             f"padding the last {needed - segment.shape[-1]} samples of this shot with silence."
         )
         segment = torch.nn.functional.pad(segment, (0, needed - segment.shape[-1]))
@@ -1687,266 +1857,13 @@ def aspect_megapixel_size(aspect_ratio: str, megapixels: float, multiple: int = 
     return int(width), int(height)
 
 
-class FilmAuteurH3(io.ComfyNode):
-    @classmethod
-    def define_schema(cls):
-        return io.Schema(
-            node_id="triXope FilmAuteurH3",
-            display_name="Δ Film Auteur (H3)",
-            category="triXope/film",
-            description=(
-                "Build MiniMax H3 text/reference/keyframe conditioning, then sample it "
-                "in one pass or with sliding AV context, timestamped beats and transitions. "
-                "The original conditioner and sampler nodes remain available separately."
-            ),
-            is_input_list=True,
-            inputs=[
-                io.Model.Input("model"),
-                # Inputs from H3FL2VAandRef2VA.
-                io.Clip.Input("clip"),
-                io.Vae.Input("vae"),
-                io.Vae.Input("audio_vae"),
-                io.String.Input(
-                    "prompt", multiline=True, dynamic_prompts=True,
-                    tooltip=(
-                        "One prompt is one complete render. Put a | between prompts to run each "
-                        "one entirely on its own: that section finishes all of its shots, prints "
-                        "its results and starts the next section with a clean slate."
-                    ),
-                ),
-                io.Combo.Input(
-                    "output_mode", options=["video", "image"], default="video",
-                    tooltip=(
-                        "video renders each shot as a clip. image renders one still per shot "
-                        "as a single MiniMax H3 video latent frame and returns it on the image "
-                        "output; length_seconds, shot durations, sliding windows and audio_drive "
-                        "do not apply to a still."
-                    ),
-                ),
-                io.Combo.Input(
-                    "aspect_ratio",
-                    options=["1:1 (Square)", "2:3 (Portrait Photo)", "3:2 (Photo)",
-                             "3:4 (Portrait Standard)", "4:3 (Standard)",
-                             "9:16 (Portrait Widescreen)", "16:9 (Widescreen)", "21:9 (Ultrawide)"],
-                    default="16:9 (Widescreen)",
-                    tooltip=(
-                        "Frame shape of the render. Together with megapixels it sets the output "
-                        "size: the height is chosen for the budget, the width follows the ratio "
-                        "(21:9 -> width = height * 21/9) and both are snapped to a multiple of 32."
-                    ),
-                ),
-                io.Float.Input(
-                    "megapixels", default=0.5, min=0.05, max=8.0, step=0.05,
-                    tooltip=(
-                        "Output size in megapixels; 0.5 is about 960x544 at 16:9. The aspect "
-                        "ratio decides the shape and both sides are snapped to a multiple of 32."
-                    ),
-                ),
-                io.Int.Input(
-                    "length_seconds", default=5, min=1, max=3600, step=1,
-                    tooltip=(
-                        "Requested clip length in seconds. Converted to frames at 24 fps and "
-                        "snapped to H3's 17k+5 grid: max(5, round(seconds * 24)) padded up to "
-                        "the next 17k+5 (5s -> 124 frames). A timed prompt can extend this "
-                        "automatically. Ignored in image mode."
-                    ),
-                ),
-                io.Combo.Input(
-                    "mode", options=["text", "reference", "keyframes", "all"], default="reference",
-                    tooltip=(
-                        "text: prompt only (the prompt is rewritten without <Picture N>/<Video N> "
-                        "citations and repeats each identity inline); reference: text plus reference "
-                        "inputs; keyframes: text plus keyframes; all: keyframes and references "
-                        "together. Matches the original conditioner."
-                    ),
-                ),
-                io.Audio.Input(
-                    "drive_audio", optional=True,
-                    tooltip=(
-                        "Audio that drives the video when audio_drive is on. Each shot takes its "
-                        "own slice of the timeline (shot start to shot end); a short track is "
-                        "padded with silence, and a track that ends before a shot starts raises "
-                        "an error."
-                    ),
-                ),
-                io.Image.Input(
-                    "keyframes", optional=True,
-                    tooltip=(
-                        "Batch of keyframe images evenly distributed over the generated clip. "
-                        "The first image anchors the start; one image is placed at frame zero."
-                    ),
-                ),
-                io.Combo.Input(
-                    "ref_image_size", options=["match", "max", "mixed"], default="mixed",
-                    tooltip=(
-                        "Reference image sizing: match the generation pixel area, max uses the "
-                        "reference pipeline's 2048px short-edge target, and mixed (default) keeps "
-                        "character sheets at max while props, locations and the palette use match."
-                    ),
-                ),
-                io.Combo.Input(
-                    "ref_alpha", options=["off", "white", "black", "gray", "transparent"], default="off",
-                    tooltip="off applies no alpha compositing or background removal; H3 still aligns image size and VAE-encodes it, so this is not pixel pass-through and alpha is not preserved as alpha. 'transparent' uses input alpha or removes an opaque background with ComfyUI BiRefNet, then composites onto black. Opaque images need a model in models/background_removal.",
-                ),
-                io.Boolean.Input(
-                    "audio_drive", default=False,
-                    tooltip=(
-                        "Off lets MiniMax H3 generate its own soundtrack. On pins the connected "
-                        "drive_audio to the AV latent as an H3 audio guide, so the generated "
-                        "video is conditioned on that audio and the returned audio is the "
-                        "provided track instead of a generated one."
-                    ),
-                ),
-                io.Image.Input(
-                    "ref_image_batch", optional=True,
-                    tooltip="Reference image batch, mapped to MiniMax H3 picture references.",
-                ),
-                io.Autogrow.Input(
-                    "ref_videos", optional=True,
-                    template=io.Autogrow.TemplateNames(
-                        input=io.Image.Input("ref_video", tooltip="Reference video frames at 24 fps (2-15s)"),
-                        names=[f"ref_video_{i}" for i in range(1, 5)],
-                        min=0,
-                    ),
-                ),
-                io.Autogrow.Input(
-                    "ref_video_audios", optional=True,
-                    template=io.Autogrow.TemplateNames(
-                        input=io.Audio.Input(
-                            "ref_video_audio", tooltip="Soundtrack of the same-numbered reference video"
-                        ),
-                        names=[f"ref_video_audio_{i}" for i in range(1, 5)],
-                        min=0,
-                    ),
-                ),
-                io.Autogrow.Input(
-                    "ref_audios", optional=True,
-                    template=io.Autogrow.TemplateNames(
-                        input=io.Audio.Input("ref_audio", tooltip="Standalone reference audio"),
-                        names=[f"ref_audio_{i}" for i in range(1, 5)],
-                        min=0,
-                    ),
-                ),
-                # Inputs from H3SlidingContextSampler.
-                io.String.Input(
-                    "story_beats", default="", multiline=True,
-                    tooltip=(
-                        "Preferred format: one [Shot N] group per shot, with per-shot timestamps "
-                        "starting at [00:00.000]. Also accepts the screenwriter's legacy cumulative "
-                        "one-range-per-shot output when shot_lengths is connected. When the prompt is "
-                        "split with |, split story_beats with the same number of | so each prompt "
-                        "carries its own beats; leave it empty to render the prompts without beats."
-                    ),
-                ),
-                io.Int.Input(
-                    "seed", default=0, min=0, max=0xffffffffffffffff,
-                    control_after_generate=True,
-                    tooltip=(
-                        "Base seed for the whole render. Shot N samples with seed + N - 1 so "
-                        "neighbouring shots never share one noise field; to reproduce a single "
-                        "shot on its own, set the base seed back by that shot's index - 1."
-                    ),
-                ),
-                io.Int.Input("steps", default=20, min=1, max=1000),
-                io.Combo.Input(
-                    "sampler_name", options=comfy.samplers.SAMPLER_NAMES,
-                    default="euler",
-                ),
-                io.Combo.Input(
-                    "scheduler", options=comfy.samplers.SCHEDULER_NAMES, default="beta",
-                ),
-                io.Float.Input(
-                    "denoise", default=1.0, min=0.01, max=1.0, step=0.01,
-                    tooltip=(
-                        "Fraction of the sampler schedule each shot runs, exactly like a "
-                        "KSampler denoise: the step count is unchanged but sampling starts "
-                        "part-way down the scheduler. 1.0 renders from pure noise. Below "
-                        "1 whatever structure the incoming latent already holds is kept "
-                        "further into the render; on an empty H3 latent it only leaves "
-                        "the shot under-denoised, so leave it at 1.0 for plain renders."
-                    ),
-                ),
-                io.Int.Input(
-                    "shot_lengths", optional=True, force_input=True,
-                    tooltip=(
-                        "Connect the screenwriter's shot_lengths INT-list output (durations in seconds). "
-                        "Each duration is paired with one [Shot N] beat group and generated independently."
-                    ),
-                ),
-                io.Boolean.Input(
-                    "cross_shot_context", default=True,
-                    tooltip=(
-                        "When enabled, the previous shot's generated video tail is added as a "
-                        "video reference for the next shot, not pinned to its opening frames. "
-                        "Audio, prompt text, and shot outputs remain independent."
-                    ),
-                ),
-                io.Int.Input(
-                    "cross_shot_context_frames", default=192, min=22, max=192, step=17,
-                    tooltip=(
-                        "Requested prior-shot context in frames (24 fps); rounded up to H3's "
-                        "17k+5 frame grid. The available tail is used if the previous shot is "
-                        "shorter. A high value carries more of the previous shot's casting, set "
-                        "and lighting into the next one."
-                    ),
-                ),
-                io.Boolean.Input(
-                    "voice_continuity", default=True,
-                    tooltip=(
-                        "When enabled, the previous shot's audio rides along with the cross-shot "
-                        "video reference, so a character keeps the same voice, accent and room tone "
-                        "from shot to shot. Only applies while cross_shot_context is on."
-                    ),
-                ),
-                io.Boolean.Input(
-                    "sliding_windows", default=True,
-                    tooltip=(
-                        "Off runs one H3 sampling pass. On samples sequential windows and "
-                        "carries prior AV overlap as context."
-                    ),
-                ),
-                io.Combo.Input(
-                    "window_frames_mode", options=["automatic", "manual"], default="automatic",
-                    tooltip="Automatic uses each shot's duration, rounded to H3's frame grid (124 frames for 5 seconds); manual uses window_frames.",
-                ),
-                io.Int.Input(
-                    "window_frames", default=124, min=22, max=362, step=17,
-                    tooltip="Manual H3-aligned frames per sliding window; automatic mode derives this from each shot's length.",
-                ),
-                io.Int.Input(
-                    "overlap_frames", default=39, min=22, max=192, step=17,
-                    tooltip="H3-aligned context overlap between windows; 22 frames is approximately 0.9 seconds.",
-                ),
-                io.Combo.Input(
-                    "transition_mode", options=["auto", "continue", "crossfade"], default="auto",
-                    tooltip=(
-                        "Auto follows explicit timestamped cues; continue ignores them; "
-                        "crossfade always blends sliding-window joins."
-                    ),
-                ),
-                io.String.Input(
-                    "transition_prompt", default="", multiline=True,
-                    tooltip=(
-                        "Optional transition wording from the positive prompt for global "
-                        "cut/crossfade detection; it does not alter conditioning."
-                    ),
-                ),
-                io.Boolean.Input(
-                    "enforce_cuts", default=True,
-                    tooltip=(
-                        "Each shot is always generated and returned independently, so shot outputs "
-                        "are hard-cut boundaries. When enabled, reinforce the hard cut in the "
-                        "conditioning prompt; beat timestamps within a shot never create cuts."
-                    ),
-                ),
-            ],
-            outputs=[
-                io.Conditioning.Output(display_name="positive", is_output_list=True),
-                io.Latent.Output(display_name="sampled shot latents", is_output_list=True),
-                io.Latent.Output(display_name="initial shot latents", is_output_list=True),
-                io.Image.Output(display_name="image"),
-            ],
-        )
+class H3FilmEngine:
+    """MiniMax H3 film pass behind Film Auteur Studio.
+
+    Builds text/reference/keyframe conditioning, then samples it in one pass
+    or with sliding AV context, timestamped beats and transitions. The studio
+    calls this per shot; it is not a ComfyUI node.
+    """
 
     @classmethod
     def execute(
@@ -1974,6 +1891,7 @@ class FilmAuteurH3(io.ComfyNode):
         keyframes=None,
         ref_image_size="mixed",
         ref_alpha="off",
+        ref_token_short_edge=1024,
         audio_drive=False,
         drive_audio=None,
         ref_image_batch=None,
@@ -1987,6 +1905,8 @@ class FilmAuteurH3(io.ComfyNode):
         cross_shot_context=True,
         cross_shot_context_frames=192,
         voice_continuity=True,
+        external_cross_shot_video_reference=None,
+        external_cross_shot_video_audio=None,
     ) -> io.NodeOutput:
         # V3 list-input mode is required to receive the screenwriter's list-valued
         # INT output as one shot-length array. Unwrap all other single inputs.
@@ -2000,7 +1920,8 @@ class FilmAuteurH3(io.ComfyNode):
             "overlap_frames": overlap_frames, "sliding_windows": sliding_windows,
             "window_frames_mode": window_frames_mode, "mode": mode,
             "keyframes": keyframes, "ref_image_size": ref_image_size,
-            "ref_alpha": ref_alpha, "ref_image_batch": ref_image_batch,
+            "ref_alpha": ref_alpha, "ref_token_short_edge": ref_token_short_edge,
+            "ref_image_batch": ref_image_batch,
             "ref_videos": ref_videos, "ref_video_audios": ref_video_audios,
             "ref_audios": ref_audios, "story_beats": story_beats,
             "transition_prompt": transition_prompt, "transition_mode": transition_mode,
@@ -2011,11 +1932,17 @@ class FilmAuteurH3(io.ComfyNode):
             "audio_drive": audio_drive, "drive_audio": drive_audio,
         }
         values = {name: _unwrap_input(value) for name, value in values.items()}
+        if values.get("ref_video_audios"):
+            print(
+                "[H3FilmEngine] reference-video audio ignored: only character "
+                "voice references are used"
+            )
+            values["ref_video_audios"] = None
         values["width"], values["height"] = aspect_megapixel_size(
             values["aspect_ratio"], values["megapixels"]
         )
         print(
-            f"[FilmAuteurH3] {values['aspect_ratio']} at {float(values['megapixels']):.2f} MP "
+            f"[H3FilmEngine] {values['aspect_ratio']} at {float(values['megapixels']):.2f} MP "
             f"-> {values['width']}x{values['height']}"
         )
         if values["output_mode"] not in {"video", "image"}:
@@ -2025,7 +1952,7 @@ class FilmAuteurH3(io.ComfyNode):
             raise ValueError("denoise must be greater than 0 and at most 1")
         if values["denoise"] < 0.9999:
             print(
-                f"[FilmAuteurH3] denoise {values['denoise']:.2f}: every shot keeps its "
+                f"[H3FilmEngine] denoise {values['denoise']:.2f}: every shot keeps its "
                 f"{values['steps']} steps but starts part-way down the scheduler, so the "
                 "anything already in the starting latent survives further into the render."
             )
@@ -2034,11 +1961,11 @@ class FilmAuteurH3(io.ComfyNode):
                         ("ref_image_batch", "ref_videos", "ref_video_audios", "ref_audios", "keyframes")
                         if _input_present(values.get(label))]
             if detached:
-                print("[FilmAuteurH3] \u26a0\ufe0f mode=text ignores " + ", ".join(detached)
+                print("[H3FilmEngine] \u26a0\ufe0f mode=text ignores " + ", ".join(detached)
                       + "; the prompt is rewritten without reference labels and repeats each "
                         "identity inline. Use mode=reference or all to render from them.")
         elif values["mode"] == "keyframes" and _input_present(values.get("ref_image_batch")):
-            print("[FilmAuteurH3] \u26a0\ufe0f mode=keyframes ignores reference images and videos; "
+            print("[H3FilmEngine] \u26a0\ufe0f mode=keyframes ignores reference images and videos; "
                   "use mode=all to keep both.")
         image_mode = values["output_mode"] == "image"
         shot_plan, lengths_connected = _plan_prompt_sections(
@@ -2047,18 +1974,18 @@ class FilmAuteurH3(io.ComfyNode):
         prompt_sections = len(_split_pipe_sections(values["prompt"])) > 1
         if prompt_sections:
             print(
-                f"[FilmAuteurH3] prompt split into {len(shot_plan)} pipe-separated prompts; "
+                f"[H3FilmEngine] prompt split into {len(shot_plan)} pipe-separated prompts; "
                 "each one renders completely before the next begins."
             )
             if _shot_length_values(shot_lengths) is not None:
                 print(
-                    "[FilmAuteurH3] shot_lengths is ignored while the prompt is split; "
+                    "[H3FilmEngine] shot_lengths is ignored while the prompt is split; "
                     "each prompt uses its own story_beats and length_seconds."
                 )
         length_frames = _seconds_to_frames(values["length_seconds"])
         if not lengths_connected and not image_mode and not prompt_sections:
             print(
-                f"[FilmAuteurH3] length_seconds={values['length_seconds']}s "
+                f"[H3FilmEngine] length_seconds={values['length_seconds']}s "
                 f"-> {length_frames} frames (24 fps, 17k+5 grid)"
             )
 
@@ -2093,7 +2020,7 @@ class FilmAuteurH3(io.ComfyNode):
         audio_drive = bool(values["audio_drive"]) and not image_mode
         if image_mode and values["audio_drive"]:
             print(
-                "[FilmAuteurH3] image mode renders a still, so audio_drive is ignored "
+                "[H3FilmEngine] image mode renders a still, so audio_drive is ignored "
                 "and no drive_audio is needed."
             )
         drive_audio = values["drive_audio"]
@@ -2132,7 +2059,18 @@ class FilmAuteurH3(io.ComfyNode):
             else:
                 active_window_frames = int(values["window_frames"])
 
-            cross_shot_video_reference = None
+            # The Studio renders one shot per call, so it decodes the previous clip's
+            # tail from disk and hands it in here; a multi-shot call takes the live
+            # latent tail below instead.
+            cross_shot_video_reference = external_cross_shot_video_reference
+            if external_cross_shot_video_audio is not None:
+                print(
+                    "[H3FilmEngine] cross-shot soundtrack ignored: only character "
+                    "voice references are used as audio"
+                )
+            # Reference-video audio is never fed in: not a still's track, not
+            # the previous shot's soundtrack. Only character voices are audio
+            # references, and a silent one is dropped before it gets here.
             cross_shot_video_audio = None
             # The previous shot's generated tail is a video reference for this one, sized by
             # cross_shot_context_frames. It is not pinned to the opening frames, so casting,
@@ -2146,12 +2084,8 @@ class FilmAuteurH3(io.ComfyNode):
                     int(values["cross_shot_context_frames"]),
                     values["vae"],
                 )
-                if values["voice_continuity"]:
-                    cross_shot_video_audio = _tail_audio_context(
-                        previous_samples, int(values["cross_shot_context_frames"])
-                    )
                 print(
-                    f"[FilmAuteurH3] cross-shot: {progress} carries the previous shot's "
+                    f"[H3FilmEngine] cross-shot: {progress} carries the previous shot's "
                     f"{int(values['cross_shot_context_frames'])}-frame tail as a video reference."
                 )
             if values["enforce_cuts"] and shot_index > 1:
@@ -2163,18 +2097,18 @@ class FilmAuteurH3(io.ComfyNode):
                 )
             if image_mode:
                 print(
-                    f"[FilmAuteurH3] Generating {progress} "
+                    f"[H3FilmEngine] Generating {progress} "
                     "(single still frame)"
                 )
             else:
                 print(
-                    f"[FilmAuteurH3] Generating {progress} "
+                    f"[H3FilmEngine] Generating {progress} "
                     f"({duration_seconds}s; window_frames={active_window_frames}; "
                     f"sliding_windows={bool(values['sliding_windows'])})"
                 )
 
 
-            conditioned = H3FL2VAandRef2VA.execute(
+            conditioned = H3Conditioner.execute(
                 clip=values["clip"],
                 vae=values["vae"],
                 audio_vae=values["audio_vae"],
@@ -2186,6 +2120,7 @@ class FilmAuteurH3(io.ComfyNode):
                 keyframes=values["keyframes"],
                 ref_image_size=values["ref_image_size"],
                 ref_alpha=values["ref_alpha"],
+                ref_token_short_edge=values["ref_token_short_edge"],
                 ref_image_batch=values["ref_image_batch"],
                 ref_videos=values["ref_videos"],
                 ref_video_audios=values["ref_video_audios"],
@@ -2212,10 +2147,10 @@ class FilmAuteurH3(io.ComfyNode):
                 )
                 shot_positive = _apply_audio_guide(shot_positive, shot_audio_guide)
                 print(
-                    f"[FilmAuteurH3] audio_drive: {progress} audio source is the provided "
+                    f"[H3FilmEngine] audio_drive: {progress} audio source is the provided "
                     f"track {shot_start_seconds:.2f}s-{shot_start_seconds + shot_frame_count / FPS:.2f}s"
                 )
-            sampled = H3SlidingContextSampler.execute(
+            sampled = H3SlidingSampler.execute(
                 model=values["model"],
                 positive=shot_positive,
                 latent=initial_latent,
@@ -2254,14 +2189,6 @@ class FilmAuteurH3(io.ComfyNode):
         )
         return io.NodeOutput(positive_outputs, sampled_outputs, initial_outputs, images)
 
-
-class FilmAuteurH3Extension(ComfyExtension):
-    async def get_node_list(self):
-        return [FilmAuteurH3]
-
-
-async def comfy_entrypoint() -> FilmAuteurH3Extension:
-    return FilmAuteurH3Extension()
 
 # --- moved from filmauteur_ltx.py:FilmAuteur_LTX ----------------------------
 import torch
@@ -6629,11 +6556,9 @@ import torch.nn.functional as F
 import comfy
 import comfy.sample
 import comfy.samplers
-from .usdu_patch import usdu
-from .usdu_utils import tensor_to_pil, pil_to_tensor
-from modules.processing import StableDiffusionProcessing
-import modules.shared as shared
-from modules.upscaler import UpscalerData
+# The Film Auteur Studio/upscale nodes do not use the original A1111 USDU pipeline.
+# Keep importing this module independent of A1111's optional `modules` package;
+# the old USDU helpers below only need their option names.
 try:
     from .dlss5.settings import (
         DLSS_MODEL_PRESETS,
@@ -6653,6 +6578,10 @@ except ImportError:  # the DLSS 5 pass is optional: only its node needs the pack
     NR_PRESETS = ("Default",)
     NR_STYLES = ("Default",)
     UPSCALING_LABELS = ("Standard",)
+
+#: The DLSS 5 size selection that reconstructs at the input size (DLAA). It is the schema's
+#: default and the fallback whenever the optional DLSS 5 package is not installed.
+DLSS_NATIVE_MODE = "1x (DLAA / native)"
 
 logger = logging.getLogger(__name__)
 
@@ -6702,16 +6631,16 @@ def suppress_logging(level=logging.CRITICAL + 1):
 MAX_RESOLUTION = 8192
 # The modes available for Ultimate SD Upscale
 MODES = {
-    "Linear": usdu.USDUMode.LINEAR,
-    "Chess": usdu.USDUMode.CHESS,
-    "None": usdu.USDUMode.NONE,
+    "Linear": "Linear",
+    "Chess": "Chess",
+    "None": "None",
 }
 # The seam fix modes
 SEAM_FIX_MODES = {
-    "None": usdu.USDUSFMode.NONE,
-    "Band Pass": usdu.USDUSFMode.BAND_PASS,
-    "Half Tile": usdu.USDUSFMode.HALF_TILE,
-    "Half Tile + Intersections": usdu.USDUSFMode.HALF_TILE_PLUS_INTERSECTIONS,
+    "None": "None",
+    "Band Pass": "Band Pass",
+    "Half Tile": "Half Tile",
+    "Half Tile + Intersections": "Half Tile + Intersections",
 }
 
 def USDU_base_inputs():
@@ -8353,85 +8282,20 @@ def scale_to_megapixel_target(w: int, h: int, megapixels: float, multiple: int =
     return best[1], best[2]
 
 
-def _dlss_label_scale(label):
-    """Numeric scale of an UPSCALING_LABELS entry ("2x (Quality)" -> 2.0), or None."""
-    digits = ""
-    for char in str(label).strip().lower():
-        if char.isdigit() or (char == "." and digits):
-            digits += char
-        elif digits:
-            break
-        else:
-            return None
-    try:
-        return float(digits)
-    except ValueError:
-        return None
+def dlss_upscaling_mode(value=None):
+    """The UPSCALING_LABELS size selection for a stored value, factor or nothing.
 
-
-def dlss_mode_for_target(w: int, h: int, megapixels: float):
-    """The UPSCALING_LABELS entry that covers ``dlss5_scale_to_megapixels``.
-
-    The megapixel target replaces the old upscaling_mode preset with a continuous control, so the
-    smallest DLSS mode that can deliver the target is chosen and the pass is then fitted to the
-    exact size. 0 means no DLSS upscaling, i.e. the first (native) mode.
+    DLSS 5 sizes are presets (1x, 1.5x, 2x and so on) whose text belongs to the runtime, so a
+    value is never hard-coded or passed through unread: a label this runtime still ships is used
+    as it is, a factor (the reference polish chain's 1.5x) or a label an older release wrote is
+    mapped to the closest selection, and anything unrecognisable becomes the native mode.
     """
-    labels = list(UPSCALING_LABELS) or ["Standard"]
-    if not megapixels or float(megapixels) <= 0.0:
-        return labels[0]
-    scales = [(label, _dlss_label_scale(label)) for label in labels]
-    scales = [(label, scale) for label, scale in scales if scale]
-    if not scales:
-        return labels[0]
-    needed = math.sqrt(float(megapixels) * 1_000_000.0 / max(1.0, float(w) * float(h)))
-    covering = sorted((scale, label) for label, scale in scales if scale >= needed - 1e-6)
-    if covering:
-        return covering[0][1]
-    return max(scales, key=lambda item: item[1])[0]
+    return dlss_size_label(value, list(UPSCALING_LABELS) or [DLSS_NATIVE_MODE])
 
 
-def dlss_scale_target(w: int, h: int, megapixels: float):
-    """DLSS 5 output size for ``dlss5_scale_to_megapixels``, or (0, 0) to leave it alone.
-
-    DLSS has its own megapixel budget, independent of the H3 Upscale group's
-    ``scale_to_megapixels``. 0 disables DLSS upscaling and keeps the pass input size, and the
-    input is never shrunk, so switching DLSS on cannot lower the resolution. The aspect ratio is
-    kept exactly by ``exact_aspect_target``.
-    """
-    if not megapixels or float(megapixels) <= 0.0:
-        return 0, 0
-    target_w, target_h = exact_aspect_target(w, h, float(megapixels))
-    if target_w <= 0 or target_h <= 0:
-        return 0, 0
-    if target_w * target_h < w * h * 0.995:   # budget below the pass input: do not shrink
-        return 0, 0
-    return target_w, target_h
-
-
-def exact_aspect_target(w: int, h: int, megapixels: float):
-    """Integer (w, h) for a megapixel budget with the aspect ratio kept to within half a pixel.
-
-    ``scale_to_megapixel_target`` snaps both sides to the 32 px VAE grid, which the image needs
-    while it still goes through a latent. A stage after the decode - the DLSS 5 pass - has no such
-    constraint, so its output is sized here instead: the integer pair closest to the budget, with
-    the one pixel of slack that keeps the source aspect ratio exact.
-    """
-    if w <= 0 or h <= 0:
-        return 0, 0
-    aspect = float(w) / float(h)
-    budget = max(float(megapixels), 1e-4) * 1_000_000.0
-    target_h = max(1, int(round(math.sqrt(budget / aspect))))
-    target_w = max(1, int(round(target_h * aspect)))
-    best = None
-    for candidate_w in (target_w - 1, target_w, target_w + 1):
-        if candidate_w < 1:
-            continue
-        aspect_err = abs(candidate_w / float(target_h) - aspect) / aspect
-        area_err = abs(candidate_w * target_h - budget) / budget
-        score = aspect_err * 4.0 + area_err
-        if best is None or score < best[0]:
-            best = (score, candidate_w, target_h)
-    return best[1], best[2]
+def dlss_upscaling_scale(label):
+    """The numeric upscale factor behind a DLSS 5 size selection (1x is 1.0)."""
+    return dlss_label_scale(label) or 1.0
 
 
 def _warp_crop_to_roi(crop_np: np.ndarray, mask_np: np.ndarray, matrix, rect):
@@ -9415,174 +9279,32 @@ def load_pixel_upscale_model(model_name):
     return model
 
 
-class UltimateSDUpscaleMiniMaxH3:
-    @classmethod
-    def INPUT_TYPES(s):
-        samplers = getattr(comfy.samplers, "SAMPLERS", getattr(getattr(comfy.samplers, "KSampler", None), "SAMPLERS", []))
-        schedulers = getattr(comfy.samplers, "SCHEDULERS", getattr(getattr(comfy.samplers, "KSampler", None), "SCHEDULERS", []))
+def _model_samples_audio(model):
+    """Whether this model samples H3's packed video+audio latent.
 
-        yolo_models = ["None"]
-        try:
-            _bbox_dir = os.path.join(folder_paths.models_dir, "ultralytics", "bbox")
-            if os.path.isdir(_bbox_dir):
-                _found = []
-                for _root, _dirs, _files in os.walk(_bbox_dir):
-                    for _f in _files:
-                        if _f.lower().endswith(".pt"):
-                            _found.append(os.path.relpath(os.path.join(_root, _f), _bbox_dir).replace("\\", "/"))
-                yolo_models += sorted(_found, key=str.lower)
-        except Exception:
-            pass
-        lut_files = ["None"]
-        try:
-            raw_files = folder_paths.get_filename_list("luts")
-            if raw_files:
-                lut_files.extend([f for f in raw_files if f.lower().endswith(".cube")])
-        except Exception:
-            pass
-        upscale_models = ["None"]
-        try:
-            upscale_models += list(folder_paths.get_filename_list("upscale_models"))
-        except Exception:
-            pass
-        latent_upscale_models = ["None"]
-        try:
-            latent_upscale_models += latent_upscale_model_names()
-        except Exception:
-            pass
-        return {
-            "required": {
-                "grp_h3_upscale": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "model": ("MODEL",),
-                "positive": ("CONDITIONING",),
-                "vae": ("VAE",),
-            },
-            "optional": {
-                "audio_vae": ("VAE", {"tooltip": "Optional H3 audio VAE. The upscaler works on images only, so this input is accepted for graphs that wire it from a shared loader; it is not used here."}),
-                "image": ("IMAGE", {"tooltip": "Single images keep the normal image upscale path. Batches with multiple images are treated as ordered video frames and H3 processes matching tiles as one temporal sequence. Needed for h3_upscale_mode = off / pixel, and as the latent-mode source when no latent is connected."}),
-                "audio": ("AUDIO", {"tooltip": "When connected, this audio is returned on the audio output unchanged in every mode, taking precedence over the latent's decoded audio. The node renders frames, so it never uses, encodes or decodes it."}),
-                "latent": ("LATENT", {"tooltip": "h3_upscale_mode = latent only: the H3 latent that latent_upscale_model resizes before it is decoded. When nothing is connected the image is encoded with the vae instead."}),
-                "h3_upscale_mode": (["off", "pixel", "pixel segments", "latent", "latent segments"], {"default": "latent", "tooltip": "off = the H3 Upscale group is bypassed (no resize, no tile diffusion). pixel = upscale/diffuse the image, optionally through upscale_model. pixel segments = the same render, written out one file per render into a folder in ComfyUI's temp directory instead of assembled into one batch (for clips too long to hold); it also takes a latent and decodes it one render window at a time, and a list of latents or images writes into one shared folder as a single sequence. latent = resize the H3 latent with latent_upscale_model, then decode it. latent segments = the same latent resize, run in overlapped temporal windows and written out one file per window, so a long clip never exists as one batch; needs the latent input and the vae."}),
-                "upscale_model": (upscale_models, {"default": "None", "tooltip": "pixel mode: upscale model from models/upscale_models. None = plain bicubic resize."}),
-                "latent_upscale_model": (latent_upscale_models, {"default": "None", "tooltip": "latent mode: H3 latent upscale checkpoint from models/latent_upscale_models."}),
-                "scale_to_megapixels": ("FLOAT", {"default": 1.3, "min": 0.1, "max": 16.0, "step": 0.1, "tooltip": "Output size in megapixels: the aspect ratio is kept and both sides are snapped to a multiple of 32 px. The node never shrinks the image."}),
-                "tile_width": ("INT", {"default": 8192, "min": 128, "max": 8192, "step": 16}),
-                "tile_height": ("INT", {"default": 8192, "min": 128, "max": 8192, "step": 16}),
-                "tile_padding": ("INT", {"default": 32, "min": 0, "max": 256, "step": 16}),
-                "seam_fix_width": ("INT", {"default": 64, "min": 0, "max": 256, "step": 16}),
-                "seam_fix_denoise": ("FLOAT", {"default": 1.00, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "seam_fix_padding": ("INT", {"default": 16, "min": 0, "max": 128, "step": 16}),
-                "seed": ("INT", {"default": 45, "min": 0, "max": 0xffffffffffffffff}),
-                "steps": ("INT", {"default": 4, "min": 1, "max": 10000}),
-                "sampler_name": (samplers, {"default": "euler" if "euler" in samplers else samplers[0]}),
-                "scheduler": (schedulers, {"default": "simple" if "simple" in schedulers else schedulers[0]}),
-                "denoise": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "diffusion_mix": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Opacity of the tile diffusion result over the clean upscale. Lower = less of the model's texture. (denoise = 0 skips the tile pass entirely.)"}),
-                "edge_protect": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Restore the clean source along strong silhouette edges (removes jagged/hatched contours)."}),
-                "detail_retention": ("FLOAT", {"default": 0.6, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Restores fine detail wherever diffusion made a region smoother than the upscaled source. 0 = off."}),
-                "latent_noise_offset": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.2, "step": 0.005, "tooltip": "Extra noise added to tile latents. The old hard-coded 0.03 caused a dotted/lattice texture; keep at 0 unless you want it."}),
-                "redraw_only": ("BOOLEAN", {"default": True, "tooltip": "Show ONLY the model's redraw: bypasses diffusion_mix, edge_protect, detail_retention, tone_lock and chroma_lock so no part of the source image can ghost through."}),
-                "align_to_source": ("BOOLEAN", {"default": False, "tooltip": "Register each redrawn tile onto the source geometry (small clamped warp) so a few pixels of model drift cannot show up as a double image."}),
-                "locks_follow_denoise": ("BOOLEAN", {"default": True, "tooltip": "Fade the 'keep the source' corrections (detail restore, edge protect, tone/chroma lock) out as denoise rises: full strength up to 0.25, off from 0.45. Prevents the ghosted second copy of a subject the model has re-drawn."}),
-                "pixel_batch_overlap": ("INT", {"default": PIXEL_BATCH_OVERLAP, "min": 0, "max": 512, "step": 1, "tooltip": "pixel mode only. Frames of real context on EACH side of a chunk seam: every chunk is sampled with this many frames before and after the part it emits, so the frames either side of a seam both had real neighbours, and the seam is a cut between them rather than a blend of two different redraws. Costs twice this many frames per seam, so it is capped at an eighth of the chunk (a small chunk still advances most of its frames per render) - lower it if a long clip runs too slowly. 0 = chunks meet with no context."}),
-                "grp_face_detail": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "enable_face_detailer": ("BOOLEAN", {"default": False, "tooltip": "Enable AI Face Detection & Inpaint Pass."}),
-                "same_face": ("BOOLEAN", {"default": False, "tooltip": "Off: every detected face is diffused on its own. On: the largest face becomes the master and every other face is drawn toward it, so the cast shares one face (the old behaviour)."}),
-                "reference_face": ("IMAGE", {"tooltip": "Optional master reference portrait. When connected, EVERY detected face (largest first) is re-rendered toward this face."}),
-                "face_mask": ("MASK", {"tooltip": "Optional. Each white blob = one face/head. Best option for creatures (SAM / GroundingDINO / hand-painted). Overrides auto-detection."}),
-                "face_denoise": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 0.60, "step": 0.01, "tooltip": "Diffusion strength for face inpainting. Raise to ~0.40-0.50 when using reference_face so the identity is fully re-rendered."}),
-                "face_padding": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Context added on each side of the head box, as a fraction of the box size (0 = exact box, rectangular crop)."}),
-                "face_size": ("INT", {"default": 1024, "min": 512, "max": 2048, "step": 64, "tooltip": "Maximum working size for the face diffusion. Crops are worked at about 0.5 MP (the reference workflow's crop size), never below their native resolution and never above this on the long side."}),
-                "face_detector": (["auto", "yolo", "haar", "sam3"], {"default": "sam3", "tooltip": "auto = YOLO if a model is found, else OpenCV Haar (human faces only). sam3 = text-prompted detection through the RMBG pack's SAM3Segment node (works on creatures)."}),
-                "face_detector_model": (yolo_models, {"default": "None", "tooltip": "YOLO model from models/ultralytics/bbox (scanned automatically; refresh the node list after adding files). None = use the first *face*.pt found. Only used by the yolo / auto detectors."}),
-                "face_confidence": ("FLOAT", {"default": 0.35, "min": 0.05, "max": 0.95, "step": 0.05, "tooltip": "Detection threshold. Raise it if you get false positives (Haar: stricter neighbours)."}),
-                "manual_face_boxes": ("STRING", {"default": "", "multiline": True, "tooltip": "Optional manual boxes, one 'x,y,w,h' per line. Values <=1 are fractions of the image (e.g. 0.12,0.05,0.10,0.14), otherwise pixels. Overrides auto-detection."}),
-                "sam3_prompt": ("STRING", {"default": "face", "tooltip": "Text prompt for face_detector = sam3, e.g. 'head', 'face', 'minotaur head'."}),
-                "reference_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "How much of the master face is mixed into each face crop before diffusion harmonises it."}),
-                "reference_pose_match": ("BOOLEAN", {"default": True, "tooltip": "Fade the reference/master mix out on faces whose shape differs from it (profile, back views) to avoid ghosting."}),
-                "reference_flow_align": ("BOOLEAN", {"default": True, "tooltip": "Optical-flow register the reference onto each face (eyes/nose/creases) before blending. Removes double-edge ghosting."}),
-                "face_structure_lock": ("FLOAT", {"default": 0.8, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "1 = the face keeps its structure and only gains fine detail from the diffusion pass (never blurrier); 0 = fully use the diffused result."}),
-                "face_chroma_lock": ("FLOAT", {"default": 0.9, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Keep each face's original colour and take only luminance detail from the redraw. Prevents tint / hue steps (blue or orange patches)."}),
-                "face_seamless_blend": ("BOOLEAN", {"default": True, "tooltip": "Blend the redrawn face into the image with Poisson (seamless) cloning so colour and brightness match the surroundings along the whole edge. Off = plain feathered alpha blend."}),
-                "frontal_only_threshold": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Skip faces whose mask is not left/right symmetric, i.e. profile / side views. 0 = off. About 0.75 keeps frontal faces and drops profiles (needs SAM3 or a face_mask; the console logs the scores). In a video each frame of a tracked face is scored on its own."}),
-                "face_detect_stride": (FACE_DETECT_STRIDE_LABELS,
-                                       {"default": FACE_DETECT_STRIDE_LABELS[0],
-                                        "tooltip": "Video only. auto scans every frame up to ~180 frames per clip and then widens the stride (capped at every 8th) so a long clip's tracking stays bounded; the named entries force 1 / 2 / 3. The boxes between detections are interpolated, their masks and scores inherited, and the whole track is smoothed. Every track also keeps ONE crop size for its whole length, so the redrawn face no longer jumps in size or position from frame to frame."}),
-                "grp_refine": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "enable_refiner": ("BOOLEAN", {"default": False, "tooltip": "Enable post-upscale edge & texture refinement."}),
-                "refine_amount": ("FLOAT", {"default": 0.35, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "Strength of texture detail enhancement."}),
-                "refine_radius": ("INT", {"default": 2, "min": 1, "max": 10, "tooltip": "Pixel radius for edge sharpening (scales with resolution)."}),
-                "grp_dlss5": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "enable_dlss5": ("BOOLEAN", {"default": True, "tooltip": "Enable DLSS 5 Neural Rendering post-pass."}),
-                "dlss5_scale_to_megapixels": ("FLOAT", {"default": 1.3, "min": 0.0, "max": 32.0, "step": 0.01, "tooltip": "DLSS 5 output size in megapixels, to two decimals (e.g. 2.75). Replaces the old upscaling_mode preset and controls only this pass, separately from the H3 Upscale group's scale_to_megapixels. The node picks the DLSS mode that covers this size, then fits that mode's output to the exact target with the source aspect kept, so the pass lands on the requested megapixel budget; a mode that overshoots the budget is trimmed back to it. 0 = no DLSS upscaling (reconstruct at the input size). The pass input itself is never shrunk."}),
-                "nr_preset": (list(NR_PRESETS), {"default": "Default"}),
-                "nr_style": (list(NR_STYLES), {"default": "Default"}),
-                "nr_intensity": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 2.0, "step": 0.01}),
-                "local_tone_strength": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 2.0, "step": 0.01}),
-                "local_structure_strength": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 2.0, "step": 0.01}),
-                "skin_structure_strength": ("FLOAT", {"default": 2.0, "min": -1.0, "max": 2.0, "step": 0.01}),
-                "automatic_mask": ("BOOLEAN", {"default": True}),
-                "dlss_model_preset": (list(DLSS_MODEL_PRESETS), {"default": "M"}),
-                "motion": (MOTION_MODES, {"default": "auto"}),
-                "scene_change_threshold": ("FLOAT", {"default": 0.24, "min": 0.01, "max": 1.0, "step": 0.01}),
-                "warmup_frames": ("INT", {"default": 0, "min": 0, "max": 16}),
-                "runtime_dir": ("STRING", {"default": ""}),
-                "verify_neural_rendering": ("BOOLEAN", {"default": True}),
-                "grp_cfx_main": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "enable_colorfx": ("BOOLEAN", {"default": True, "tooltip": "Master switch for the Color FX stage (last stage of the node)."}),
-                "enable_color_correction": ("BOOLEAN", {"default": True}),
-                "enable_lut_processing": ("BOOLEAN", {"default": True}),
-                "enable_enhancements": ("BOOLEAN", {"default": True}),
-                "enable_blur_effects": ("BOOLEAN", {"default": True}),
-                "enable_stylistic_effects": ("BOOLEAN", {"default": True}),
-                "grp_cfx_color": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "tone_lock": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Last step. Pins the final image's broad tone / black level to the clean pre-diffusion upscale, undoing any wash-out from the sampler or DLSS. Fine detail is untouched. 0 = off."}),
-                "chroma_lock": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Last step. Takes colour from the clean pre-diffusion upscale and keeps the final luminance. Removes the purple/magenta edge fringe. Face regions are left alone. 0 = off."}),
-                "hdr_intensity": ("FLOAT", {"default": 2.5, "min": 0.0, "max": 3.0, "step": 0.01}),
-                "shadow_intensity": ("FLOAT", {"default": 0.10, "min": 0.00, "max": 2.00, "step": 0.01}),
-                "highlight_intensity": ("FLOAT", {"default": 0.20, "min": 0.00, "max": 2.00, "step": 0.01}),
-                "gamma": ("FLOAT", {"default": 1.00, "min": 0.10, "max": 5.00, "step": 0.01}),
-                "brightness": ("FLOAT", {"default": 0.90, "min": 0.00, "max": 3.00, "step": 0.01}),
-                "contrast": ("FLOAT", {"default": 1.00, "min": 0.00, "max": 3.00, "step": 0.01}),
-                "saturation": ("FLOAT", {"default": 0.90, "min": 0.00, "max": 3.00, "step": 0.01}),
-                "enhance_color": ("FLOAT", {"default": 1.00, "min": 0.00, "max": 3.00, "step": 0.01}),
-                "grp_cfx_lut": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "lut_name": (lut_files, {"default": "None"}),
-                "lut_strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "lut_log_process": ("BOOLEAN", {"default": True}),
-                "grp_cfx_enhancements": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "sharpness": ("FLOAT", {"default": 3.0, "min": -2.0, "max": 5.0, "step": 0.1}),
-                "edge_enhance_strength": ("FLOAT", {"default": 0.10, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "detail_enhance_strength": ("FLOAT", {"default": 0.20, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "grp_cfx_blur": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "blur_radius": ("INT", {"default": 0, "min": 0, "max": 64, "step": 1}),
-                "gaussian_blur_radius": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 64.0, "step": 0.1}),
-                "radial_blur_strength": ("FLOAT", {"default": 32.0, "min": 0.0, "max": 100.0, "step": 1.0}),
-                "radial_blur_center_x": ("FLOAT", {"default": 0.50, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "radial_blur_center_y": ("FLOAT", {"default": 0.50, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "radial_blur_focus_spread": ("FLOAT", {"default": 3.0, "min": 0.1, "max": 8.0, "step": 0.1}),
-                "radial_blur_steps": ("INT", {"default": 10, "min": 1, "max": 32, "step": 1}),
-                "grp_cfx_stylistic": ("BOOLEAN", {"default": False, "tooltip": "Group header. Click the bar to expand/collapse."}),
-                "chromatic_aberration_r_x": ("FLOAT", {"default": 2.0, "min": -50.0, "max": 50.0, "step": 0.5}),
-                "chromatic_aberration_r_y": ("FLOAT", {"default": 0.0, "min": -50.0, "max": 50.0, "step": 0.5}),
-                "chromatic_aberration_b_x": ("FLOAT", {"default": -2.0, "min": -50.0, "max": 50.0, "step": 0.5}),
-                "chromatic_aberration_b_y": ("FLOAT", {"default": 0.0, "min": -50.0, "max": 50.0, "step": 0.5}),
-                "chromatic_blur_amount": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1}),
-                "simple_film_grain_intensity": ("FLOAT", {"default": 0.02, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "simple_film_grain_monochrome": ("BOOLEAN", {"default": True}),
-                "scanline_intensity": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 1.0}),
-                "vignette_intensity": ("FLOAT", {"default": 0.40, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "vignette_center_x": ("FLOAT", {"default": 0.50, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "vignette_center_y": ("FLOAT", {"default": 0.50, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "soft_light_opacity": ("FLOAT", {"default": 0.30, "min": 0.00, "max": 1.00, "step": 0.01}),
-                "soft_light_blur_radius": ("FLOAT", {"default": 10.0, "min": 0.0, "max": 50.0, "step": 0.1}),
-            }
-        }
+    MiniMax H3 video packs a video and an audio stream into one nested latent,
+    so a still tile handed to it carries a dummy audio stream. The H3 image
+    model samples a single stream and builds its packed layout from the
+    sampler's noise shape, which is 5D only while the latent is unpacked: a
+    nested pair packs the noise to [1, 1, N], and the layout then raises
+    IndexError. A model we cannot identify keeps the audio stream, which is
+    the video behaviour.
+    """
+    base = getattr(model, "model", model)
+    sampling = getattr(base, "model_sampling", None)
+    if sampling is None:
+        sampling = getattr(getattr(base, "model", None), "model_sampling", None)
+    if sampling is None:
+        return True
+    return isinstance(sampling, comfy.model_sampling.ModelSamplingAV)
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "AUDIO", "STRING")
-    RETURN_NAMES = ("image", "face_debug", "audio", "segments")
-    FUNCTION = "upscale"
-    CATEGORY = "triXope/film"
+
+class H3UpscaleEngine:
+    """H3 upscale / face-detail / DLSS / Color FX pass for Film Auteur Studio.
+
+    Internal helper for the studio's shot and still post-processing; it is not
+    a ComfyUI node.
+    """
 
     # ------------------------------------------------------------------------------------------
     def _read_cube_file(self, filepath):
@@ -9951,8 +9673,11 @@ class UltimateSDUpscaleMiniMaxH3:
         if noise_offset > 0.0:
             latent_samples = latent_samples + torch.randn_like(latent_samples) * noise_offset
 
-        # Wrap the video latent with a dummy audio stream for MiniMax H3
-        if not getattr(latent_samples, "is_nested", False) and not isinstance(latent_samples, (list, tuple)):
+        # Wrap the video latent with a dummy audio stream for MiniMax H3. The
+        # image model samples one stream, so it gets the latent unpacked.
+        if (_model_samples_audio(model)
+                and not getattr(latent_samples, "is_nested", False)
+                and not isinstance(latent_samples, (list, tuple))):
             b_size = latent_samples.shape[0]
             audio_dummy = latent_samples.new_zeros((b_size, 32, 2, 65))
             if hasattr(comfy, "nested_tensor") and hasattr(comfy.nested_tensor, "NestedTensor"):
@@ -11978,7 +11703,7 @@ class UltimateSDUpscaleMiniMaxH3:
         h3_upscale_mode: str = "pixel", upscale_model: str = "None",
         latent_upscale_model: str = "None", reference_face=None,
         enable_dlss5: bool = False,
-        dlss5_scale_to_megapixels: float = 1.3,
+        upscaling_mode: str = "",
         nr_preset: str = "Default",
         nr_style: str = "Default",
         nr_intensity: float = 1.0,
@@ -12419,8 +12144,7 @@ class UltimateSDUpscaleMiniMaxH3:
             from .dlss_nodes.common import confirm_feature_18
 
             layout = find_runtime(runtime_dir.strip() or None)
-            dlss_mode = dlss_mode_for_target(final_images.shape[2], final_images.shape[1],
-                                             dlss5_scale_to_megapixels)
+            dlss_mode = dlss_upscaling_mode(upscaling_mode)
             options = DlssOptions.create(
                 upscaling_mode=dlss_mode,
                 nr_preset=nr_preset,
@@ -12471,19 +12195,11 @@ class UltimateSDUpscaleMiniMaxH3:
                     dlss_result[index] = rgba_to_tensor(enhanced, keep_alpha=keep_alpha).to(final_images.device)
 
             confirm_feature_18(session, verify_neural_rendering)
-            # dlss5_scale_to_megapixels owns the pass output size and is independent of the H3
+            # The size selection owns the pass output size, and it is independent of the H3
             # Upscale group's scale_to_megapixels, so DLSS can add resolution on top of an
-            # upscale. The chosen DLSS mode covers that budget, and the resize lands on it.
-            megapixel_w, megapixel_h = dlss_scale_target(
-                width, height, dlss5_scale_to_megapixels)
-            if megapixel_w and megapixel_h and (
-                    dlss_result.shape[1] != megapixel_h
-                    or dlss_result.shape[2] != megapixel_w):
-                logger.info("[H3 Upscale] DLSS5: %dx%d -> %dx%d (dlss5_scale_to_megapixels %.2f MP, "
-                            "exact aspect)" % (dlss_result.shape[2], dlss_result.shape[1],
-                                               megapixel_w, megapixel_h,
-                                               dlss5_scale_to_megapixels))
-                dlss_result = _resize_bhwc(dlss_result, megapixel_h, megapixel_w)
+            # upscale.
+            logger.info("[H3 Upscale] DLSS5: %dx%d -> %dx%d (%s)"
+                        % (width, height, dlss_result.shape[2], dlss_result.shape[1], dlss_mode))
             final_images = dlss_result
 
         # ---- Color FX (last stage) ----
@@ -12533,9 +12249,5 @@ class UltimateSDUpscaleMiniMaxH3:
         return (final_images, face_debug_images, self._decode_latent_audio(latent, audio_vae))
 
 __all__ = [
-    "H3FL2VAandRef2VA",
-    "H3SlidingContextSampler",
-    "FilmAuteurH3",
     "FilmAuteur_LTX",
-    "UltimateSDUpscaleMiniMaxH3",
 ]

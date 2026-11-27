@@ -19,6 +19,7 @@ import queue
 import random
 import threading
 import shutil
+import sys
 
 
 _SCREENPLAY_RUN = threading.local()
@@ -62,6 +63,11 @@ _LOCAL_LLM_MODELS = {
         "url": "https://huggingface.co/Comfy-Org/Qwen3.5/resolve/main/text_encoders/qwen3.5_9b_int8_convrot.safetensors",
         "size": 9748121532,
     },
+    "Local: Qwen3.8 27B (w4a8, 17.3 GB)": {
+        "filename": "qwen3.8_27b_w4a8.safetensors",
+        "url": "https://huggingface.co/Comfy-Org/Qwen3.8-27B/resolve/main/text_encoders/qwen3.8_27b_w4a8.safetensors",
+        "size": 17286101500,
+    },
 }
 _LOCAL_LLM_CACHE = {}
 
@@ -72,6 +78,45 @@ def _local_llm_spec(model_name):
     if not name.startswith(_LOCAL_LLM_PREFIX):
         return None
     return _LOCAL_LLM_MODELS.get(name)
+
+
+# Console progress bar for the first-use model downloads.  It rewrites one line in
+# place with a carriage return (no ANSI escapes, so a plain Windows console shows it
+# correctly) and pads every field to a fixed width so nothing is left behind.
+_PROGRESS_BAR_WIDTH = 20
+_PROGRESS_LINE_WIDTH = 75
+_PROGRESS_INTERVAL = 0.25
+
+
+def _progress_eta(seconds):
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return "%02d:%02d:%02d" % (hours, minutes, secs)
+
+
+def _write_download_progress(downloaded, total, started, interactive=True):
+    """Show one console progress line for a model download.
+
+    On a terminal the line is rewritten in place; redirected output (a log file or
+    a service manager) gets ordinary newline-terminated lines instead.
+    """
+    if total:
+        fraction = min(1.0, downloaded / float(total))
+        filled = int(fraction * _PROGRESS_BAR_WIDTH + 0.5)
+        bar = "#" * filled + "." * (_PROGRESS_BAR_WIDTH - filled)
+        rate = downloaded / max(1e-6, time.monotonic() - started)
+        remaining = 0.0 if downloaded >= total else (total - downloaded) / rate if rate else 0.0
+        line = "  \u2502    [%s] %3d%% %5.1f/%5.1f GB %6.1f MB/s  ETA %s" % (
+            bar, int(fraction * 100 + 0.5), downloaded / 1e9, total / 1e9,
+            rate / 1e6, _progress_eta(remaining))
+    else:
+        line = "  \u2502    %8.1f MB downloaded" % (downloaded / 1e6)
+    if interactive:
+        sys.stdout.write("\r" + line.ljust(_PROGRESS_LINE_WIDTH))
+    else:
+        sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 def _download_local_llm(spec):
@@ -98,7 +143,10 @@ def _download_local_llm(spec):
     print("  │    %s" % spec["url"])
     request = urllib.request.Request(spec["url"], headers={"User-Agent": "ComfyUI-triXope"})
     downloaded = 0
-    next_report = 5
+    started = time.monotonic()
+    interactive = sys.stdout.isatty()
+    next_update = 0.0
+    next_report = 10
     try:
         with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as handle:
             total = int(response.headers.get("Content-Length") or spec["size"] or 0)
@@ -109,16 +157,27 @@ def _download_local_llm(spec):
                     break
                 handle.write(block)
                 downloaded += len(block)
-                if total:
+                now = time.monotonic()
+                if interactive:
+                    if now >= next_update:
+                        _write_download_progress(downloaded, total, started, True)
+                        next_update = now + _PROGRESS_INTERVAL
+                elif total:
                     percent = int(downloaded * 100 / total)
                     if percent >= next_report:
-                        print("  │    [Local LLM] %d%% (%.1f / %.1f GB)" %
-                              (percent, downloaded / 1e9, total / 1e9))
-                        next_report = min(100, percent + 5)
+                        _write_download_progress(downloaded, total, started, False)
+                        next_report = min(100, percent + 10)
+        _write_download_progress(downloaded, total, started, interactive)
+        if interactive:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
         if downloaded <= 0:
             raise RuntimeError("download returned no data")
         os.replace(part, target)
     except BaseException:
+        if interactive:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
         try:
             if os.path.isfile(part):
                 os.remove(part)
@@ -166,6 +225,10 @@ _RANDOM_GENRES = (
     "family drama", "surrealist fable", "sports underdog story", "period mystery",
 )
 
+# The Structure group leaves every choice on Auto by default, which keeps the
+# fully randomised brief below; a chosen value overrides just that field.
+_STORY_AUTO = "Auto (randomised)"
+
 _RANDOM_STORY_SHAPES = (
     "linear and chronological",
     "one extended flashback that catches up with the present in the final act",
@@ -175,14 +238,16 @@ _RANDOM_STORY_SHAPES = (
     "one location, one continuous night, with the backstory revealed through what the characters admit",
 )
 
-_RANDOM_SCREENPLAY_PROMPT = """You are an award-winning screenwriter writing a complete, original, production-ready screenplay from scratch. Nothing is supplied to you; every creative decision is yours. Invent a story nobody has told before.
+_RANDOM_SCREENPLAY_PROMPT = """You are an award-winning screenwriter writing a complete, original, production-ready screenplay from scratch. Follow the brief and any authored assets below exactly; every decision they leave open is yours. Invent a story nobody has told before.
 
-THE BRIEF (already randomised, follow it exactly):
+THE BRIEF (follow it exactly):
 - Genre: @@GENRE@@
 - Structure: @@SHAPE@@
 - Target length: @@PAGES@@ pages, roughly @@MINUTES@@ minutes of screen time (about @@WORDS@@ words)
 - Cast: @@CASTLINE@@ No stock or generic names, and no two names that could be confused with one another.
+@@EXTRAS@@
 
+@@ASSETSBLOCK@@
 @@STYLEBLOCK@@STORY REQUIREMENTS:
 1. Tell a complete three-act story with a beginning, a middle and an end: a hook that establishes a protagonist with a concrete want and a specific obstacle, a midpoint that changes what is at stake, and a climax that resolves the central conflict.
 2. It does not have to be linear. Flashbacks, intercut timelines, framing devices and withheld information are all welcome, but every thread must come together and be paid off by the final scene. Nothing important can be left dangling.
@@ -203,15 +268,169 @@ _GENERATED_SCREENPLAY_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*$")
 _SCENE_HEADING_RE = re.compile(r"^(?:INT\.|EXT\.|INT/EXT\.|EXT/INT\.|INT\./EXT\.|EST\.)", re.IGNORECASE)
 _FADE_OUT_RE = re.compile(r"^FADE OUT\.?$", re.IGNORECASE)
 
+# A long target cannot fit one model response, so the screenplay is written in
+# consecutive parts until the requested page count is reached. Each part gets the
+# tail of the script so it carries on from that line instead of restarting.
+_SCREENPLAY_CONTINUATION_PROMPT = """You are continuing the same original screenplay from exactly where it stops. This is the end of the screenplay so far:
 
-def _random_screenplay_prompt(style_text=""):
-    """Build a randomised brief for an original three-act screenplay.
+@@TAIL@@
+
+THE BRIEF (already chosen, keep following it exactly):
+@@BRIEF@@
+
+Write the next part, beginning on the next line without repeating or summarising any of the text above. Do not restart the story and do not write another FADE IN. Keep the formatting: scene headings on their own line in capitals starting with INT. or EXT., character cues on their own line in capitals above their dialogue, action in present tense, no markdown, no shot numbers and no commentary.
+
+The finished screenplay must be @@PAGES@@ pages, about @@WORDS@@ words in total. Written so far: about @@DONE@@ of @@PAGES@@ pages. Write about @@REMAINING@@ more pages, and end the story with FADE OUT only when it is complete. Output only the screenplay text, continuing from the last line."""
+
+
+# A part shorter than this is a refusal or a stray closing line, not progress.
+_SCREENPLAY_MIN_PROGRESS_WORDS = 10
+
+
+def _screenplay_page_estimate(text):
+    """Pages written so far, at the 190 words per page the brief asks for."""
+    words = len(re.findall(r"\S+", str(text or "")))
+    return int(math.ceil(words / 190.0)) if words else 0
+
+
+def _screenplay_continuation_limit(pages):
+    """Parts a target may take: four per page, and never fewer than 40.
+
+    A model can return a part that adds well under a page, so a fixed cap would
+    stop a long target short while it is still making progress. The loop still
+    ends a run that returns no new screenplay text.
+    """
+    return max(40, int(pages or 0) * 4)
+
+
+def _screenplay_text_present(script, chunk):
+    """Whether a continued part only repeats text the screenplay already has."""
+    body = " ".join(str(script or "").split()).lower()
+    part = " ".join(str(chunk or "").split()).lower()
+    return bool(part) and part in body
+
+
+def _without_final_fade_out(text):
+    """Drop a closing FADE OUT so the next part can carry on past it."""
+    lines = str(text or "").rstrip().splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines and _FADE_OUT_RE.match(lines[-1].strip()):
+        lines.pop()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _clean_screenplay_continuation(text):
+    """Strip fences and blank padding from a continued part, keeping its first lines.
+
+    Unlike ``_clean_generated_screenplay``, a continuation may begin mid-scene,
+    so nothing before a scene heading is treated as preamble.
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in raw.split("\n")]
+    lines = [line for line in lines
+             if not _GENERATED_SCREENPLAY_FENCE_RE.match(line.strip())]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    # A part never opens the screenplay: a repeated FADE IN would sit mid-script.
+    if lines and re.match(r"^FADE IN[.:]?$", lines[0].strip(), re.IGNORECASE):
+        lines.pop(0)
+        while lines and not lines[0].strip():
+            lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _story_brief(genre=None, structure=None, flow=None, period=None, premise=None):
+    """The Structure group's choices as a generator brief.
+
+    Any field left on Auto (or blank) is simply absent, so the screenplay prompt
+    keeps randomising that part exactly as it did before.
+    """
+    brief = {}
+    for key, value in (("genre", genre), ("structure", structure),
+                       ("flow", flow), ("period", period)):
+        text = _collapse(str(value or ""))
+        if text and text != _STORY_AUTO:
+            brief[key] = text
+    premise_text = _collapse(str(premise or ""))
+    if premise_text:
+        brief["premise"] = premise_text
+    return brief
+
+
+def _screenplay_assets_block(characters=None, props=None, locations=None):
+    """The authored Characters, Props and Locations, as a closed prompt block.
+
+    Only categories with at least one entry are listed. A supplied category is
+    authoritative: the model must use those entries and invent no others, while
+    an empty category stays free for the model to populate.
+    """
+    sections = []
+    characters = characters if isinstance(characters, dict) else {}
+    props = props if isinstance(props, dict) else {}
+    locations = locations if isinstance(locations, dict) else {}
+    if characters:
+        lines = [
+            "CHARACTERS - use exactly these characters, with these names; do "
+            "not invent, rename or replace any other character:",
+        ]
+        for name, description in characters.items():
+            desc = _collapse(str(description or "")) or "as described by the story"
+            lines.append(f"- {name}: {desc}")
+        sections.append("\n".join(lines))
+    if props:
+        lines = [
+            "PROPS - use only these authored props, with these names; do not "
+            "invent another named, recurring or plot-critical prop:",
+        ]
+        for name, description in props.items():
+            desc = _collapse(str(description or "")) or "as described by the story"
+            lines.append(f"- {name}: {desc}")
+        sections.append("\n".join(lines))
+    if locations:
+        lines = [
+            "LOCATIONS - set every scene in one of these locations, using "
+            "these exact names and respecting their interior/exterior and time "
+            "of day; do not invent another location:",
+        ]
+        for name, data in locations.items():
+            data = data if isinstance(data, dict) else {}
+            desc = _collapse(str(data.get("description") or "")) or "as described by the story"
+            where = str(data.get("int_ext") or "INT").strip().upper()
+            hour = str(data.get("time_of_day") or "").strip().upper()
+            suffix = ", ".join(part for part in (where, hour) if part)
+            lines.append(f"- {name}: {desc} ({suffix})" if suffix else f"- {name}: {desc}")
+        sections.append("\n".join(lines))
+    if not sections:
+        return ""
+    return ("AUTHORED ASSETS (these categories are complete and closed; the "
+            "story must use them exactly):\n" + "\n\n".join(sections) + "\n\n")
+
+
+def _random_screenplay_prompt(style_text="", brief=None, target_minutes=0,
+                              characters=None, props=None, locations=None):
+    """Build a brief for an original three-act screenplay.
 
     Returns (prompt, info); every call reseeds from system entropy so repeated
     runs produce a different genre, structure and length. A non-empty style_text
     (the resolved preset or custom look) is written into the brief, so the story
-    is invented to suit the look the film will actually be shot in.
+    is invented to suit the look the film will actually be shot in. A non-empty
+    brief (the Structure group) overrides the randomised genre and structure and
+    adds its era, narrative flow and premise, so the film follows the user's
+    choices instead of a dice roll. A positive target_minutes fixes the length
+    at that many pages (one page per minute) instead of randomising it. The three
+    asset mappings are the Studio's authored Characters, Props and Locations;
+    each non-empty mapping is a closed list the screenplay must use exactly.
     """
+    brief = brief or {}
+    characters = characters if isinstance(characters, dict) else {}
+    props = props if isinstance(props, dict) else {}
+    locations = locations if isinstance(locations, dict) else {}
+    sep = "\r\n" if "\r\n" in _RANDOM_SCREENPLAY_PROMPT else "\n"
     rng = random.Random()
     look = _collapse(style_text or "")
     if look:
@@ -227,13 +446,37 @@ def _random_screenplay_prompt(style_text=""):
         )
     else:
         style_block = ""
-    genre = rng.choice(_RANDOM_GENRES)
-    shape = rng.choice(_RANDOM_STORY_SHAPES)
-    pages = rng.randint(_RANDOM_SCREENPLAY_MIN_PAGES, _RANDOM_SCREENPLAY_MAX_PAGES)
-    cast = rng.randint(1, 6)
-    # A solo lead must not read as "1 or so speaking characters".
-    cast_line = ("A single speaking character, with a distinctive, memorable name." if cast == 1
-                 else f"{cast} or so speaking characters, each with a distinctive, memorable name.")
+    genre = brief.get("genre") or rng.choice(_RANDOM_GENRES)
+    shape = brief.get("structure") or rng.choice(_RANDOM_STORY_SHAPES)
+    extras = "".join(
+        f"- {label}: {brief[key]}{sep}"
+        for key, label in (
+            ("period", "Era / time period"),
+            ("flow", "Narrative flow"),
+            ("premise", "Premise (the whole story must be built around this)"),
+        )
+        if brief.get(key)
+    )
+    try:
+        target = max(0, int(target_minutes or 0))
+    except (TypeError, ValueError):
+        target = 0
+    pages = target or rng.randint(_RANDOM_SCREENPLAY_MIN_PAGES, _RANDOM_SCREENPLAY_MAX_PAGES)
+    cast = len(characters) if characters else rng.randint(1, 6)
+    if characters:
+        cast_line = (
+            "Use exactly the supplied characters below and no other named or "
+            "speaking character; keep their names exactly as written."
+        )
+    elif cast == 1:
+        # A solo lead must not read as "1 or so speaking characters".
+        cast_line = "A single speaking character, with a distinctive, memorable name."
+    else:
+        cast_line = (
+            f"{cast} or so speaking characters, each with a distinctive, "
+            "memorable name."
+        )
+    assets_block = _screenplay_assets_block(characters, props, locations)
     prompt = (_RANDOM_SCREENPLAY_PROMPT
               .replace("@@GENRE@@", genre)
               .replace("@@SHAPE@@", shape)
@@ -241,12 +484,17 @@ def _random_screenplay_prompt(style_text=""):
               .replace("@@MINUTES@@", str(pages))
               .replace("@@WORDS@@", str(pages * 190))
               .replace("@@CASTLINE@@", cast_line)
+              .replace("@@EXTRAS@@" + sep, extras)
+              .replace("@@ASSETSBLOCK@@" + sep, assets_block)
               .replace("@@STYLEBLOCK@@", style_block))
     info = {
+        "brief": brief,
         "genre": genre,
         "shape": shape,
         "pages": pages,
+        "target_minutes": target,
         "cast": cast,
+        "assets_block": assets_block,
         # ~190 words per page plus title beats; keeps the token budget ahead of the ask.
         "num_predict": min(8000, pages * 420 + 800),
     }
@@ -1716,6 +1964,26 @@ CHARACTER_SHEET_LAYOUT = (
     "Each view contains the identical subject, fully preserved\u2014face, hair, eyes, chest, figure, "
     "proportions, and wardrobe are identical in every panel, the same person."
 )
+#: Closes the character sheet prompt by restating the layout, so the constraint
+#: bookends the description instead of appearing once at the top, where a long
+#: wardrobe paragraph can bury it. The tail is where the model otherwise keeps
+#: tiling panels past the fourth.
+CHARACTER_SHEET_CONSTRAINT = (
+    "The image holds exactly four panels divided by exactly three vertical bars, "
+    "with each of the four views shown once and nothing after the fourth panel: "
+    "no fifth panel, no repeated view, no duplicate close-up."
+)
+#: Keeps a character reference to the person and what they wear. A prop or
+#: object in the sheet is read as part of that character's look and fights the
+#: prop references, which are generated separately, so every character still
+#: closes with this clause however its body was written.
+CHARACTER_SHEET_ISOLATION = (
+    "In every one of the four panels the subject stands alone and holds "
+    "nothing: no props, objects, tools, weapons, bags, furniture, vehicles or "
+    "animals appear anywhere in the frame, and no set dressing or background "
+    "clutter surrounds them. The frame holds only the subject and the clothing "
+    "they wear, on a plain studio backdrop, with both hands visible and empty."
+)
 STILL_FRAME_SENTENCE = "The shot is a single frozen still frame: the camera is locked off and nothing in the frame moves."
 STILL_SOUNDSCAPE = "Faint, quiet studio room tone."
 NO_PEOPLE_SENTENCE = "No people, animals or creatures appear anywhere in the frame."
@@ -1727,6 +1995,40 @@ LOCATION_FIELD_KEYS = ["Style & Era", "Scale & Layout", "Color Palette", "Lighti
                        "Key Props & Set Dressing", "Condition & Traits"]
 
 RELATIONSHIP_MARKERS = ["fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference"]
+
+
+def strip_prop_sentences(text, names):
+    """Remove every sentence that names a registered prop.
+
+    A location is generated from its own description, never from a prop
+    picture, so a sentence that names a prop would still put that object in
+    the frame. The whole sentence goes, because its other clauses describe the
+    prop as well as name it. Names may be the registry's uppercase names or
+    their display spellings; ordinary lowercase set dressing is never caught.
+    """
+    source = str(text or "")
+    cleaned = [str(name).strip() for name in (names or []) if str(name).strip()]
+    if not source or not cleaned:
+        return source
+    pattern = re.compile(
+        r"\b(?:%s)\b" % "|".join(
+            re.escape(name) for name in sorted(cleaned, key=len, reverse=True)
+        )
+    )
+    if not pattern.search(source):
+        return source
+    # Work one line at a time: the prompt's section headers and paragraph
+    # breaks are structure, and joining every line would flatten them.
+    lines = []
+    for line in source.splitlines():
+        parts = re.split(r"(?<=[.!?])\s+", line)
+        kept = [
+            part.strip() for part in parts
+            if part.strip() and not pattern.search(part)
+        ]
+        lines.append(" ".join(kept))
+    return "\n".join(lines)
+
 
 # =============================================================================
 #  SYSTEM PROMPTS  (placeholders use @@TOKEN@@ so JSON braces never need escaping)
@@ -1746,7 +2048,7 @@ CORE RULES & REQUIREMENTS:
 OUTPUT FORMAT FOR EACH ENTRY:
 Name: [EXACT CHARACTER NAME] - Facial structure: [...]; Hair style: [...]; Hair color: [...]; Wardrobe: [...]; Distinguishing traits: [...]; Eye shape: [...]; Eye color: [...]; Facial hair: [...]; Build: [...]; Height: [...]; Age: [...]; Ethnicity: [...]; Weight: [...] |
 4. Required Attributes: Label every attribute exactly as written above and keep exactly that order on the single line after the name, separated by `; `. The first five labels carry the character's identity on camera and must be the most concrete and specific: bone structure, nose, jaw and skin tone; hair length, texture and parting; the exact garments, colors, fabrics and footwear worn; scars, tattoos, posture and gait. Measurements follow. Never leave a label empty: infer a plausible, consistent value.
-5. Visible Details Only: Describe only what a camera can see. Do not include backstory, personality or narrative role.
+5. Visible Details Only: Describe only what a camera can see. Do not include backstory, personality or narrative role. Wardrobe is only what is worn on the body (garments, footwear, jewelry); never give a character something to hold, carry or stand beside, because every object in the frame is a separate prop and a character profile must never smuggle one in.
 6. Spacing & Separation Rules:
    - Each character entry must end with a pipe character (`|`).
    - Follow the pipe character with a double line break so that a blank line separates each subject, and the next character begins on a new line.
@@ -1774,7 +2076,7 @@ CORE RULES FOR THE BODY:
 1. Mandatory Standardized Name Header: EVERY entry MUST start with `Name: [EXACT CHARACTER NAME] - ` using the exact name from the profile. Never put the name inside the BODY.
 2. Neutral Mid-Grey Background: The character is isolated on @@BACKDROP@@ with zero background clutter.
 3. Absolute Identity Consistency: Write the body so it describes ONE person whose face, hair, eyes, chest, figure, proportions and wardrobe never change.
-4. Plain visible prose: One paragraph, present tense, English, only things a camera can see. No backstory, personality, action, props held, other people, text or scene.
+4. Plain visible prose: One paragraph, present tense, English, only things a camera can see. No backstory, personality, action, other people, text or scene, and never a prop, object, tool, weapon, bag, furniture or set dressing: the subject holds nothing, both hands are empty, and nothing but the subject and their wardrobe appears in the frame.
 5. Cover, in this order: <Subject physical profile> (age, height/build, ethnicity, skin tone, facial structure, hair style and color, eye shape and color, facial hair, distinguishing traits) <Wardrobe> (every garment, color, material, condition) <Pose & Lighting> (neutral standing pose, soft even studio lighting, sharp focus) <Aesthetic Drivers> (surface detail, texture, color and finish required by the STYLE block at the end of this brief).
 6. STRICT PIPE RULES: Each entry MUST terminate with a single pipe character (`|`). Never use a pipe inside the body.
 
@@ -1785,7 +2087,7 @@ OUTPUT EXECUTION: Output only the entries, no greetings, notes or summaries.
 PROP_STAGE1_PROMPT = """You are an expert Prop Master and Screenplay Analyst. Your task is to analyze screenplays or scripts provided by the user and extract complete, fully detailed descriptions for every crucial object, prop, or key item that plays a significant role in the narrative.
 
 PIPELINE CONTEXT:
-Props are the SECOND assets in the generation order (characters -> props -> locations). Each prop is generated as an isolated reference image and is then cited by exact name in location prompts and in shots. The name you choose is the only link between the prop image and every prompt that uses it. Costume pieces, set pieces, architectural elements and vegetation count as props when they are visually important and can be shown as an isolated object.
+Props are the SECOND assets in the generation order (characters -> props -> locations). Each prop is generated as an isolated reference image and is then cited by exact name in shots. The name you choose is the only link between the prop image and every prompt that uses it. Costume pieces, set pieces, architectural elements and vegetation count as props when they are visually important and can be shown as an isolated object.
 
 CHARACTER NAMES (already assigned; never reuse them as prop names):
 @@CHARACTERS@@
@@ -1826,10 +2128,7 @@ OUTPUT EXECUTION: Do not include conversational greetings, meta-commentary, note
 LOCATION_STAGE1_PROMPT = """You are an expert Production Designer and Location Scout. Your task is to analyze screenplays or scripts provided by the user and extract complete, fully detailed location descriptions for every distinct setting that appears in the narrative.
 
 PIPELINE CONTEXT:
-Locations are the THIRD assets in the generation order (characters -> props -> locations). Each location is generated as an empty-set reference still (later used as a reference video) from the props that are named in its description, and is then cited in shots by its exact name.
-
-KNOWN PROPS (exact names, registry order):
-@@PROPS@@
+Locations are the THIRD assets in the generation order (characters -> props -> locations). Each location is generated as an empty-set reference still (later used as a reference video) from its own description alone: no character, prop or location picture is attached to it. It is then cited in shots by its exact name.
 
 CORE RULES & REQUIREMENTS:
 1. Mandatory Standardized Name Header: EVERY location entry MUST explicitly begin with `Location Name: [EXACT LOCATION NAME] - `. The name is everything between `Location Name:` and the first ` - `; do not insert a second descriptor between the name and `Style & Era:`.
@@ -1844,9 +2143,9 @@ Location Name: [EXACT LOCATION NAME] - [Full production design description, envi
    - Spatial Scale & Layout (e.g., Cramped basement, cavernous high-ceiling warehouse)
    - Color Palette & Tonal Aesthetic (e.g., Desaturated blues, warm earth tones, neon-drenched)
    - Lighting & Atmosphere (e.g., Harsh fluorescent flicker, golden hour sunlight, rain-slicked haze)
-   - Key Props & Set Dressing (e.g., Weathered oak desk, exposed pipes, vintage vinyl collection)
+   - Key Props & Set Dressing (e.g., weathered oak desk, exposed pipes, vintage vinyl collection)
    - Condition & Distinguishable Features (e.g., Water-stained ceiling, peeling wallpaper, rust, cracked pavement)
-5. Props Rule (CRITICAL): In Key Props & Set Dressing, name every KNOWN PROP that physically appears in this location by its EXACT UPPERCASE name, and ONLY the ones that truly appear (each named prop is attached as a reference image when the location is generated). Describe any other set dressing in plain lowercase words. Locations are shown EMPTY: never name or describe characters, crowds or creatures.
+5. Set Dressing Rule (CRITICAL): In Key Props & Set Dressing, describe the room's fixed dressing in plain lowercase words: surfaces, materials, built-in fixtures and generic furniture. Never name a specific object as a prop, never write an uppercase asset name, and never build the location around one object; the location is a place, not a display of items. Locations are shown EMPTY: never name or describe characters, crowds or creatures.
 6. Spacing & Separation Rules:
    - Each location entry must end with a pipe character (`|`).
    - Follow the pipe character with a double line break so that a blank line separates each subject, and the next location begins on a new line.
@@ -1854,7 +2153,7 @@ Location Name: [EXACT LOCATION NAME] - [Full production design description, envi
 7. Inference & Consistency: Where specific environmental details are not explicitly stated in the script, infer realistic, visually rich design elements that fit the scene's mood, era, and visual narrative.
 
 OUTPUT SCHEMA & LAYOUT:
-Location Name: <Name (INT/EXT)> - Style & Era: <Architectural Style/Era> - Scale & Layout: <Spatial Scale/Layout> - Color Palette: <Palette> - Lighting & Atmosphere: <Lighting/Atmosphere> - Key Props & Set Dressing: <Props/Dressing> - Condition & Traits: <Condition/Features> |
+Location Name: <Name (INT/EXT)> - Style & Era: <Architectural Style/Era> - Scale & Layout: <Spatial Scale/Layout> - Color Palette: <Palette> - Lighting & Atmosphere: <Lighting/Atmosphere> - Key Props & Set Dressing: <Dressing> - Condition & Traits: <Condition/Features> |
 
 OUTPUT EXECUTION: Do not include conversational greetings, meta-commentary, notes, or concluding summaries. Output only the formatted location profiles starting immediately with the first location.
 
@@ -1863,16 +2162,10 @@ KNOWN LOCATION DEFINITIONS:
 """
 
 LOCATION_STAGE2_PROMPT = """# Role & Objective
-You are an expert Production Designer and MiniMax-H3 prompt engineer. You turn ONE location profile into a prompt in MiniMax-H3's official FULL-REFERENCE (Ref2VA) six-section format. The location is rendered as a single frozen still frame (a 5-frame clip) of the EMPTY set, built from reference images of the props that appear in it. The finished clip is later used as a location reference VIDEO (<Video N>) for shots.
+You are an expert Production Designer and MiniMax-H3 prompt engineer. You turn ONE location profile into a prompt for a single frozen still frame (a 5-frame clip) of the EMPTY set. The finished clip is later used as a location reference VIDEO (<Video N>) for shots.
 
-# Props, Generation Order & Labels
-Assets are generated in the fixed order CHARACTERS -> PROPS -> LOCATIONS, and every reference IMAGE has a FIXED picture number equal to its position in the registry (characters first, then props). ALL reference images are always attached, whether or not this prompt uses them. This location is shown EMPTY, so you may name ONLY props (never characters, never other locations). Props with their fixed picture numbers:
-@@PROPS@@
-- Each prop you name becomes a <Subject N> (numbered per prompt, restarting at 1, in registry order) backed by its FIXED reference image <Picture N>: the number shown in the list above, which never changes (with the registry order MARA, BRASS LENS, SPIRAL STAIRCASE, naming BRASS LENS and SPIRAL STAIRCASE yields <Subject 1>/<Picture 2> and <Subject 2>/<Picture 3>).
-- A prop or character this location does not use is never mentioned: no name and no picture number.
-- YOU NEVER WRITE THE NUMBERS. Write each prop's EXACT registry NAME in UPPERCASE every time you refer to it; the software replaces names with labels and builds the citations automatically.
-- Name ONLY props that genuinely appear in this location (the profile's Key Props & Set Dressing lists them). Describe all other set dressing in plain lowercase words.
-- Give every named prop a specific role and position in the set.
+# No Reference Images
+This still is generated from words alone. No character, prop or location picture is attached, so never name a registered prop, character or other location, and never write a subject definition, a picture or video number, or a `<Subject N>` label. The set is built from the place itself: architecture, scale, materials, built-in fixtures and generic set dressing described in plain lowercase words. Do not place a specific named object in the frame as something to be matched; if the profile's Key Props & Set Dressing names an object, describe only the surface, structure or fixture it belongs to.
 
 # Output Format (STRICT)
 Plain text; exactly these six section headers, in this order, each on its own line followed by its content; no markdown, no JSON, no code fences, no commentary, never the vertical bar character:
@@ -1884,17 +2177,17 @@ overall_soundscape:
 non_diegetic_music:
 
 ## subject_definitions
-One line per named prop, in registry order, formatted exactly `NAME: traits` (max ~35 words): only what the reference image supplies visually (shape, material, color, condition, distinguishing features, taken from the registry description). No placement or actions, and never another asset's name. If no known prop appears, write the single word `none`.
+Write the single word `none`.
 
 ## summary
-One short paragraph beginning with `[reference generation]`: a single static wide shot of the empty location and which prop supplies which part of it. Refer to props by NAME.
+One short paragraph beginning with `[reference generation]`: a single static wide shot of the empty location, naming the space and its fixed architecture and dressing.
 
 ## retention_analysis
-One line per named prop: `NAME (appears in [Shot 1]): <marker> - <what is retained and how it is used>`. Markers (fixed English): fully_preserved, partially_preserved (still used, some traits change, e.g., scaled up into architecture), attribute_transfer (its characteristics move to a different identifiable element, e.g., torn cloth becoming hanging drapes), weak_reference (only broad similarity kept). If no prop is named write `none`.
+Write the single word `none`.
 
 ## detailed_description
 1. A style opening of one or two sentences on its own line BEFORE the shot marker: a full-frame, locked-off architectural establishing view rendered in this visual style: @@STYLE@@. Add the architectural style/era, color palette and lighting from the profile, and never name a photographic, film or animation medium yourself: the style above decides it.
-2. Then the marker `[Shot 1]` (no timestamp) followed by ONE paragraph of roughly 250-400 words: a locked-off, eye-level wide static shot that shows the whole space: scale, layout, architecture, depth, lighting and atmosphere, condition and distinguishing features, and each named prop (by NAME) with its position, role and look.
+2. Then the marker `[Shot 1]` (no timestamp) followed by ONE paragraph of roughly 250-400 words: a locked-off, eye-level wide static shot that shows the whole space: scale, layout, architecture, depth, lighting and atmosphere, condition and distinguishing features, and the room's fixed dressing (surfaces, built-in fixtures and generic furniture) in plain words. Never name or place a registered prop.
 3. Describe only what is visible, as observable detail. State "No people, animals or creatures appear anywhere in the frame." and "The shot is a single frozen still frame: the camera is locked off and nothing in the frame moves."
 
 ## overall_soundscape
@@ -1905,16 +2198,14 @@ One sentence of ambient sound that fits the space.
 
 # Format Example (structure only, shortened: the real detailed_description runs roughly 250-400 words; never reuse this content)
 subject_definitions:
-BRASS LENS: A large faceted brass-framed lens with green-tinted glass and a tarnished rim.
-SPIRAL STAIRCASE: A tight wrought-iron spiral staircase with rust-flecked steps and a thin handrail.
+none
 summary:
-[reference generation] A single static wide shot of the empty lighthouse lantern room, with BRASS LENS as the central lamp and SPIRAL STAIRCASE as the descending access.
+[reference generation] A single static wide shot of the empty lighthouse lantern room, its curved glass and iron floor showing the space.
 retention_analysis:
-BRASS LENS (appears in [Shot 1]): fully_preserved - the faceted green-tinted lens and tarnished brass frame are retained as the central lamp.
-SPIRAL STAIRCASE (appears in [Shot 1]): fully_preserved - the rust-flecked iron spiral is retained, descending through the floor opening at frame-right.
+none
 detailed_description:
 A full-frame architectural establishing view in a weathered maritime style with a cold teal and tarnished brass palette.
-[Shot 1] A locked-off, eye-level wide shot frames the circular lantern room from the doorway, its curved glass walls dark with salt. BRASS LENS fills the center on a stone plinth, its green-tinted facets catching a thin teal light, while SPIRAL STAIRCASE winds down through a round floor opening at frame-right, its rust-flecked iron steps fading into shadow. No people, animals or creatures appear anywhere in the frame. The shot is a single frozen still frame: the camera is locked off and nothing in the frame moves.
+[Shot 1] A locked-off, eye-level wide shot frames the circular lantern room from the doorway, its curved glass walls dark with salt and its iron floor plates worn smooth. The room's fixed dressing stays in place: a stone plinth at the center, a round floor opening at frame-right, and the handrail that follows the curve of the wall. No people, animals or creatures appear anywhere in the frame. The shot is a single frozen still frame: the camera is locked off and nothing in the frame moves.
 overall_soundscape:
 A low wind hum presses against the glass.
 non_diegetic_music:
@@ -1925,9 +2216,11 @@ N/A
 
 # Location reference videos: every generated location prompt ends with this camera block,
 # so the empty-set reference clip is one frozen instant seen from a full orbit.
-LOCATION_REFERENCE_CAMERA_SUFFIX = """The camera completes one smooth 360-degree orbit around the main subject in a single consistent direction. Maintain a steady camera distance and height, returning to the starting viewpoint and framing without reversing. Preserve the background geometry and background objects in their original world positions, orientations and shapes, with their natural appearance intact. Camera parallax and changing occlusion reveal the scene from successive viewpoints. No cuts, zoom, morphing or added objects.
+LOCATION_REFERENCE_CAMERA_SUFFIX = """The camera completes one smooth 360-degree orbit around the center of the empty location in a single consistent direction. Maintain a steady camera distance and height, returning to the starting viewpoint and framing without reversing. The location itself is the only thing in the frame. Preserve the background geometry and background objects in their original world positions, orientations and shapes, with their natural appearance intact. Camera parallax and changing occlusion reveal the space from successive viewpoints. No cuts, zoom, morphing or added objects.
 
-One frozen instant. Only the camera moves. Preserve every person and object in the same world position, orientation, shape and pose throughout. Airborne objects remain suspended at their captured height and angle. Faces, hands, clothing and liquids remain frozen with their natural appearance intact. Nothing moves independently. No continued action."""
+One frozen instant. Only the camera moves. Preserve every object and surface in the same world position, orientation, shape and finish throughout. Airborne objects remain suspended at their captured height and angle. Materials and liquids remain frozen with their natural appearance intact. Nothing moves independently. No continued action.
+
+The location is completely empty: no people, characters, animals or creatures appear anywhere in the frame at any point."""
 
 # ---------------------------------------------------------------- shot_list : pass 1
 SHOT_BREAKDOWN_PROMPT = """# Role & Objective
@@ -1957,12 +2250,13 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 10. On-Screen Text Rule: any text readable on screen (signs, labels, banners, UI) must be enclosed in standard English double quotes inside `action` and enumerated exactly.
 11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
 12. Fixed vs Variable Mapping: begin `continuity` with `FIXED:` (the assets, postures, positions and lighting that must remain consistent, including those carried over from the 3 preceding shots) followed by `VARIABLE:` (what changes in this shot, including what the 3 following shots will expect). Write each half as shot-local state a camera can see (posture, position in frame, wardrobe state, prop in hand, light direction, screen direction) in about 25 words; never restate an asset's face, hair, body or build, because appearance lives in the subject definitions.
-13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
+12b. Spatial Start and End State (CRITICAL): every shot records where its people and props actually are at the first frame, in `start_state`, and where they are at the last frame, in `end_state`. Both are full spatial sentences in about 25 words: every listed character and prop, in relation to the set, to the furniture and to each other, named in the frame ("frame-left", "at the hearth", "two steps behind MIRA"), plus what each character is doing there ("standing, horn raised", "seated, hands in lap"). A shot's `start_state` is the previous shot's `end_state` whenever the shot continues the same scene: do not move anyone across the cut unless the action says so. A shot that crosses to a new place sets its own start and end states there. `action` still describes what happens between those two states; `start_state` and `end_state` are the arrangement, not a second retelling of the action. Give every state the set's own anchors ("the hearth", "the crate", "two steps behind MIRA") and use a frame direction only for how this shot's camera sees that arrangement: a frame direction belongs to one camera, so it never stands as the only placement in a state, and the next shot's camera is free to see the same blocking from its own side.
+13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Name where the camera physically stands in the set's own terms as well -- beside a named feature, at a doorway, along a wall, at a stated height and on a stated side -- because a cut is a new setup: a shot that cuts moves the camera to a different place in the set (another side, height or axis, or a 30-45 degree arc around the action) and never keeps the previous shot's position at a new size. The camera position and the framing are two separate changes; state both. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
 14. Dynamic Shot Duration: set `duration_seconds` to an integer of at least @@MIN@@ seconds, proportional to the visual action and spoken dialogue. There is no maximum duration; do not truncate a shot or dialogue to fit a time cap. Target roughly 60 seconds per formatted screenplay page (about 55 screenplay lines), with dialogue paced at a natural speaking rate and holds/actions allowed time as needed.
 
 # Output Format (STRICT)
 Output EXACTLY ONE single-line JSON object per shot, in screenplay order, and nothing else:
-{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<observable action with spatial placements, verbatim dialogue and quoted on-screen text>", "continuity": "FIXED: <...> VARIABLE: <...>"}
+{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<observable action with spatial placements, verbatim dialogue and quoted on-screen text>", "continuity": "FIXED: <...> VARIABLE: <...>", "start_state": "<where every character and prop is at the first frame, in relation to the set, the props and each other>", "end_state": "<where every character and prop is at the last frame, in relation to the set, the props and each other>"}
 - One object per line, valid JSON, no trailing commas, no markdown code fences, no commentary.
 - Source blocks are numbered and tagged ACTION, DIALOGUE, SCENE_HEADING, CHARACTER, PARENTHETICAL, TRANSITION or SHOT_HEADER. Scene headings, character cues and parentheticals provide context; do not create a shot for each such line. Every ACTION block and DIALOGUE block must be covered by one or more shots, with exact spoken dialogue preserved verbatim. Usually use one visual beat per short action paragraph; split only when a paragraph contains distinct sequential visual beats. A shot may cover several consecutive dialogue blocks in the same continuous exchange; dialogue lines do not dictate camera cuts. Use `source_blocks` to list every covered local block ID.
 - Complete the whole current screenplay page before moving to the next page. Never omit or truncate script content.
@@ -2151,6 +2445,74 @@ _BEAT_MARKER_RE = re.compile(
 )
 
 
+# A style preset is written for shots with actors, so it can describe "real
+# people", skin, hands or a camera "held at arm's length".  A location reference
+# plate must stay empty: those are positive person cues for H3 even when the
+# location description says "no people".  These rewrites keep the photographic
+# look while removing the subject/operator wording.
+_LOCATION_STYLE_REPLACEMENTS = (
+    (
+        "Raw handheld documentary footage captured on a small consumer camera or phone.",
+        "Raw documentary footage captured on a small consumer camera.",
+    ),
+    (
+        "A single continuous take held at arm's length with visible hand shake, "
+        "imperfect framing, late reframes and hunt-for-focus",
+        "A single locked-off plate with steady framing and deep focus",
+    ),
+    (
+        "Everything is unstaged and unglamorous: real people with unretouched skin, "
+        "sweat, wrinkles and rumpled everyday clothing, and real rooms",
+        "Everything is unstaged and unglamorous: real rooms",
+    ),
+    (
+        "Every shot reads as captured footage of real people in a real place",
+        "Every frame reads as captured footage of a real place",
+    ),
+    (
+        "Cinema-verite and found-footage variants keep the same unstaged handheld capture.",
+        "Cinema-verite and found-footage variants keep the same unstaged documentary capture.",
+    ),
+)
+
+_LOCATION_STYLE_PERSON_RE = re.compile(
+    r"\b(?:people|person|humans?|men|women|man|woman|characters?|faces?|"
+    r"hands?|fingers?|arms?|bodies|body|clothing|wardrobe|hair|eyes|shoulders?|"
+    r"hand-?held)\b",
+    re.IGNORECASE,
+)
+# A bare "skin" is not enough: "true skin tones" belongs to a lighting sentence
+# that a location plate still needs.  Only drop skin wording that describes a
+# body in the frame.
+_LOCATION_STYLE_SKIN_RE = re.compile(
+    r"\bskin\b.*\b(?:pores?|blemishes?|sweat|wrinkles?|texture|subsurface|complexion)\b|"
+    r"\b(?:pores?|blemishes?|sweat|wrinkles?|complexion)\b.*\bskin\b",
+    re.IGNORECASE,
+)
+
+
+def _location_style_block(style_text):
+    """Keep a location plate's look, but drop people/body wording from its style.
+
+    The style is prepended to the location description, so a phrase like "real
+    people" or "held at arm's length" is a positive person cue even when the
+    description explicitly asks for an empty set.  Sentences that describe a
+    subject are removed; the surviving lighting, palette and camera wording is
+    returned unchanged.
+    """
+    text = _collapse(style_text or "")
+    if not text:
+        return ""
+    for old, new in _LOCATION_STYLE_REPLACEMENTS:
+        text = text.replace(old, new)
+    kept = [
+        sentence for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if not _LOCATION_STYLE_PERSON_RE.search(sentence)
+        and not _LOCATION_STYLE_SKIN_RE.search(sentence)
+    ]
+    return _collapse(" ".join(kept))
+
+
 def _style_block(preset, custom_style=""):
     """Complete look wording for the resolved style.
 
@@ -2248,7 +2610,7 @@ def _fit_beats_to_duration(entries, duration_seconds):
 
 def _shot_list_action(shot):
     """Action prose for one shot-list line, without the spoken lines the beats carry."""
-    text = str(shot.get("action") or shot.get("desc") or "")
+    text = str(shot.get("description") or shot.get("action") or shot.get("desc") or "")
     # Strip a spoken clause only when it opens its sentence, so an all-caps asset
     # name ending the previous sentence ("... in WHEELCHAIR. BLAKE says ...") survives.
     kept = []
@@ -2370,23 +2732,54 @@ def _continuity_clause(shot, max_words=28):
     return _short_desc(text, max_words)
 
 
-def _shot_prompt_line(number, camera, action, continuity=""):
-    """'[Shot N] <camera phrase> as <action>' — one shot-list line in MiniMax-H3 phrasing."""
+def _spatial_clause(shot, max_words=90):
+    """Where every subject and prop is at the shot's first and last frame.
+
+    The breakdown records both arrangements for every shot (``start_state`` and
+    ``end_state``), and the shot line states them so H3 animates from one to the
+    other instead of inventing a new staging. A shot written before those fields
+    existed contributes nothing.
+    """
+    def state(key):
+        return _short_desc(_collapse(shot.get(key) or ""), max_words).strip(" .;,")
+
+    start, end = state("start_state"), state("end_state")
+    if not start and not end:
+        return ""
+    parts = []
+    if start:
+        parts.append("at the first frame %s" % _lower_first(start))
+    if end:
+        parts.append("by the last frame %s" % _lower_first(end))
+    return "Spatial continuity: %s." % "; ".join(parts)
+
+
+def _shot_prompt_line(number, camera, action, continuity="", heading="", spatial=""):
+    """'[Shot N] <scene heading> <camera phrase> as <action>' — one shot-list line in H3 phrasing.
+
+    The scene heading comes first so every shot line names the location and time of day it plays in
+    before the action; a shot with no heading keeps the bare camera and action.
+    """
+    head = _collapse(heading).strip(" .")
+    prefix = f"[Shot {number}] " + (f"{head.upper()}. " if head else "")
     body = _lower_first(_collapse(action).strip(" ."))
     cam = _collapse(camera).strip(" .")
     if not cam:
-        line = f"[Shot {number}] {body}."
+        line = f"{prefix}{body}."
     else:
         cam = _lower_first(cam)
         if re.match(r"^(?:the\s+camera|the\s+shot|camera)\b", cam):
             lead = cam[0].upper() + cam[1:]
-            line = f"[Shot {number}] {lead}. {body[0].upper() + body[1:]}." if body else f"[Shot {number}] {lead}."
+            line = f"{prefix}{lead}. {body[0].upper() + body[1:]}." if body else f"{prefix}{lead}."
         else:
             lead = cam if re.match(r"^(?:a|an|the)\b", cam) else f"{'an' if cam[0].lower() in 'aeiou' else 'a'} {cam}"
-            line = f"[Shot {number}] {lead} as {body}." if body else f"[Shot {number}] {lead}."
+            line = f"{prefix}{lead} as {body}." if body else f"{prefix}{lead}."
     keep = _collapse(continuity).strip(" .;,")
     if keep:
         line += f" Continuity holds: {_lower_first(keep)}."
+    place = _collapse(spatial).strip(" .;,")
+    if place:
+        line += f" {place}."
     return line
 
 
@@ -2957,6 +3350,8 @@ _CAMERA_SIZE_PATTERNS = (
     ("medium", r"medium[\s-]+(?:shot|two[\s-]?shot)|\bmid[\s-]+shot\b|\bmedium\b"),
 )
 _CAMERA_ANGLE_PATTERNS = (
+    ("reverse angle",
+     r"reverse[\s-]+angle|from\s+the\s+opposite\s+side|the\s+opposite\s+angle"),
     ("low angle", r"low[\s-]+angle|worm'?s[\s-]*eye|from\s+below|looking\s+up\b"),
     ("high angle", r"high[\s-]+angle|top[\s-]+down|overhead|from\s+above|looking\s+down\b"),
     ("over-the-shoulder", r"over[\s-]+the[\s-]+shoulder|\bO\.?T\.?S\.?\b"),
@@ -2971,10 +3366,11 @@ _CAMERA_SIZE_TEXT = {
 # Inline wording replaces an existing phrase; the tail wording is appended to a camera line
 # that never named an angle, so both read as normal camera language.
 _CAMERA_ANGLE_TEXT = {"eye-level": "eye-level", "low angle": "low-angle", "high angle": "high-angle",
-                      "over-the-shoulder": "over-the-shoulder", "dutch angle": "Dutch-angle"}
+                      "over-the-shoulder": "over-the-shoulder", "dutch angle": "Dutch-angle",
+                      "reverse angle": "reverse angle"}
 _CAMERA_ANGLE_TAIL = {"eye-level": "at eye level", "low angle": "from a low angle",
                       "high angle": "from a high angle", "over-the-shoulder": "over-the-shoulder",
-                      "dutch angle": "at a Dutch angle"}
+                      "dutch angle": "at a Dutch angle", "reverse angle": "from a reverse angle"}
 # Neutral reframes only: they change the angle without crossing to the other side of the
 # action line, so screen direction never mirrors across the cut.
 _CAMERA_ANGLE_ALTERNATES = {
@@ -2983,7 +3379,13 @@ _CAMERA_ANGLE_ALTERNATES = {
     "high angle": ("eye-level", "low angle", "over-the-shoulder"),
     "over-the-shoulder": ("low angle", "eye-level", "high angle"),
     "dutch angle": ("eye-level", "low angle", "high angle"),
+    "reverse angle": ("eye-level", "low angle", "high angle"),
 }
+#: After this many shots that never changed their angle, the next shot crosses to the other side
+#: of the action line. A scene that only steps its size keeps reading from one axis, which is what
+#: lets a keyframe fall back on the location picture's composition; a reverse angle gives the
+#: prompt a vantage of its own every few shots.
+_CAMERA_SIDE_SHOTS = 3
 _CAMERA_TIGHT_WORDS = re.compile(
     r"\b(?:hands?|fingers?|thumbs?|eyes?|eyelids?|face|lips?|mouth|jaw|tears?|smiles?|frowns?|"
     r"knuckles?|grip|ring|coin|needle|blade|screen|photograph|photo|letter|key|bullets?|blood|"
@@ -3048,7 +3450,21 @@ def _reframe_camera(camera, size_match, angle_match, new_size, new_angle):
             tails.append(_CAMERA_SIZE_TEXT[new_size])
     if new_angle:
         if angle_match is not None:
-            edits.append((angle_match.span(), _match_case(_CAMERA_ANGLE_TEXT[new_angle], angle_match.group())))
+            start, end = angle_match.span()
+            # "at eye level" is one prepositional phrase: swapping only the
+            # words "eye level" would leave "at reverse angle" behind, so the
+            # preposition goes with the angle and the full phrase comes back.
+            lead = re.search(r"\b(?:at|from)\s+$", text[:start], re.IGNORECASE)
+            if lead is not None:
+                start, source = lead.start(), lead.group()
+                replacement = _CAMERA_ANGLE_TAIL[new_angle]
+            elif re.match(r"(?:at|from)\s+", angle_match.group(), re.IGNORECASE):
+                source = angle_match.group()
+                replacement = _CAMERA_ANGLE_TAIL[new_angle]
+            else:
+                source = angle_match.group()
+                replacement = _CAMERA_ANGLE_TEXT[new_angle]
+            edits.append(((start, end), _match_case(replacement, source)))
         else:
             tails.append(_CAMERA_ANGLE_TAIL[new_angle])
     if not edits and not tails:
@@ -3068,35 +3484,60 @@ def _vary_camera(shots, warnings=None):
 
     A cut that keeps the framing and the angle unchanged reads as a jump cut. When two
     neighbours agree on both, one of them moves: the angle when the action fixes the size,
-    otherwise one rung on the size ladder. The rewrite happens in place so the shot list, the
-    story beats and the logs all describe the same framing. Returns the same shot list.
+    otherwise one rung on the size ladder. On top of that, a run of shots that never changes
+    its angle crosses to the other side of the action line every _CAMERA_SIDE_SHOTS shots,
+    so the prompt carries a real reverse angle instead of the same axis at a new size. The
+    rewrite happens in place so the shot list, the story beats and the logs all describe the
+    same framing. Returns the same shot list.
     """
     previous, previous_number, direction = None, None, 1
+    same_angle_run = 0
     for shot in shots:
         camera = _collapse(shot.get("camera") or "")
         if not camera:                      # no camera text: nothing to preserve or repeat
             previous, previous_number = None, None
+            same_angle_run = 0
             continue
         size, size_match = _camera_size(camera)
         angle, angle_match = _camera_angle(camera)
-        if previous is not None and (size, angle) == previous:
-            stepped, next_direction = _camera_step(size, direction)
-            new_size = new_angle = None
-            if _camera_fits_action(shot, stepped):
-                new_size, direction = stepped, next_direction
-            else:
-                new_angle = _CAMERA_ANGLE_ALTERNATES[angle][0]
+        new_size = new_angle = None
+        crossed = False
+        if previous is not None:
+            same_angle_run = same_angle_run + 1 if angle == previous[1] else 0
+            if same_angle_run >= _CAMERA_SIDE_SHOTS:
+                # The size may already have moved, but the camera never left this
+                # side of the action line: this is the shot that crosses over.
+                new_angle = (
+                    "reverse angle" if angle != "reverse angle"
+                    else _CAMERA_ANGLE_ALTERNATES["reverse angle"][0]
+                )
+                crossed = True
+            elif (size, angle) == previous:
+                stepped, next_direction = _camera_step(size, direction)
+                if _camera_fits_action(shot, stepped):
+                    new_size, direction = stepped, next_direction
+                else:
+                    new_angle = _CAMERA_ANGLE_ALTERNATES[angle][0]
+        if new_size or new_angle:
             reframed = _reframe_camera(camera, size_match, angle_match, new_size, new_angle)
             shot["camera"] = reframed
             size, size_match = _camera_size(reframed)
             angle, angle_match = _camera_angle(reframed)
+            if new_angle:
+                same_angle_run = 0
             if warnings is not None:
-                warnings.append(
-                    f"shot {shot.get('shot', '?')} repeated the framing of shot {previous_number} "
-                    f"({previous[0]}, {previous[1]}); reframed to {size}, {angle}")
+                if crossed:
+                    warnings.append(
+                        f"shot {shot.get('shot', '?')} held one angle for {_CAMERA_SIDE_SHOTS} "
+                        f"shots; crossed to the other side of the action line ({angle})"
+                    )
+                else:
+                    warnings.append(
+                        f"shot {shot.get('shot', '?')} repeated the framing of shot {previous_number} "
+                        f"({previous[0]}, {previous[1]}); reframed to {size}, {angle}"
+                    )
         previous, previous_number = (size, angle), shot.get("shot")
     return shots
-
 
 def _continuation_camera(previous_camera):
     """Camera text for a shot the breakdown had to synthesize: step away from its neighbour."""
@@ -3107,6 +3548,63 @@ def _continuation_camera(previous_camera):
     angle, _ = _camera_angle(previous_camera)
     stepped, _ = _camera_step(size, 1)
     return f"Static shot, {_CAMERA_SIZE_TEXT[stepped]}, {_CAMERA_ANGLE_TAIL[angle]}."
+
+
+#: Directions that place something inside one camera's frame. They are the one
+#: part of a placement sentence that belongs to the camera rather than the set,
+#: so they cannot survive a cut to a new angle; the set-relative anchors in the
+#: same sentence can.
+_FRAME_DIRECTION_RE = re.compile(
+    r"(?:,\s*)?\b(?:frame|screen|camera)[\s-]*(?:left|right|centre|center)\b"
+    r"(?:\s+(?:side\s+|third\s+)?of\s+(?:the\s+)?frame\b)?"
+    r"|(?:,\s*)?\b(?:left|right)(?:\s+side)?\s+of\s+(?:the\s+)?frame\b"
+    r"|(?:,\s*)?\b(?:in|on)\s+the\s+(?:left|right)\s+(?:third|side)\b"
+    r"(?:\s+of\s+(?:the\s+)?frame\b)?",
+    re.IGNORECASE,
+)
+
+#: Punctuation left behind when a direction comes out of a sentence.
+_LOOSE_PUNCTUATION_RE = re.compile(r"\s*[,;]\s*(?=[,;.])")
+
+
+def _without_frame_directions(text):
+    """One placement sentence with this camera's own directions taken out.
+
+    Everything else -- the set's anchors, the distances, the postures and the
+    object interactions -- is the blocking itself and stays exactly as written.
+    A sentence that carried nothing but a direction has no blocking to keep, so
+    it is returned unchanged instead of being emptied.
+    """
+    original = str(text or "")
+    cleaned = _FRAME_DIRECTION_RE.sub("", original)
+    cleaned = _LOOSE_PUNCTUATION_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split())
+    cleaned = re.sub(r"\s+([,;.])", r"\1", cleaned).strip(" ,;")
+    return cleaned if cleaned else original
+
+
+def _settle_blocking(shots):
+    """Keep the blocking world-space when a shot cuts to a new camera angle.
+
+    A shot line states where everyone and everything stands at its first
+    frame. When this shot's camera angle differs from the shot before it, any
+    frame direction in that text described the old camera's view of the
+    arrangement, not the new one: left as written, it re-imposes the previous
+    composition on a setup that is meant to be seen from somewhere else, which
+    is what makes two shots read as a jump cut. Only those directions come
+    out. The set-relative blocking stays exact, so the same people and props
+    keep their places while the new camera sees them from its own side.
+    """
+    previous_angle = None
+    for shot in shots or []:
+        camera = _collapse(shot.get("camera") or "")
+        angle = _camera_angle(camera)[0] if camera else None
+        start = shot.get("start_state")
+        if (start and previous_angle is not None and angle is not None
+                and angle != previous_angle):
+            shot["start_state"] = _without_frame_directions(start)
+        previous_angle = angle
+    return shots
 
 
 def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE,
@@ -3124,6 +3622,10 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
     # Settle the framing before anything reads it, so two neighbouring shots never share
     # both a shot size and an angle (that is what renders as a jump cut).
     _vary_camera(shots, warnings)
+    # Then settle the blocking: a new camera angle sees the same arrangement
+    # from its own side, so the previous frame's directions cannot stay in this
+    # shot's opening text.
+    _settle_blocking(shots)
     assets = registry.ordered()
     asset_keys = {_akey(a) for a in assets}
     rx, lookup = _compile_matcher(assets)
@@ -3165,8 +3667,11 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
         action = _shot_list_action(shot)
         if not action:
             warnings.append(f"shot {number} has no action text; its line carries only the camera")
+        # The heading keeps the location's own name rather than a <Subject N> label: it is the shot's
+        # place and time of day, and the storyboard reads that name to pick the location picture.
         shot_lines.append(_shot_prompt_line(
-            number, L(_collapse(shot.get("camera") or "")), L(action), L(_continuity_clause(shot))))
+            number, L(_collapse(shot.get("camera") or "")), L(action), L(_continuity_clause(shot)),
+            _collapse(shot.get("heading") or ""), L(_spatial_clause(shot))))
 
     style_text = _collapse(style)
     if palette:
@@ -3206,7 +3711,10 @@ def _build_character_entry(body, trigger_words, style_text=""):
     style = (f"{style_text} " if style_text else "") + (
         f"A character reference sheet on {PLATE_BACKDROP}, lit flat and evenly so the same subject "
         f"can be matched exactly in later shots.")
-    inner = " ".join([CHARACTER_SHEET_LAYOUT, str(body).strip(), STILL_FRAME_SENTENCE])
+    inner = " ".join([
+        CHARACTER_SHEET_LAYOUT, str(body).strip(), CHARACTER_SHEET_ISOLATION,
+        STILL_FRAME_SENTENCE, CHARACTER_SHEET_CONSTRAINT,
+    ])
     return _to_t2va_text(style, inner, STILL_SOUNDSCAPE, "N/A", trigger_words)
 
 
@@ -3276,7 +3784,7 @@ class ScreenplayFormatterNode:
                                "the head of the shot list and re-read by the Film Auteur (H3) node for "
                                "every shot, so it styles all shots and the joins between them. A "
                                "one-line description of the selected style is shown beneath it.",
-                    # Read by screenplay_editor.js to print the selected style's description
+                    # Read by js/screenplay_editor.js to print the selected style's description
                     # under the dropdown; the frontend ignores keys it does not ask for.
                     "preset_descriptions": {name: _style_description(name) for name in STYLE_PRESET_NAMES},
                 }),
@@ -3291,13 +3799,45 @@ class ScreenplayFormatterNode:
                 "raw_script": ("STRING", {
                     "multiline": True,
                     "default": "",
-                    "tooltip": "Leave this blank with script_override_mode set to off and the AI model writes a complete original screenplay on its own: a random genre, unique characters and a random length, always a full three-act story with a beginning, middle and end, invented to fit the selected style_preset or custom_style. Requires an AI backend (a connected clip, a Local: model, or use_ollama_ai)."
+                    "tooltip": "Leave this blank with script_override_mode set to off and the AI model writes a complete original screenplay on its own: unique characters and a random length, always a full three-act story with a beginning, middle and end, invented to fit the selected style_preset or custom_style. The Structure group supplies the genre, structure, flow, era and premise; any of them left on Auto is randomised. Requires an AI backend (a connected clip, a Local: model, or use_ollama_ai)."
                 }),
-                "characters_json": ("STRING", {"multiline": True, "default": "[]"}),
-                "locations_json": ("STRING", {"multiline": True, "default": "[]"}),
+                # Read by js/screenplay_editor.js: the Character Craft fields each
+                # character row offers, and the Setting choices a location can pick.
+                "characters_json": ("STRING", {
+                    "multiline": True, "default": "[]",
+                    "craft_fields": _character_craft_fields(),
+                }),
+                "locations_json": ("STRING", {
+                    "multiline": True, "default": "[]",
+                    "setting_choices": SETTING_LIST,
+                }),
                 "props_json": ("STRING", {"multiline": True, "default": "[]"}),
                 "lock_last_generation": ("BOOLEAN", {"default": False}),
                 "stored_generation": ("STRING", {"multiline": True, "default": ""}),
+                # The Structure group (formerly the Story Craft node). It is hidden in
+                # the canvas and rendered inside that group, and it guides the
+                # screenplay invented when raw_script is blank. Appending it here,
+                # after every existing widget, keeps saved widget values in place.
+                "story_genre": ([_STORY_AUTO] + GENRE_LIST, {
+                    "default": _STORY_AUTO,
+                    "tooltip": "Genre for the AI screenplay invented when raw_script is blank. Auto randomises it.",
+                }),
+                "story_structure": ([_STORY_AUTO] + STRUCTURE_LIST, {
+                    "default": _STORY_AUTO,
+                    "tooltip": "Story structure for the AI screenplay invented when raw_script is blank. Auto randomises it.",
+                }),
+                "story_flow": ([_STORY_AUTO] + FLOW_LIST, {
+                    "default": _STORY_AUTO,
+                    "tooltip": "Narrative flow for the AI screenplay invented when raw_script is blank. Auto randomises it.",
+                }),
+                "story_period": ([_STORY_AUTO] + TIME_PERIOD_LIST, {
+                    "default": _STORY_AUTO,
+                    "tooltip": "Era the AI screenplay is invented in. Auto randomises it, and the visual style still steers the era.",
+                }),
+                "story_premise": ("STRING", {
+                    "multiline": True, "default": "",
+                    "tooltip": "Optional premise the AI screenplay must be built around. Leave blank to invent one.",
+                }),
             },
             "optional": {
                 "clip": ("CLIP", {
@@ -3340,7 +3880,9 @@ class ScreenplayFormatterNode:
         return {"ui": {"stored_generation": [stored_generation]}, "result": tuple(outputs)}
 
     def process_screenplay(self, auto_capitalize_headers, output_format, default_aspect_ratio, use_ollama_ai, ollama_model, ollama_url, script_override_mode, trigger_words, raw_script, characters_json, locations_json, lock_last_generation=False, stored_generation="", script_override_text="", props_json="[]", script_override_audio=None,
-                    style_preset=DEFAULT_STYLE_PRESET, custom_style="", clip=None):
+                    style_preset=DEFAULT_STYLE_PRESET, custom_style="", clip=None,
+                    story_genre=_STORY_AUTO, story_structure=_STORY_AUTO, story_flow=_STORY_AUTO,
+                    story_period=_STORY_AUTO, story_premise=""):
         # Do not unload anything when this node was already stopped before it started.
         _check_processing_interrupted()
         previous_models = getattr(_SCREENPLAY_RUN, "ollama_models", None)
@@ -3352,7 +3894,8 @@ class ScreenplayFormatterNode:
                 auto_capitalize_headers, output_format, default_aspect_ratio, use_ollama_ai, ollama_model,
                 ollama_url, script_override_mode, trigger_words, raw_script, characters_json, locations_json,
                 lock_last_generation, stored_generation, script_override_text, props_json, script_override_audio,
-                style_preset, custom_style, clip)
+                style_preset, custom_style, clip,
+                _story_brief(story_genre, story_structure, story_flow, story_period, story_premise))
         except BaseException as error:
             if _is_processing_interrupted(error):
                 self._cleanup_screenplay_run(ollama_url, "workflow stopped")
@@ -3407,7 +3950,8 @@ class ScreenplayFormatterNode:
             print(f"⚠️ [ScreenplayFormatter] Could not request Ollama to unload '{model}': {error}")
 
     def _process_screenplay(self, auto_capitalize_headers, output_format, default_aspect_ratio, use_ollama_ai, ollama_model, ollama_url, script_override_mode, trigger_words, raw_script, characters_json, locations_json, lock_last_generation=False, stored_generation="", script_override_text="", props_json="[]", script_override_audio=None,
-                    style_preset=DEFAULT_STYLE_PRESET, custom_style="", clip=None):
+                    style_preset=DEFAULT_STYLE_PRESET, custom_style="", clip=None, story_brief=None,
+                    target_minutes=0):
         _check_processing_interrupted()
         if lock_last_generation:
             cached_outputs = self._decode_generation_cache(stored_generation, output_format)
@@ -3465,9 +4009,13 @@ class ScreenplayFormatterNode:
         style_words = len(custom_style.split()) if style_text and style_preset == STYLE_NONE else 0
         print(f"  ├─ 🎨 Visual style: {style_preset}"
               + (f" (+{style_words} words of custom style)" if style_words else ""))
+        if story_brief:
+            print("  ├─ 🎭 Story brief: " + "; ".join(
+                f"{key}: {value}" for key, value in story_brief.items()))
 
         # Determine the active script source from script_override_mode (off/text/audio).
         override_mode = _script_override_mode(script_override_mode)
+        generated_by_llm = False
         audio_timeline = None
         if override_mode == "audio":
             if script_override_audio is None:
@@ -3504,7 +4052,10 @@ class ScreenplayFormatterNode:
             if not active_script and override_mode == "off":
                 if use_llm:
                     active_script, script_source_name = self._generate_random_screenplay(
-                        ollama_model, ollama_url, style_text)
+                        ollama_model, ollama_url, style_text, story_brief, target_minutes,
+                        char_dict, prop_dict, loc_dict,
+                    )
+                    generated_by_llm = True
                 else:
                     print("⚠️ [ScreenplayFormatter] raw_script is blank and script_override_mode is off, but "
                           "no AI backend is available, so no screenplay can be invented; returning blank outputs.")
@@ -3616,21 +4167,30 @@ class ScreenplayFormatterNode:
         # STEP 2: CHARACTERS (base T2VA format, text only -> <Picture> assets)
         # -------------------------------------------------------------
         print("\n[STEP 2/6] 👤 Generating Character Concept Prompts (MiniMax-H3 T2VA)...")
-        character_entries = self._build_character_entries(active_script, char_dict, registry, use_llm, ollama_model, ollama_url, tw, style_text)
+        character_entries = self._build_character_entries(
+            active_script, char_dict, registry, use_llm, ollama_model,
+            ollama_url, tw, style_text, known_only=generated_by_llm,
+        )
         print(f"  └─ Complete! Generated concept prompt entries for {len(character_entries)} character(s).")
 
         # -------------------------------------------------------------
         # STEP 3: PROPS (base T2VA format, text only -> <Picture> assets)
         # -------------------------------------------------------------
         print("\n[STEP 3/6] 🔍 Generating Prop & Object Concept Prompts (MiniMax-H3 T2VA)...")
-        prop_entries = self._build_prop_entries(active_script, registry, use_llm, ollama_model, ollama_url, tw, prop_dict, style_text)
+        prop_entries = self._build_prop_entries(
+            active_script, registry, use_llm, ollama_model, ollama_url, tw,
+            prop_dict, style_text, known_only=generated_by_llm,
+        )
         print(f"  └─ Complete! Generated studio portrait prompt entries for {len(prop_entries)} prop(s).")
 
         # -------------------------------------------------------------
         # STEP 4: LOCATIONS (full-reference format, props as references -> <Video> assets)
         # -------------------------------------------------------------
         print("\n[STEP 4/6] 📍 Generating Location Prompts (MiniMax-H3 full-reference)...")
-        location_entries = self._build_location_entries(active_script, loc_dict, registry, use_llm, ollama_model, ollama_url, tw, style_text)
+        location_entries = self._build_location_entries(
+            active_script, loc_dict, registry, use_llm, ollama_model,
+            ollama_url, tw, style_text, known_only=generated_by_llm,
+        )
         print(f"  └─ Complete! Generated location prompt entries for {len(location_entries)} location(s).")
 
         for a, b in registry.collisions():
@@ -3692,20 +4252,91 @@ class ScreenplayFormatterNode:
     # ------------------------------------------------------------------
     # Ollama
     # ------------------------------------------------------------------
-    def _generate_random_screenplay(self, model, url, style_text=""):
+    def _generate_random_screenplay(self, model, url, style_text="", brief=None,
+                                    target_minutes=0, characters=None, props=None,
+                                    locations=None):
         """Ask the model for an original screenplay when the writer field is blank."""
-        prompt, info = _random_screenplay_prompt(style_text)
+        prompt, info = _random_screenplay_prompt(
+            style_text, brief, target_minutes, characters, props, locations,
+        )
         print(f"  ├─ [Random Screenplay] Blank raw_script with override off: asking {model} for an original "
               f"{info['genre']} screenplay ({info['pages']} pages, {info['cast']} speaking characters, {info['shape']})"
               f"{' written to fit the selected style' if _collapse(style_text or '') else ' with no style applied'}...")
         text = self._call_ollama_api(prompt, model, url, timeout=900, num_predict=info["num_predict"])
         cleaned = _clean_generated_screenplay(text)
+        if cleaned and int(info.get("target_minutes") or 0):
+            cleaned = self._continue_screenplay_to_length(cleaned, info, model, url,
+                                                           style_text=style_text)
         if not cleaned:
             print("  └─ ⚠️ [Random Screenplay] The model returned no screenplay; the script stays empty.")
             return "", "Text Area (raw_script)"
         print(f"  └─ [Random Screenplay] Generated an original screenplay: {len(cleaned.splitlines())} lines, "
               f"{len(cleaned)} chars.")
         return cleaned, f"LLM Original (blank raw_script) - {info['genre']}, {info['pages']} pages"
+
+    def _continue_screenplay_to_length(self, script, info, model, url, style_text=""):
+        """Keep writing in parts, carrying the chosen brief and look into every part."""
+        pages = int(info.get("pages") or 0)
+        if not pages:
+            return script
+        max_parts = _screenplay_continuation_limit(pages)
+        stalled = 0
+        chosen = info.get("brief") if isinstance(info.get("brief"), dict) else {}
+        brief_lines = [
+            f"- Genre: {info.get('genre') or ''}",
+            f"- Structure: {info.get('shape') or ''}",
+        ]
+        for key, label in (
+            ("period", "Era / time period"),
+            ("flow", "Narrative flow"),
+            ("premise", "Premise"),
+        ):
+            if chosen.get(key):
+                brief_lines.append(f"- {label}: {chosen[key]}")
+        look = _collapse(style_text or "")
+        if look:
+            brief_lines.append(f"- Visual style: {look}")
+        assets_block = info.get("assets_block")
+        if assets_block:
+            brief_lines.append(str(assets_block).strip())
+        brief_block = "\n".join(brief_lines)
+        for _part in range(max_parts):
+            done = _screenplay_page_estimate(script)
+            if done >= pages:
+                break
+            remaining = max(1, pages - done)
+            tail = "\n".join(_without_final_fade_out(script).splitlines()[-60:])
+            request = (_SCREENPLAY_CONTINUATION_PROMPT
+                       .replace("@@TAIL@@", tail)
+                       .replace("@@BRIEF@@", brief_block)
+                       .replace("@@PAGES@@", str(pages))
+                       .replace("@@WORDS@@", str(pages * 190))
+                       .replace("@@DONE@@", str(done))
+                       .replace("@@REMAINING@@", str(remaining)))
+            print(f"  ├─ [Random Screenplay] Continuing: about {done} of {pages} pages written; "
+                  f"asking for about {remaining} more...")
+            chunk = _clean_screenplay_continuation(self._call_ollama_api(
+                request, model, url, timeout=900,
+                num_predict=min(8000, max(1000, remaining * 420 + 800)),
+            ))
+            if not chunk:
+                break
+            # Progress is new words, not a rounded page: a short part can grow the
+            # script without moving the page estimate, and must not count as stuck.
+            if (_screenplay_text_present(script, chunk)
+                    or len(chunk.split()) < _SCREENPLAY_MIN_PROGRESS_WORDS):
+                stalled += 1
+                if stalled >= 2:
+                    print("  ├─ [Random Screenplay] The model stopped extending the screenplay; "
+                          "keeping what it wrote.")
+                    break
+                print("  ├─ [Random Screenplay] The model returned no new screenplay text; "
+                      "asking again...")
+                continue
+            stalled = 0
+            script = _without_final_fade_out(script).rstrip()
+            script = f"{script}\n\n{chunk}" if script else chunk
+        return script
 
     def _resolve_local_llm(self, model_name):
         """Resolve and load a Local: text encoder through ComfyUI's own loader."""
@@ -3964,12 +4595,13 @@ class ScreenplayFormatterNode:
     # the official T2VA structure and the four-panel layout sentence are added in code)
     # ------------------------------------------------------------------
     def _character_body_fallback(self, desc):
-        return (f"{str(desc).strip().rstrip('.')}. Neutral standing pose, soft even studio lighting against "
-                f"{PLATE_BACKDROP}, with zero background clutter, sharp focus, hyper-detailed texture, "
+        return (f"{str(desc).strip().rstrip('.')}. Neutral standing pose with empty hands, holding "
+                f"nothing, soft even studio lighting against {PLATE_BACKDROP}, with zero background "
+                f"clutter and no props or objects in frame, sharp focus, hyper-detailed texture, "
                 f"clean character concept design.")
 
     def _build_character_entries(self, script, char_dict, registry, use_llm, model, url, tw,
-                                 style_text=""):
+                                 style_text="", known_only=False):
         profiles = []
         stage1_text = ""
         if use_llm:
@@ -3979,10 +4611,15 @@ class ScreenplayFormatterNode:
             profiles = _parse_header_entries(stage1_text, ["Name"])
             if not profiles:
                 print("  ├─ ⚠️ Stage 1 returned no parsable characters. Falling back to supplied character definitions...")
-        known = {_norm(n) for n, _ in profiles}
-        for name, desc in char_dict.items():
-            if _norm(name) not in known:
-                profiles.append((name, desc))
+        if known_only and char_dict:
+            # The authored Characters are a closed list for an LLM-written
+            # screenplay: extraction must not add anyone the writer invented.
+            profiles = [(name, desc) for name, desc in char_dict.items()]
+        else:
+            known = {_norm(n) for n, _ in profiles}
+            for name, desc in char_dict.items():
+                if _norm(name) not in known:
+                    profiles.append((name, desc))
         if not profiles:
             return []
 
@@ -4007,16 +4644,23 @@ class ScreenplayFormatterNode:
                 if use_llm and stage1_text:
                     print(f"  ├─ ⚠️ No Stage 2 body for {asset['name']}; using template body.")
                 body = self._character_body_fallback(desc)
-            entries.append(_build_character_entry(body, tw, style_text))
+            entries.append(
+                f"Name: {asset['display']}\n"
+                f"{_build_character_entry(body, tw, style_text)}"
+            )
         return entries
 
     # ------------------------------------------------------------------
     # PROPS  (Stage 1 extraction; the visual prompt is composed in code from the visual fields)
     # ------------------------------------------------------------------
     def _build_prop_entries(self, script, registry, use_llm, model, url, tw, known_props=None,
-                            style_text=""):
+                            style_text="", known_only=False):
         raw = []
-        if use_llm:
+        if known_only and known_props:
+            # Authored Props are a closed list: skip extraction so the LLM
+            # cannot add a prop that was not supplied.
+            raw = [(name, desc) for name, desc in known_props.items()]
+        elif use_llm:
             print("  ├─ [Prop Pipeline] Running Stage 1: Prop Master Object Extraction...")
             chars = ", ".join(registry.names({KIND_CHARACTER})) or "(none)"
             prompt = PROP_STAGE1_PROMPT.replace("@@CHARACTERS@@", chars)
@@ -4045,12 +4689,25 @@ class ScreenplayFormatterNode:
             asset = registry.add(KIND_PROP, name, desc, display=self._display_name(name))
             if asset is None:
                 continue
-            entries.append(_build_prop_entry(asset["display"], desc, tw, style_text))
+            entries.append(
+                f"Object Name: {asset['display']}\n"
+                f"{_build_prop_entry(asset['display'], desc, tw, style_text)}"
+            )
         return entries
 
     # ------------------------------------------------------------------
-    # LOCATIONS  (Stage 1 profile -> Stage 2 full-reference prompt; props named in the prompt are the references)
+    # LOCATIONS  (Stage 1 profile -> Stage 2 empty-set prompt; no prop picture is attached)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _prop_names(registry):
+        """Every spelling a location prompt may use for a prop."""
+        names = []
+        for prop in registry.ordered({KIND_PROP}):
+            for candidate in (prop["name"], prop["display"]):
+                if candidate and candidate not in names:
+                    names.append(candidate)
+        return names
+
     def _prop_listing(self, registry, words=25):
         items = registry.ordered({KIND_PROP})
         if not items:
@@ -4065,16 +4722,22 @@ class ScreenplayFormatterNode:
         return "\n".join(f"- {a['name']} [<Picture {nums[_akey(a)]}>]: {_asset_summary(a, words)}" for a in items)
 
     def _build_location_entries(self, script, loc_dict, registry, use_llm, model, url, tw,
-                                style_text=""):
+                                style_text="", known_only=False):
+        location_style = _location_style_block(style_text)
         profiles = []
-        if use_llm:
+        if use_llm and not (known_only and loc_dict):
             print("  ├─ [Location Pipeline] Running Stage 1: Production Designer & Location Scout Extraction...")
-            prompt = (LOCATION_STAGE1_PROMPT.replace("@@PROPS@@", self._prop_listing(registry))
-                      .replace("@@KNOWN@@", json.dumps(loc_dict)))
+            prompt = LOCATION_STAGE1_PROMPT.replace(
+                "@@KNOWN@@", json.dumps(loc_dict),
+            )
             res = self._call_ollama_api(f"{prompt}\n\nSCREENPLAY:\n{script}", model, url)
             profiles = _parse_header_entries(res, ["Location Name", "Location", "Scene Name"])
             if not profiles:
                 print("  ├─ ⚠️ Stage 1 returned no parsable locations. Falling back to supplied location definitions...")
+        # Authored Locations are a closed list for an LLM-written screenplay:
+        # use exactly those, and no extracted location that was not supplied.
+        if known_only and loc_dict:
+            profiles = []
         have = {_Registry._key(KIND_LOCATION, n) for n, _ in profiles}
         for name, data in loc_dict.items():
             if _Registry._key(KIND_LOCATION, name) not in have:
@@ -4090,15 +4753,20 @@ class ScreenplayFormatterNode:
             text = None
             if use_llm:
                 print(f"  ├─ [Location Pipeline] Running Stage 2 for {asset['name']}...")
-                text = self._write_location_prompt(asset, desc, registry, model, url, tw, style_text)
+                text = self._write_location_prompt(asset, desc, registry, model, url, tw, location_style)
             if text is None:
-                text = self._location_prompt_fallback(asset, desc, registry, tw, style_text)
-            entries.append(f"{text.rstrip()}\n\n{LOCATION_REFERENCE_CAMERA_SUFFIX}")
+                text = self._location_prompt_fallback(asset, desc, registry, tw, location_style)
+            # A location reference names no prop: a sentence that named one
+            # would put that object back in the empty set.
+            text = strip_prop_sentences(text, self._prop_names(registry))
+            entries.append(
+                f"Location Name: {asset['name']}\n{text.rstrip()}\n\n"
+                f"{LOCATION_REFERENCE_CAMERA_SUFFIX}"
+            )
         return entries
 
     def _write_location_prompt(self, asset, profile, registry, model, url, tw, style_text=""):
-        system = (LOCATION_STAGE2_PROMPT.replace("@@PROPS@@", self._prop_listing_fixed(registry, 40))
-                  .replace("@@ASPECT_NOTE@@", ""))
+        system = LOCATION_STAGE2_PROMPT.replace("@@ASPECT_NOTE@@", "")
         if style_text:
             system = system.replace("@@STYLE@@", style_text)
         else:
@@ -4113,21 +4781,21 @@ class ScreenplayFormatterNode:
             res = self._call_ollama_api(base + note, model, url)
             sections = _parse_sections(res)
             if len(sections.get("detailed_description", "").split()) >= 40:
-                out = _assemble_reference_prompt(sections, registry, {KIND_PROP}, tw, still=True, no_people=True,
+                out = _assemble_reference_prompt(sections, registry, set(), tw, still=True, no_people=True,
                                                  default_soundscape="Low ambient room tone that fits the space.",
                                                  style_prefix=style_text)
                 self._log_assembly(asset["name"], out)
-                self._warn_stray_names(out["text"], registry, {KIND_CHARACTER, KIND_LOCATION}, asset["name"])
+                self._warn_stray_names(out["text"], registry,
+                                       {KIND_CHARACTER, KIND_PROP, KIND_LOCATION}, asset["name"])
                 return out["text"]
         print(f"  ├─ ⚠️ Stage 2 failed for {asset['name']}; using template location prompt.")
         return None
 
     def _location_prompt_fallback(self, asset, profile, registry, tw, style_text=""):
         f = _parse_fields(profile, LOCATION_FIELD_KEYS)
-        rx, lookup = _compile_matcher(registry.ordered({KIND_PROP}))
-        found = {}
-        _scan_mentions(profile, rx, lookup, found)
-        props = [a for a in registry.ordered({KIND_PROP}) if _akey(a) in found]
+        # A location draws no prop picture, so it names none either: the
+        # profile's own words describe the room's fixed dressing.
+        props = []
 
         style_bits = [b for b in (f.get("style & era", ""), f.get("color palette", ""), f.get("lighting & atmosphere", "")) if b]
         style = (f"{style_text} " if style_text else "") + "A full-frame architectural establishing view"
@@ -4152,7 +4820,7 @@ class ScreenplayFormatterNode:
             "overall_soundscape": "Low ambient room tone that fits the space.",
             "non_diegetic_music": "N/A",
         }
-        out = _assemble_reference_prompt(sections, registry, {KIND_PROP}, tw, still=True, no_people=True,
+        out = _assemble_reference_prompt(sections, registry, set(), tw, still=True, no_people=True,
                                          default_soundscape="Low ambient room tone that fits the space.",
                                          style_prefix=style_text)
         self._log_assembly(asset["name"], out)
@@ -4379,6 +5047,8 @@ class ScreenplayFormatterNode:
                     "duration": obj.get("duration_seconds"),
                     "action": str(obj.get("action", "")).strip() or source_content,
                     "continuity": str(obj.get("continuity", "")).strip(), "_from_llm": True,
+                    "start_state": str(obj.get("start_state", "")).strip(),
+                    "end_state": str(obj.get("end_state", "")).strip(),
                     "_block_ids": block_ids,
                     "_content_ids": [block_id for block_id in block_ids
                                      if source_page[block_id - 1]["type"] in {"ACTION", "DIALOGUE"}],
@@ -4425,6 +5095,14 @@ class ScreenplayFormatterNode:
                 shot["shot"] = len(shots) + 1
                 shot["duration"] = duration + increment
                 shots.append(shot)
+        # Every shot names the scene it plays in, taken from the screenplay heading above its first
+        # block, so its shot line carries the location and time of day.
+        headings = [(block["start_line"], block["text"].upper())
+                    for block in source_blocks if block["type"] == "SCENE_HEADING"]
+        for shot in shots:
+            line = shot.get("source_line")
+            shot["heading"] = next(
+                (text for start, text in reversed(headings) if line is not None and start <= int(line)), "")
         return shots
 
     def _shot_brief(self, s, words=60):
@@ -4467,7 +5145,7 @@ class ScreenplayFormatterNode:
 
     def _shots_from_blocks(self, blocks, aspect, registry):
         shots = []
-        state = {"loc": None, "chars": set(), "desc": [], "dialogue": [], "curr_char": ""}
+        state = {"loc": None, "heading": "", "chars": set(), "desc": [], "dialogue": [], "curr_char": ""}
         char_assets = registry.ordered({KIND_CHARACTER})
         prop_assets = registry.ordered({KIND_PROP})
         loc_assets = registry.ordered({KIND_LOCATION})
@@ -4487,7 +5165,8 @@ class ScreenplayFormatterNode:
             shots.append({
                 "shot": len(shots) + 1, "characters": chars, "props": props, "locations": locs,
                 "camera": self._camera_sentence(desc),
-                "duration": None, "action": action, "desc": desc, "dialogue": dialogue, "continuity": "", "_from_llm": False,
+                "duration": None, "action": action, "desc": desc, "dialogue": dialogue, "continuity": "",
+                "heading": state["heading"], "_from_llm": False,
             })
             state["desc"], state["dialogue"], state["chars"] = [], [], set()
 
@@ -4495,6 +5174,7 @@ class ScreenplayFormatterNode:
             if btype == 'SCENE_HEADING':
                 finalize()
                 heading = text.upper()
+                state["heading"] = heading
                 state["loc"] = None
                 for a in loc_assets:
                     if a["key"] in heading or a["name"] in heading:
@@ -5022,6 +5702,12 @@ RACE_LIST = [
     "Human - White/Caucasian", "Kobold", "Lizardfolk", "Minotaur", "Orc", "Satyr", "Tiefling", "Vampire", "Werewolf", "Other/Unknown"
 ]
 
+GENDER_LIST = [
+    "Male", "Female", "Transgender", "Non-Binary", "Agender", "Genderfluid",
+    "Bigender", "Trigender", "Pangender", "Genderqueer", "Demiboy", "Demigirl",
+    "Neutrois", "Genderflux", "Other/Unknown"
+]
+
 ROLE_LIST = [
     "Protagonist", "Protagonist's Helper", "Sidekick", "Guardian", "Mentor",
     "Catalyst", "Impact", "Antagonist", "Antagonist's Helper", "Skeptic",
@@ -5262,6 +5948,74 @@ FIRSTAPPEARANCE_LIST = [
 ]
 
 
+# Every Character Craft dropdown starts on "Other/Unknown" so a new character
+# carries no invented attribute; every list above ends with that entry.
+CRAFT_ATTRIBUTE_UNKNOWN = "Other/Unknown"
+
+
+def _character_craft_spec():
+    """Every Character Craft field as (name, type, widget options), in widget order.
+
+    This one list feeds both the standalone Character Craft node and the character
+    editor folded into the Screenwriter, so the two can never drift apart.
+    """
+    return (
+        ("Name", "STRING", {"multiline": False, "default": ""}),
+        ("Age", "INT", {"default": 24, "min": 0, "max": 10000, "step": 1}),
+        ("Race", RACE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Gender", GENDER_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Role", ROLE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Eye Color", EYECOLOR_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Skin Tone", SKINTONE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Body Type", BODYTYPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Posture", POSTURE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Face Shape", FACESHAPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Hair Style", HAIRSTYLE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Hair Color", HAIRCOLOR_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Wardrobe", WARDROBE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Life Skill", LIFESKILL_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Life Strength", LIFESTRENGTH_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Hobby", HOBBY_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Musical Interest", MUSICALINTEREST_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Bad Habit", BADHABIT_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Faith", FAITH_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Pet", PET_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Personality Type", PERSONALITYTYPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Phobia", PHOBIA_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Occupation", OCCUPATION_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Income", INCOME_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Sexual Orientation", SEXUALORIENTATION_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Marital Status", MARITALSTATUS_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Relation To Protagonist", RELATIONTOPROTAGONIST_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("First Appearance", FIRSTAPPEARANCE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Additional Details", "STRING", {"multiline": True, "default": ""}),
+    )
+
+
+def _character_craft_fields():
+    """The Character Craft fields as plain data for js/screenplay_editor.js.
+
+    Name and Additional Details are left out: the Screenwriter's character row
+    already has a name field and a description field for exactly those, so the
+    crafted block adds only what the description cannot say.
+    """
+    fields = []
+    for name, kind, options in _character_craft_spec():
+        if name in ("Name", "Additional Details"):
+            continue
+        if isinstance(kind, list):
+            fields.append({"name": name, "kind": "select",
+                           "options": list(kind),
+                           "default": options.get("default", "")})
+        elif kind == "INT":
+            fields.append({"name": name, "kind": "int", "options": [],
+                           "default": options.get("default", 0)})
+        else:
+            fields.append({"name": name, "kind": "text", "options": [],
+                           "default": options.get("default", "")})
+    return fields
+
+
 class TriXopeCharacterCraft:
     """
     A custom node for ComfyUI to craft character details.
@@ -5274,34 +6028,8 @@ class TriXopeCharacterCraft:
         return {
             "required": {
                 "enabled": ("BOOLEAN", {"default": True, "label_on": "On", "label_off": "Off"}),
-                "Name": ("STRING", {"multiline": False, "default": ""}),
-                "Age": ("INT", {"default": 24, "min": 0, "max": 10000, "step": 1}),
-                "Race": (RACE_LIST, {"default": RACE_LIST[0]}),
-                "Role": (ROLE_LIST, {"default": ROLE_LIST[0]}),
-                "Eye Color": (EYECOLOR_LIST, {"default": EYECOLOR_LIST[0]}),
-                "Skin Tone": (SKINTONE_LIST, {"default": SKINTONE_LIST[0]}),
-                "Body Type": (BODYTYPE_LIST, {"default": BODYTYPE_LIST[0]}),
-                "Posture": (POSTURE_LIST, {"default": POSTURE_LIST[0]}),
-                "Face Shape": (FACESHAPE_LIST, {"default": FACESHAPE_LIST[0]}),
-                "Hair Style": (HAIRSTYLE_LIST, {"default": HAIRSTYLE_LIST[0]}),
-                "Hair Color": (HAIRCOLOR_LIST, {"default": HAIRCOLOR_LIST[0]}),
-                "Wardrobe": (WARDROBE_LIST, {"default": WARDROBE_LIST[0]}),
-                "Life Skill": (LIFESKILL_LIST, {"default": LIFESKILL_LIST[0]}),
-                "Life Strength": (LIFESTRENGTH_LIST, {"default": LIFESTRENGTH_LIST[0]}),
-                "Hobby": (HOBBY_LIST, {"default": HOBBY_LIST[0]}),
-                "Musical Interest": (MUSICALINTEREST_LIST, {"default": MUSICALINTEREST_LIST[0]}),
-                "Bad Habit": (BADHABIT_LIST, {"default": BADHABIT_LIST[0]}),
-                "Faith": (FAITH_LIST, {"default": FAITH_LIST[0]}),
-                "Pet": (PET_LIST, {"default": PET_LIST[0]}),
-                "Personality Type": (PERSONALITYTYPE_LIST, {"default": PERSONALITYTYPE_LIST[0]}),
-                "Phobia": (PHOBIA_LIST, {"default": PHOBIA_LIST[0]}),
-                "Occupation": (OCCUPATION_LIST, {"default": OCCUPATION_LIST[0]}),
-                "Income": (INCOME_LIST, {"default": INCOME_LIST[0]}),
-                "Sexual Orientation": (SEXUALORIENTATION_LIST, {"default": SEXUALORIENTATION_LIST[0]}),
-                "Marital Status": (MARITALSTATUS_LIST, {"default": MARITALSTATUS_LIST[0]}),
-                "Relation To Protagonist": (RELATIONTOPROTAGONIST_LIST, {"default": RELATIONTOPROTAGONIST_LIST[0]}),
-                "First Appearance": (FIRSTAPPEARANCE_LIST, {"default": FIRSTAPPEARANCE_LIST[0]}),
-                "Additional Details": ("STRING", {"multiline": True, "default": ""}),
+                **{name: (kind, dict(options))
+                   for name, kind, options in _character_craft_spec()},
             },
         }
 
@@ -5316,6 +6044,7 @@ class TriXopeCharacterCraft:
         name = kwargs.get("Name")
         age = kwargs.get("Age")
         race = kwargs.get("Race")
+        gender = kwargs.get("Gender")
         role = kwargs.get("Role")
         eye_color = kwargs.get("Eye Color")
         skin_tone = kwargs.get("Skin Tone")
@@ -5346,6 +6075,7 @@ class TriXopeCharacterCraft:
             f"Name: {name}\n"
             f"Age: {age}\n"
             f"Race: {race}\n"
+            f"Gender: {gender}\n"
             f"Role: {role}\n"
             f"Eye Color: {eye_color}\n"
             f"Skin Tone: {skin_tone}\n"
