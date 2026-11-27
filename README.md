@@ -50,7 +50,8 @@ bottom of that file.
 3. Open **Cast & Locations** and press **Generate references**: every character, prop and location gets
    its own image, with a ↻ on each thumbnail to re-roll one.
 4. Open **Storyboards** and build the keyframe for each shot.
-5. Check the **Shot List** — durations, camera phrases and per-shot seeds are editable.
+5. Check the **Shot List** — durations, camera phrases and per-shot seeds are editable, and
+   **More** shows the exact H3 prompt the shot will be fed.
 6. Queue the node. Every shot that is not finished yet is rendered; finished shots are kept, so a
    stopped run resumes where it left off.
 7. Open **Timeline** to arrange, trim and score the cut, then **Export** to write the MP4.
@@ -100,10 +101,11 @@ Six views in the node head, and every one of them remembers its state in the pro
   corner, and **✎** to rewrite that description, its story beats, and to state where every person
   and prop stands at its first and at its last frame. More swaps the filtered one-line description
   for the exact H3 conditioning prompt the shot is fed, its full text and the story beats it
-  renders from, each under its own heading. The prompt is recorded when the film is planned, and
-  a project-file save fills in any shot that has none (even before any model is chosen), so it can
-  be read before the shot renders; **Build prompts** beside the Shot List heading refreshes it on
-  demand, and it is replaced by the exact text of the last render once one exists. Less
+  renders from, each under its own heading. The planned prompt is recorded when the film is
+  planned, and a project-file save fills in any shot that has none (even before any model is
+  chosen), so it can be read before the shot renders; **Build prompts** beside the Shot List
+  heading rebuilds it on demand, even straight after a cancelled run, and it is replaced by the
+  exact text of the last render once one exists. Less
   returns to the one-line row. The edit opens on the description the row shows, shot type included; the
   saved description is what that shot's storyboard and clip both render from, so the two always
   agree, and an edited row is marked **edited**. The beats field edits only that shot's `[Shot N]`
