@@ -47,7 +47,7 @@ bottom of that file.
 2. Open **Screenwriter** in the node, paste or write a script, pick genre, structure, flow, style
    and length, then press **Write/Process Screenplay**. Leaving the script empty lets the AI write
    an original one.
-3. Open **References** and press **Generate references**: every character, prop and location gets
+3. Open **Cast & Locations** and press **Generate references**: every character, prop and location gets
    its own image, with a ↻ on each thumbnail to re-roll one.
 4. Open **Storyboards** and build the keyframe for each shot.
 5. Check the **Shot List** — durations, camera phrases and per-shot seeds are editable.
@@ -88,29 +88,32 @@ Six views in the node head, and every one of them remembers its state in the pro
   premise, cast, style and trigger words, and watch the formatted preview as you type.
   **Write/Process Screenplay** produces the screenplay, the shot list, the story beats, the shot
   lengths and the character, prop and location lists, and locks them into the project.
-- **References** — character, prop and location bins. **Generate references** builds the whole set;
+- **Cast & Locations** — character, prop and location bins. **Generate references** builds the whole set;
   each thumbnail has a ↻ that re-rolls just that image with a new seed. If there is nothing to
   build yet (no lists, or no shot list for storyboards), the tab says so and offers a button that
   runs the writing pass. **Reset** beside it asks first, then deletes every generated file of
   that set — including images earlier runs left behind — from the project folder and ComfyUI's
   output, so the next Generate renders a fresh batch.
-- **Storyboards** — the same bin for each shot's keyframe, with the same ↻. Every keyframe is
-  drawn at its shot's first-frame arrangement; a shot's last-frame arrangement places the
-  storyboard after it. **Reset** wipes every keyframe the same way, and the shots render again from
-  the fresh ones.
 - **Shot List** — one row per shot: the location line, then a description opening with the shot
   type ("Wide establishing shot of a suburban street at night", "Close-up on the face of
   <Subject 1> as he wrinkles his brow"), duration, **More/Less** in the description's lower-right
   corner, and **✎** to rewrite that description, its story beats, and to state where every person
   and prop stands at its first and at its last frame. More swaps the filtered one-line description
   for the exact H3 conditioning prompt the shot is fed, its full text and the story beats it
-  renders from, each under its own heading; the prompt is recorded when the shot renders. Less
+  renders from, each under its own heading. The prompt is recorded when the film is planned, and
+  a project-file save fills in any shot that has none (even before any model is chosen), so it can
+  be read before the shot renders; **Build prompts** beside the Shot List heading refreshes it on
+  demand, and it is replaced by the exact text of the last render once one exists. Less
   returns to the one-line row. The edit opens on the description the row shows, shot type included; the
   saved description is what that shot's storyboard and clip both render from, so the two always
   agree, and an edited row is marked **edited**. The beats field edits only that shot's `[Shot N]`
   block in the film's beat sheet, so the other shots' beats never move. The first-frame arrangement stages the storyboard,
   while the last-frame arrangement places the next shot's storyboard across the cut and is the
   arrangement the clip itself animates to.
+- **Storyboards** — the same bin for each shot's keyframe, with the same ↻. Every keyframe is
+  drawn at its shot's first-frame arrangement; a shot's last-frame arrangement places the
+  storyboard after it. **Reset** wipes every keyframe the same way, and the shots render again from
+  the fresh ones.
 - **Timeline** — monitor, transport and a multitrack editor, with a control panel to the left of
   the monitor whenever a video or audio clip is selected (and no panel when nothing is). A video
   clip gets opacity and live Color FX (exposure, contrast, saturation, temperature, tint), an audio
