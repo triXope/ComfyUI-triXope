@@ -331,7 +331,7 @@ const SECTION_START = {
 
 const PANE_NOTES = {
   models: "Every model this node uses is loaded here; the Universal Loader is no longer part of this workflow. The video model is the base for shots, location reference videos and the upscale pass. The speed/turbo LoRA is applied first; the video LoRAs after it shape the film's look. A 360 location reference video receives only the turbo LoRA and the 360 LoRA, and the upscale pass adds its own LoRA after the video stack. text_clip is the local writer model (Qwen3.8 27B or Gemma 4 12B); Ollama is not used. These choices are saved for this machine and carry over to every project.",
-  write: "Write is the H3 Screenwriter inside this node. The story, cast, style and structure here feed the same planning stages the Screenwriter node uses, and the written shot list, beats, lengths and reference lists are stored in the project. Write/Process Screenplay queues only the writing pass and locks its result (screenplay, shot list, beats, story length and shot lengths) into the project; Edit still renders the film. A new project with no script writes automatically on its first queue.",
+  write: "Write is the H3 Screenwriter inside this node. The story, cast, style and structure here feed the same planning stages the Screenwriter node uses, and the written shot list, beats, lengths and reference lists are stored in the project. Write/Process Screenplay queues only the writing pass and locks its result (screenplay, shot list, beats, story length and shot lengths) into the project; Edit still renders the film. A new project with no script writes automatically on its first queue. Writing again replaces the film: the previous screenplay's timeline, edited shots, rendered clips, references, storyboards and voices are cleared, while exports are kept.",
   script: "The film's prompt and beats. The Write tab stores what its writer produced here; these fields stay editable so a manual screenplay can be planned without writing one. Split with | for independent sections; [Shot N] headers split a section into separately rendered shots. Shot lengths come from the written screenplay.",
   shots: "Drag a clip along the timeline to move it, or hold Alt and drag to reorder the film; the space a clip leaves stays empty, exports as black frames and silence, and clicking an empty stretch closes it. Drag either end of a clip to trim it or extend it, and the clips after it shift with that edge instead of being resized (the left edge of the first clip is the timeline start). Extending never re-renders the finished shot: only the new seconds are generated, continuing from the clip's edge frame with its references and the same 22-192 frame context window used for shot-to-shot tails (the clip's first frames for a head extension) so lighting, colours, characters, props and locations carry over, and the join keeps the clip's own edge frame. Trimming puts that edge's material back before any new material is generated. Each clip's panel on the Timeline holds its seed, Regenerate (the ↻ button, which rebuilds the entire clip) and New seed; while an extended clip still owes seconds, Extend there generates only those seconds. More in a row's lower-right corner swaps its one-line description for the exact H3 conditioning prompt the shot is fed, its full text and the story beats it renders from, each under its own heading; the edit button edits those beats too. Set transition_mode to crossfade in Sampling for half-second dissolves in single-track exports; multi-track exports hard-cut and show a warning. transition_prompt still guides H3 inside each shot.",
   references: "Generate references flushes and rebuilds the character, prop and location sets from the H3 Screenwriter lists. While image_model and image_vae are both connected, every still (character/prop reference, transient location still and storyboard keyframe) is rendered by MiniMax H3 Image with the image graph's fixed settings: 21:9 Resolution Fix at 48 MP, 6 steps on simple with BasicGuider, SamplerLCM s_noise 1.10 to 0.90 and noise_clip_std 0, a fresh random seed per still (RandomNoise is set to randomize), VAE decode, Resize And Pad to 7392x3168 on white with area interpolation, then DLSS5 Enhance Images only at 1x (DLAA); the H3 upscaler, tile diffusion and face detailer are skipped. With either socket disconnected, character/prop images use image_model (or model) with image_vae (or video_vae), generate at 1792x768 in 21:9, upscale to 4928x2112, then get DLSS5 1.5x to 7392x3168, the face detailer, and fixed Color FX without Blur or Stylistic Effects; character references always enforce same_face and frontal_only_threshold 0.75. A character sheet that comes back with anything other than four panels and three separators is rendered again with a new seed, up to three attempts, and the last sheet is kept if none has four. Each location first generates a transient still with image_model from its own description and no attached reference, then generates a 10-second video with location_model using that still as both the first and last frame and no reference injection; the still and the video both use the render's own aspect ratio and megapixels. Only the filtered every-6th-frame location reference video is written; the still and other intermediates are discarded. Every character image has an audio_ref choice: a local input audio file or an AI voice locked by H3; Generate references creates and locks the selected AI voice; each locked voice has a player and a ↻ button that regenerates only that character's voice, never its image. audio_drive sits beside the Generate references button; when on it overrides every character voice reference with drive_audio. Generated assets appear here as they finish; click a container to open its bin, then click a thumbnail for fullscreen. Each thumbnail's ↻ button regenerates only that reference with a new seed. Reset beside the button asks first, then deletes every file of the set, including images earlier runs left behind, so the next Generate renders a fresh batch.",
@@ -1586,8 +1586,32 @@ function applyPublishedProjectState(node, project) {
     return false;
   }
   const previous = state.project || {};
-  const { shots, editorOwnsPlan } = mergePublishedShots(previous, project);
+  // A write publish carries this marker: the film was replaced rather than
+  // re-planned from the same screenplay, so the editor adopts its timeline
+  // wholesale even when the writer produced the same text, and nothing from
+  // the film it replaced survives.
+  const regenerated = Boolean(project.script_regenerated);
+  let { shots, editorOwnsPlan } = mergePublishedShots(previous, project);
+  if (regenerated) {
+    shots = (Array.isArray(project.shots) ? project.shots : [])
+      .map((shot) => ({ ...shot }));
+    editorOwnsPlan = false;
+  }
   const next = { ...project, shots };
+  delete next.script_regenerated;
+  if (regenerated) {
+    // The old cards and the export link describe the film being replaced;
+    // the references publish that follows fills the cards from the new
+    // screenplay.
+    state.references = [];
+    state.referenceNotice = null;
+    if (state.exportLink) {
+      state.exportLink.hidden = true;
+      state.exportLink.removeAttribute("href");
+    }
+    closeBin(node);
+    closeLightbox(node);
+  }
   if (editorOwnsPlan) {
     // The editor owns the timeline the same way it owns the plan: a publish from
     // an older copy still carries its old order, its old track counts and its
@@ -2471,6 +2495,35 @@ function writePreviewScript(node, stored, typing) {
   return stored ? String(stored) : raw;
 }
 
+// A write replaces the film: the server retires the previous screenplay's
+// timeline and generated media. Ask first when there is work to lose.
+function requestWrite(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  const project = state.project || {};
+  const shots = Array.isArray(project.shots) ? project.shots : [];
+  const assets = project.assets && typeof project.assets === "object"
+    ? project.assets : {};
+  const hasMedia = Object.values(assets).some((value) =>
+    Array.isArray(value)
+    && value.some((asset) => asset && (asset.file || asset.url)));
+  if (!shots.length && !hasMedia) {
+    void queueNodeAction(node, "write");
+    return;
+  }
+  openConfirm(node, {
+    title: "Write a new screenplay?",
+    body: "This replaces the film. The current timeline, edited shots, rendered"
+      + " clips, references, storyboards and voices are cleared from the project"
+      + " and its folders; exports are kept. This cannot be undone.",
+    confirmLabel: "Write new screenplay",
+    onConfirm: () => {
+      closeConfirm(node);
+      void queueNodeAction(node, "write");
+    },
+  });
+}
+
 function buildWritePane(node) {
   const state = node?._h3t;
   const pane = state?.writePane;
@@ -2490,7 +2543,7 @@ function buildWritePane(node) {
     event.preventDefault();
     event.stopPropagation();
     typed = false;
-    void queueNodeAction(node, "write");
+    void requestWrite(node);
   });
   bar.appendChild(button);
   const status = el("span", "h3t-gen-status", "");
