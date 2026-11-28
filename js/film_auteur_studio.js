@@ -855,8 +855,12 @@ function planShots(node, { fromProject = true } = {}) {
   const beatCount = beatHeaders.length ? Math.max(...beatHeaders) : 0;
   // Count first: a wired story_length is split across every planned shot.
   const counts = sections.map((section) => {
-    const headers = [...section.matchAll(/\[\s*shot\s+(\d+)\s*\]/gi)].map((match) => Number(match[1]));
-    let count = headers.length ? Math.max(...headers) : 1;
+    const headers = [...section.matchAll(/\[\s*shot\s+(\d+)\s*\]/gi)];
+    // The headers are the shots, whatever numbers they carry: a section split
+    // out of a longer film keeps the film's numbering, and reading the gaps as
+    // shots would plan empty rows that split the whole section.
+    if (headers.length) return headers.length;
+    let count = 1;
     if (sections.length === 1) {
       count = Math.max(count, beatCount);
       if (lengths) count = Math.max(count, lengths.length);
@@ -899,10 +903,18 @@ function planShots(node, { fromProject = true } = {}) {
   // Each planned row carries its own camera phrase and the action it frames, so the Shots list
   // reads the split instead of guessing at camera words.
   for (const shot of shots) {
+    const body = shotDescriptionBody(shot.prompt);
     const split = splitShotCamera(shotOwnText(shot, shots));
     shot.camera = split.camera;
     shot.action = split.action;
+    if (!shot.camera && shotOwnMarker(body, shotLocalNumber(shot, shots))) {
+      // A line that names no camera is planned with the fallback, so it
+      // reaches the plan with a framing and the pass can move its neighbour
+      // off it. A row with no line of its own keeps none.
+      shot.camera = FALLBACK_SHOT_CAMERA;
+    }
   }
+  varyShotCameras(shots);
   return shots;
 }
 
@@ -3374,10 +3386,162 @@ function splitShotCamera(text) {
   return { camera, action };
 }
 
+// A cut that keeps the camera's angle keeps the camera's position: every shot is generated from
+// the same style block and the same subject definitions, so the second frame lands where the
+// first one stood and the cut reads as a jump cut, however far the framing was pushed in or
+// pulled back. The breakdown writes each shot's camera on its own, so this is the deterministic
+// backstop, run before the plan is shown or rendered: within one scene, a shot that repeats its
+// neighbour's angle moves to another angle on the same side of the action line.
+// film_auteur_studio_plan.vary_shot_camera_angles applies the same pass before the node renders;
+// the two are kept in step by tests/test_film_auteur_studio_camera_parity.py.
+// The camera a shot line that names none is planned with: a neutral eye-level
+// wide, the least presumptuous framing, which the variation pass then moves the
+// next shot off. film_auteur_camera.py owns the same phrase and the parity test
+// compares it through CAMERA_ANGLE_TABLE's fallback.
+const FALLBACK_SHOT_CAMERA = "a wide shot";
+const CAMERA_ANGLE_PATTERNS = [
+  ["reverse angle", /reverse[\s-]+angle|from\s+the\s+opposite\s+side|the\s+opposite\s+angle/i],
+  ["low angle", /low[\s-]+angle|worm'?s[\s-]*eye|from\s+below|looking\s+up\b|low(?=[\s-]+(?:extreme[\s-]+wide|wide|full|medium(?:\s+wide)?|close)[\s-]+(?:angle|shot)\b)/i],
+  ["high angle", /high[\s-]+angle|top[\s-]+down|overhead|from\s+above|looking\s+down\b|high(?=[\s-]+(?:extreme[\s-]+wide|wide|full|medium(?:\s+wide)?|close)[\s-]+(?:angle|shot)\b)/i],
+  ["over-the-shoulder", /over[\s-]+the[\s-]+shoulder|\bO\.?T\.?S\.?\b/i],
+  ["dutch angle", /dutch[\s-]+(?:angle|tilt)|canted\s+(?:framing|angle|horizon)/i],
+  ["eye-level", /eye[\s-]*level|at\s+eye\s+height|straight[\s-]+on|dead[\s-]+on/i],
+];
+// Inline wording replaces an existing phrase; the tail wording is appended to a camera phrase
+// that never named an angle, so both read as normal camera language.
+const CAMERA_ANGLE_TEXT = {
+  "eye-level": "eye-level",
+  "low angle": "low-angle",
+  "high angle": "high-angle",
+  "over-the-shoulder": "over-the-shoulder",
+  "dutch angle": "Dutch-angle",
+  "reverse angle": "reverse angle",
+};
+const CAMERA_ANGLE_TAIL = {
+  "eye-level": "at eye level",
+  "low angle": "from a low angle",
+  "high angle": "from a high angle",
+  "over-the-shoulder": "over-the-shoulder",
+  "dutch angle": "at a Dutch angle",
+  "reverse angle": "from a reverse angle",
+};
+// Neutral reframes only: they change the angle without crossing to the other side of the action
+// line, so screen direction never mirrors across the cut.
+const CAMERA_ANGLE_ALTERNATES = {
+  "eye-level": ["low angle", "high angle", "over-the-shoulder"],
+  "low angle": ["eye-level", "high angle", "over-the-shoulder"],
+  "high angle": ["eye-level", "low angle", "over-the-shoulder"],
+  "over-the-shoulder": ["low angle", "eye-level", "high angle"],
+  "dutch angle": ["eye-level", "low angle", "high angle"],
+  "reverse angle": ["eye-level", "low angle", "high angle"],
+};
+
+// This is the client's mirror of film_auteur_camera.py, the one table the plan and the writer
+// read. tests/test_film_auteur_studio_camera_parity.py compares the two tables, so neither the
+// wording nor the patterns can change on one side alone.
+const CAMERA_ANGLE_TABLE = {
+  patterns: CAMERA_ANGLE_PATTERNS.map(([name, pattern]) => ({
+    name,
+    source: pattern.source,
+    flags: pattern.flags,
+  })),
+  text: CAMERA_ANGLE_TEXT,
+  tail: CAMERA_ANGLE_TAIL,
+  alternates: CAMERA_ANGLE_ALTERNATES,
+  fallback: FALLBACK_SHOT_CAMERA,
+};
+
+function cameraAngle(camera) {
+  for (const [name, pattern] of CAMERA_ANGLE_PATTERNS) {
+    const found = pattern.exec(String(camera || ""));
+    if (found) return [name, found];
+  }
+  return ["eye-level", null];
+}
+
+function cameraCase(replacement, original) {
+  return /^[A-Z]/.test(original)
+    ? replacement.slice(0, 1).toUpperCase() + replacement.slice(1)
+    : replacement;
+}
+
+function reframeCameraAngle(camera, match, angle) {
+  let text = String(camera || "").trim();
+  if (!match) {
+    const body = text.replace(/[ .,;:]+$/, "");
+    return body ? `${body}, ${CAMERA_ANGLE_TAIL[angle]}.` : camera;
+  }
+  let start = match.index;
+  const end = start + match[0].length;
+  let source;
+  let replacement;
+  // "at eye level" is one prepositional phrase: swapping only the words "eye level" would leave
+  // "at reverse angle" behind, so the preposition goes with the angle and the full phrase comes
+  // back.
+  const lead = /(?:at|from)\s+$/i.exec(text.slice(0, start));
+  if (lead) {
+    start = lead.index;
+    source = lead[0];
+    replacement = CAMERA_ANGLE_TAIL[angle];
+  } else if (/^(?:at|from)\s+/i.test(match[0])) {
+    source = match[0];
+    replacement = CAMERA_ANGLE_TAIL[angle];
+  } else {
+    source = match[0];
+    replacement = CAMERA_ANGLE_TEXT[angle];
+  }
+  text = text.slice(0, start) + cameraCase(replacement, source) + text.slice(end);
+  const body = text.replace(/[ .,;:]+$/, "");
+  return body ? `${body}.` : camera;
+}
+
+function varyShotCameras(shots) {
+  if (!Array.isArray(shots)) return shots;
+  const runs = [];
+  let last;
+  for (const shot of shots) {
+    if (!shot || typeof shot !== "object") continue;
+    if (!runs.length || shot.section !== last) {
+      runs.push([]);
+      last = shot.section;
+    }
+    runs[runs.length - 1].push(shot);
+  }
+  for (const run of runs) {
+    let previous = null;
+    let turn = 0;
+    for (const shot of run) {
+      const camera = String(shot.camera || "").replace(/\s+/g, " ").trim();
+      if (!camera) {
+        // A shot that writes no camera has no framing to repeat.
+        previous = null;
+        continue;
+      }
+      let [angle, match] = cameraAngle(camera);
+      if (previous !== null && angle === previous) {
+        const choices = CAMERA_ANGLE_ALTERNATES[angle] || ["eye-level"];
+        shot.camera = reframeCameraAngle(camera, match, choices[turn % choices.length]);
+        turn += 1;
+        angle = cameraAngle(shot.camera)[0];
+      }
+      previous = angle;
+    }
+  }
+  return shots;
+}
+
+function shotOwnMarker(body, local) {
+  const markers = [...body.matchAll(/\[\s*shot\s+(\d+)\s*\]/gi)];
+  const match = markers.find((item) => Number(item[1]) === local);
+  if (match) return match;
+  // A section split out of a longer film keeps the film's numbering, so the
+  // header number need not match the shot's place in the section.
+  return local >= 1 && local <= markers.length ? markers[local - 1] : null;
+}
+
 function shotOwnText(shot, shots) {
   const body = shotDescriptionBody(shot.prompt);
-  const marker = new RegExp(`\\[\\s*shot\\s+${shotLocalNumber(shot, shots)}\\s*\\]`, "i");
-  const match = marker.exec(body);
+  const match = shotOwnMarker(body, shotLocalNumber(shot, shots));
   if (!match) return body.trim();
   const after = body.slice(match.index + match[0].length).trim();
   const next = /\[\s*shot\s+\d+\s*\]/i.exec(after);
@@ -8261,6 +8425,8 @@ export {
   shotTypeDescription,
   shotSourceTime,
   splitShotCamera,
+  varyShotCameras,
+  CAMERA_ANGLE_TABLE,
   shotVideoTrack,
   shotsOnVideoTrack,
   timelineCanvasHeight,
