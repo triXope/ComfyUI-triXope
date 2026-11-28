@@ -2271,10 +2271,11 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
    - Zero Disappearing Characters: any character present in a scene remains present across consecutive shots of that scene. Characters do not vanish when the camera angle changes.
    - Positional & Seating State Preservation: maintain exact postures and object interactions across angle changes. A character seated on a throne stays seated on that exact throne in later shots unless an action line says they stood or moved.
    - Spatial Coordinates: define relative spatial geometry between characters, props and furniture (e.g., "LONA stays on the altar at frame-center while SHADOW KING stands 4 feet to frame-left").
-8. Zero Meta-References (CRITICAL): never refer to other shots by number and never write "as seen in Shot 1". In `action` and `continuity`, explicitly state every active character's posture, spatial coordinates and the lighting condition so each shot is unambiguous.
+8. Zero Meta-References (CRITICAL): never refer to other shots by number and never write "as seen in Shot 1". In `continuity`, `start_state` and `end_state`, explicitly state every active character's posture, spatial coordinates and the lighting condition so each shot is unambiguous; keep that persistent state there, not in `action`, which describes only what this shot changes.
 9. One Shot = One Continuous Take: describe no timestamps, cuts or dissolves inside a shot; a cut starts a new shot.
 10. On-Screen Text Rule: any text readable on screen (signs, labels, banners, UI) must be enclosed in standard English double quotes inside `action` and enumerated exactly.
 11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
+11b. One Staging Per Action (CRITICAL): every action beat, gesture and piece of business is staged in exactly ONE shot in the whole sequence. Never restate in a later shot a movement, gesture or event an earlier shot already shows, and never reuse an action sentence. A shot that continues an action shows what changes, its consequence or a reaction, not the action again; if a shot would only repeat earlier business, merge it with the shot that already stages it or give it different business.
 12. Fixed vs Variable Mapping: begin `continuity` with `FIXED:` (the assets, postures, positions and lighting that must remain consistent, including those carried over from the 3 preceding shots) followed by `VARIABLE:` (what changes in this shot, including what the 3 following shots will expect). Write each half as shot-local state a camera can see (posture, position in frame, wardrobe state, prop in hand, light direction, screen direction) in about 25 words; never restate an asset's face, hair, body or build, because appearance lives in the subject definitions.
 12b. Spatial Start and End State (CRITICAL): every shot records where its people and props actually are at the first frame, in `start_state`, and where they are at the last frame, in `end_state`. Both are full spatial sentences in about 25 words: every listed character and prop, in relation to the set, to the furniture and to each other, named in the frame ("frame-left", "at the hearth", "two steps behind MIRA"), plus what each character is doing there ("standing, horn raised", "seated, hands in lap"). A shot's `start_state` is the previous shot's `end_state` whenever the shot continues the same scene: do not move anyone across the cut unless the action says so. A shot that crosses to a new place sets its own start and end states there. `action` still describes what happens between those two states; `start_state` and `end_state` are the arrangement, not a second retelling of the action. Give every state the set's own anchors ("the hearth", "the crate", "two steps behind MIRA") and use a frame direction only for how this shot's camera sees that arrangement: a frame direction belongs to one camera, so it never stands as the only placement in a state, and the next shot's camera is free to see the same blocking from its own side.
 13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Name where the camera physically stands in the set's own terms as well -- beside a named feature, at a doorway, along a wall, at a stated height and on a stated side -- because a cut is a new setup: a shot that cuts moves the camera to a different place in the set (another side, height or axis, or a 30-45 degree arc around the action) and never keeps the previous shot's position at a new size. The camera position and the framing are two separate changes; state both. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
@@ -2282,7 +2283,7 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 
 # Output Format (STRICT)
 Output EXACTLY ONE single-line JSON object per shot, in screenplay order, and nothing else:
-{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<observable action with spatial placements, verbatim dialogue and quoted on-screen text>", "continuity": "FIXED: <...> VARIABLE: <...>", "start_state": "<where every character and prop is at the first frame, in relation to the set, the props and each other>", "end_state": "<where every character and prop is at the last frame, in relation to the set, the props and each other>"}
+{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<this shot's own new observable action beat, with verbatim dialogue and quoted on-screen text; never business another shot already stages>", "continuity": "FIXED: <...> VARIABLE: <...>", "start_state": "<where every character and prop is at the first frame, in relation to the set, the props and each other>", "end_state": "<where every character and prop is at the last frame, in relation to the set, the props and each other>"}
 - One object per line, valid JSON, no trailing commas, no markdown code fences, no commentary.
 - Source blocks are numbered and tagged ACTION, DIALOGUE, SCENE_HEADING, CHARACTER, PARENTHETICAL, TRANSITION or SHOT_HEADER. Scene headings, character cues and parentheticals provide context; do not create a shot for each such line. Every ACTION block and DIALOGUE block must be covered by one or more shots, with exact spoken dialogue preserved verbatim. Usually use one visual beat per short action paragraph; split only when a paragraph contains distinct sequential visual beats. A shot may cover several consecutive dialogue blocks in the same continuous exchange; dialogue lines do not dictate camera cuts. Use `source_blocks` to list every covered local block ID.
 - Complete the whole current screenplay page before moving to the next page. Never omit or truncate script content.
@@ -2307,7 +2308,7 @@ Write each asset's EXACT registry NAME in UPPERCASE every time you refer to it; 
 # Beat Rules (MiniMax-H3 verbiage)
 1. One line per shot, formatted `[Shot N] [00:00.000] first beat [00:01.000] second beat ...`. Timestamps are shot-local (every shot restarts at 00:00), written as `[MM:SS.mmm]`, strictly ascending, and inside that shot's `duration_seconds`. Never write an end timestamp: each beat runs until the next beat or the end of the shot.
 2. The first beat of every shot MUST start at `[00:00.000]`.
-3. Split the shot into beats of roughly two to three seconds: about one beat per 2-3 seconds of duration (a 5-second shot gets 2-3 beats, a 12-second shot 4-6). Each beat is one observable action clause of roughly 8-20 words in present tense: what an asset does, where it moves, and the intention or feeling that drives it (a breath before a line, a weight shift, a beat of hesitation, a glance). Never re-state a pose an earlier beat already holds: describe the change or the sustained behaviour instead.
+3. Split the shot into beats of roughly two to three seconds: about one beat per 2-3 seconds of duration (a 5-second shot gets 2-3 beats, a 12-second shot 4-6). Each beat is one observable action clause of roughly 8-20 words in present tense: what an asset does, where it moves, and the intention or feeling that drives it (a breath before a line, a weight shift, a beat of hesitation, a glance). Never re-state a pose an earlier beat already holds and never restate an action, gesture or piece of business that belongs to another shot's beats: describe the change or the sustained behaviour instead.
 4. Beats are micro-direction inside ONE continuous shot: never write timestamps in the prose, never mention shots or cuts, never write "the camera cuts to", and do not repeat camera moves the `camera` field already covers.
 5. Name the assets on screen on the first beat of the shot and whenever a beat changes who is acting; a beat that continues the same action does not need to repeat every name. Describe positions as explicit spatial relationships (e.g., "at frame-left"), and keep postures and positions consistent with the neighboring beats.
 6. Dialogue: write each spoken line verbatim inside its beat as `SPEAKER NAME says: "exact line"`; for a voiceover write `SPEAKER NAME says in an off-screen voiceover: "exact line"` and, if the speaker is visible on screen, add "while their lips remain completely closed" right after the line. The software converts these to the official speaker-ID syntax. Keep the same speaker spelled the same way every time. Each line is delivered exactly once in the whole sequence: never repeat it in another shot's beats and never anticipate it before its own shot.
@@ -2692,20 +2693,574 @@ def _synthesized_dialogue(block):
     return f'{prefix}: "{line}"'
 
 
-def _resolve_shot_coverage(page_shots, source_page):
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
+
+
+def _action_sentences(text):
+    """One action text as sentences, with quoted speech kept whole.
+
+    A period inside a spoken line ("Stop. Now.") must not split the sentence
+    that quotes it, or the ledger would see two halves of the same line.
+    """
+    value = str(text or "").strip()
+    if not value:
+        return []
+    quoted = []
+
+    def hide(match):
+        quoted.append(match.group(0))
+        return "\x00%d\x00" % (len(quoted) - 1)
+
+    sentences = []
+    for part in _SENTENCE_SPLIT_RE.split(_QUOTED_SPAN_RE.sub(hide, value)):
+        restored = re.sub(r"\x00(\d+)\x00",
+                          lambda match: quoted[int(match.group(1))], part).strip()
+        if restored:
+            sentences.append(restored)
+    return sentences
+
+
+def _action_sentence_key(sentence):
+    """Quote-free, casefolded key used to compare action beats."""
+    return _speech_key(sentence).strip(" .,;:!?")
+
+
+_ACTION_VERB_LIKE_RE = re.compile(r"[a-z]{3,}(?:s|ed)")
+_ACTION_COORDINATED_SUBJECT_RE = re.compile(
+    r"^(?P<subject>[A-Z][A-Za-z0-9'\u2019\-]*(?:\s+(?:and|&)\s+[A-Z][A-Za-z0-9'\u2019\-]*)+)"
+)
+_ACTION_CAPS_SUBJECT_RE = re.compile(
+    r"^(?P<subject>[A-Z][A-Za-z0-9'\u2019\-]*(?:\s+[A-Z][A-Za-z0-9'\u2019\-]*)*)"
+)
+_ACTION_SUBJECT_PRONOUN_RE = re.compile(
+    r"^(?P<pronoun>She|He|They|It)(?=\s)", re.IGNORECASE,
+)
+_ACTION_POSSESSIVE_PRONOUN_RE = re.compile(
+    r"^(?P<pronoun>Her|His|Their|Its)(?=\s)", re.IGNORECASE,
+)
+_ACTION_PRONOUN_SUBJECTS = {"she", "he", "they", "it", "we", "you", "i"}
+_ACTION_POSSESSIVE_SUBJECTS = {"her", "his", "their", "its", "my", "your", "our"}
+_ACTION_CAMERA_SUBJECTS = ("the camera", "camera", "the shot")
+#: Words that say nothing about which beat a shot stages; a source-order anchor
+#: counts shared content words so "the" or "and" can never bind a shot to a block.
+_ORDER_STOPWORDS = frozenset("""
+a about above across after against along and around as at before behind below
+beneath beside between beyond both but by down during each few for from further
+her here hers herself him himself his how into its itself just least less like
+many more most much must my myself near neither no nor not now of off on once
+only or other our ours ourselves out over own same she should so some such than
+that the their theirs them themselves then there these they this those through
+to too under until up very was we were what when where which while who whom why
+will with within without would you your yours yourself yourselves
+""".split())
+
+
+#: Direction and reversible-state verbs grouped by meaning. Folding a verb
+#: away is what lets "lifts"/"raises" match; a verb in this table leaves its
+#: group marker behind instead, so "lowers" can never match "lifts".
+_ACTION_VERB_POLARITY = {
+    "lift": "up", "raise": "up", "hoist": "up", "elevate": "up",
+    "rise": "up", "stand": "up",
+    "lower": "down", "drop": "down", "sink": "down", "descend": "down",
+    "sit": "down",
+    "open": "open", "unseal": "open",
+    "close": "shut", "shut": "shut", "slam": "shut", "seal": "shut",
+    "lock": "shut",
+    "enter": "in", "arrive": "in", "approach": "in", "near": "in",
+    "exit": "out", "leave": "out", "depart": "out", "withdraw": "out",
+    "retreat": "out",
+    "give": "give", "offer": "give",
+    "take": "take", "grab": "take", "seize": "take", "snatch": "take",
+    "push": "push", "shove": "push", "thrust": "push",
+    "pull": "pull", "drag": "pull", "tug": "pull", "yank": "pull",
+    "hold": "hold", "grip": "hold", "clasp": "hold", "clutch": "hold",
+    "release": "release", "loosen": "release", "free": "release",
+    "start": "start", "begin": "start", "commence": "start",
+    "stop": "stop", "halt": "stop", "cease": "stop", "finish": "stop",
+    "end": "stop",
+    "accept": "accept", "agree": "accept", "nod": "accept",
+    "refuse": "refuse", "reject": "refuse", "decline": "refuse",
+}
+
+
+def _action_verb_polarity(word):
+    """The meaning marker for a direction or reversible verb, or ""."""
+    token = str(word or "").casefold()
+    candidates = [token]
+    for suffix in ("s", "es", "ed", "ing"):
+        if not token.endswith(suffix):
+            continue
+        base = token[:-len(suffix)]
+        candidates.extend([base, base + "e"])
+        if len(base) > 2 and base[-1] == base[-2]:
+            candidates.append(base[:-1])
+    for candidate in candidates:
+        if candidate in _ACTION_VERB_POLARITY:
+            return _ACTION_VERB_POLARITY[candidate]
+    return ""
+
+
+_ACTION_POSSESSIVE_SUFFIXES = ("'s", "\u2019s", "'", "\u2019")
+
+
+def _bare_action_subject(subject):
+    """`MIRA's` -> `MIRA`, so a remembered actor is never carried as `MIRA's's`."""
+    value = " ".join(str(subject or "").split())
+    for suffix in _ACTION_POSSESSIVE_SUFFIXES:
+        if value.endswith(suffix) and len(value) > len(suffix):
+            return value[:-len(suffix)]
+    return value
+
+
+def _action_key_word(word):
+    """A content word as it appears in a paraphrase key: names lose a possessive."""
+    return _bare_action_subject(word).casefold()
+
+
+def _action_verb_stem(word):
+    """`gathers`/`gathered`/`gathering` -> `gather`, so verb forms still compare."""
+    token = str(word or "").casefold()
+    if token.endswith("ies") and len(token) > 4:
+        return token[:-3] + "y"
+    for suffix in ("ing", "ed", "es", "s"):
+        if not token.endswith(suffix):
+            continue
+        base = token[:-len(suffix)]
+        if len(base) < 3:
+            continue
+        if len(base) > 2 and base[-1] == base[-2] and base[-1] not in "s":
+            base = base[:-1]
+        return base
+    return token
+
+
+def _action_subject(sentence):
+    """The named subject that opens an action sentence, or '' for none.
+
+    A registry name is uppercase in these prompts and a finite verb is
+    lowercase ("lifts", "turns", "falls"), so the subject is the words before
+    the first lowercase verb. A coordinated name ("MIRA and ILYA") or an
+    all-caps name run covers sentences whose verb is a base form ("enter").
+    """
+    text = str(sentence or "").strip()
+    if not text:
+        return ""
+    tokens = text.split()
+    for index, token in enumerate(tokens[:6]):
+        word = token.strip(".,;:!?\"'\u201c\u201d")
+        if word.islower() and _ACTION_VERB_LIKE_RE.fullmatch(word):
+            return " ".join(tokens[:index]).strip(" .,;:!?\"'\u201c\u201d")
+    match = _ACTION_COORDINATED_SUBJECT_RE.match(text)
+    if match:
+        return match.group("subject").strip()
+    match = _ACTION_CAPS_SUBJECT_RE.match(text)
+    if match:
+        return match.group("subject").strip()
+    return ""
+
+
+def _usable_action_subject(subject):
+    """`subject` when a following pronoun can safely be replaced by it."""
+    words = str(subject or "").split()
+    if not words:
+        return ""
+    first = words[0].strip(".,;:!?\"'\u201c\u201d").casefold()
+    if first in _ACTION_PRONOUN_SUBJECTS or first in _ACTION_POSSESSIVE_SUBJECTS:
+        return ""
+    last = words[-1].strip(".,;:!?").casefold()
+    if last in {"the", "a", "an"}:
+        return ""
+    if " ".join(words).casefold().startswith(_ACTION_CAMERA_SUBJECTS):
+        return ""
+    return " ".join(words)
+
+
+def _is_plural_action_subject(subject):
+    """True for a coordinated or lowercase plural subject ("MIRA and ILYA")."""
+    words = str(subject or "").split()
+    if any(word.strip(",;:") in {"and", "&"} for word in words):
+        return True
+    last = words[-1].strip(".,;:!?\"'\u201c\u201d") if words else ""
+    return last.islower() and last.endswith("s")
+
+
+def _possessive_action_subject(subject):
+    """`MIRA` -> `MIRA's`, `MIRA and ILYA` -> `MIRA and ILYA's`, `guards` -> `guards'`."""
+    text = " ".join(str(subject or "").split())
+    if not text:
+        return ""
+    if _is_plural_action_subject(text) and text.endswith(("s", "S")):
+        return text + "'"
+    return text + "'s"
+
+
+def _carry_action_subject(sentence, subject):
+    """Replace a sentence-opening pronoun with the named subject it lost.
+
+    The ledger only removes a sentence an earlier shot already staged, so a
+    following "She turns." or "Her hands tremble." would otherwise have no
+    antecedent in this shot. A subject pronoun keeps its number agreement
+    ("She" for one actor, "They" for several); a possessive determiner has no
+    agreement to break and always takes the subject's possessive form.
+    """
+    match = _ACTION_SUBJECT_PRONOUN_RE.match(sentence)
+    possessive = False
+    if match is None:
+        match = _ACTION_POSSESSIVE_PRONOUN_RE.match(sentence)
+        possessive = match is not None
+    if match is None or not subject:
+        return sentence
+    rest = sentence[match.end():].lstrip()
+    if possessive:
+        return "%s %s" % (_possessive_action_subject(subject), rest)
+    pronoun = match.group("pronoun").casefold()
+    plural = _is_plural_action_subject(subject)
+    if pronoun == "they":
+        if not plural:
+            return sentence
+    elif plural:
+        return sentence
+    return "%s %s" % (subject, rest)
+
+
+#: Actor stored for a beat the model wrote with a pronoun. It matches the
+#: same words under any named actor, which is how "Her hands tremble." and
+#: "MIRA's hands tremble." are recognised as one beat in either order.
+_ACTION_UNKNOWN_ACTOR = "*"
+_ACTION_KEY_PRONOUNS = frozenset({"she", "he", "they", "it",
+                                  "her", "his", "their", "its"})
+
+
+def _action_named_actor(sentence):
+    """The name an action sentence gives its actor, wherever it sits, or ''.
+
+    Names are uppercase in these prompts, so the first uppercase run that
+    is not an article is the actor: "MIRA lifts the cup.", "The cup, MIRA
+    raises." and "MIRA VOSS enters." all name MIRA (or MIRA VOSS).
+    """
+    tokens = re.findall(r"[A-Za-z0-9'\u2019\-]+", str(sentence or ""))
+    articles = {"the", "a", "an"}
+    for index, token in enumerate(tokens):
+        word = token.strip("'\u2019-")
+        if not word[:1].isupper() or word.casefold() in articles:
+            continue
+        names = [word]
+        cursor = index + 1
+        while cursor < len(tokens):
+            following = tokens[cursor].strip("'\u2019-")
+            if following[:1].isupper() and following.casefold() not in articles:
+                names.append(following)
+                cursor += 1
+                continue
+            if (following in {"and", "&"} and cursor + 1 < len(tokens)
+                    and tokens[cursor + 1][:1].isupper()):
+                names.extend([following, tokens[cursor + 1].strip("'\u2019-")])
+                cursor += 2
+                continue
+            break
+        return _bare_action_subject(" ".join(names))
+    return ""
+
+
+def _action_paraphrase_key(sentence):
+    """A ledger key that matches a restatement of the same action beat.
+
+    The exact-sentence ledger cannot see a model that rewrites a beat, so
+    this key keeps what identifies the beat and drops how it was phrased:
+
+    * word order, articles and prepositions ("MIRA lifts the cup." and "The
+      cup, MIRA raises." share the words `("cup", "up")`);
+    * the synonym verb, when it belongs to a curated direction or
+      reversible-state group ("lift"/"raise" -> "up", "lower" -> "down");
+    * a possessive on a named actor ("MIRA's hands tremble." names MIRA).
+
+    Returns `(actor, words)`, or "" when the sentence has no verb-like word
+    or nothing besides its actor. `actor` is the named actor, or
+    `_ACTION_UNKNOWN_ACTOR` for a sentence the model wrote with a pronoun;
+    `words` is the sorted multiset of everything else that identifies the
+    beat. Every other verb keeps its own stem, so an uncurated opposite
+    ("gathers"/"scatters") still tells two beats apart.
+    """
+    spoken = _QUOTED_SPAN_RE.sub(" ", str(sentence or ""))
+    if (_ACTION_SUBJECT_PRONOUN_RE.match(spoken)
+            or _ACTION_POSSESSIVE_PRONOUN_RE.match(spoken)):
+        actor = _ACTION_UNKNOWN_ACTOR
+    else:
+        actor = _action_named_actor(spoken)
+    actor_words = set()
+    if actor and actor != _ACTION_UNKNOWN_ACTOR:
+        actor_words = {part.casefold() for part in actor.split()}
+    words = []
+    verbs = 0
+    for token in re.findall(r"[A-Za-z0-9'\u2019\-]+", spoken):
+        word = token.strip("'\u2019-")
+        if not word:
+            continue
+        if word.islower() and _ACTION_VERB_LIKE_RE.fullmatch(word):
+            verbs += 1
+            words.append(_action_verb_polarity(word) or _action_verb_stem(word))
+            continue
+        if word.casefold() in _ACTION_KEY_PRONOUNS:
+            continue
+        keyed = _action_key_word(word)
+        if keyed in actor_words or keyed in _ORDER_STOPWORDS:
+            continue
+        words.append(keyed)
+    if not verbs or not words:
+        return ""
+    return (actor, " ".join(sorted(words)))
+
+
+class _ActionLedger(object):
+    """Which action beats a run has already staged.
+
+    One ledger spans the pages of a section and the fallback shots added
+    after them. It keeps the comparisons apart instead of packing prefixed
+    keys into one set:
+
+    * `sentences` - exact quote-free sentence keys (`_action_sentence_key`),
+      so the same wording is staged once;
+    * `paraphrases` - beat words (`_action_paraphrase_key`) mapped to the
+      actors seen staging them, so a restatement is recognised without
+      letting two named characters' beats merge. A beat written with a
+      pronoun records the actor known when it was staged, or
+      `_ACTION_UNKNOWN_ACTOR` when none was known;
+    * `subject` - the last named actor, so a later "She raises the cup." can
+      be resolved to the actor it refers to.
+    """
+
+    __slots__ = ("sentences", "paraphrases", "subject")
+
+    def __init__(self):
+        self.sentences = set()
+        self.paraphrases = {}
+        self.subject = ""
+
+    def stages(self, key, paraphrase=""):
+        """Record the keys of one kept action sentence."""
+        if key:
+            self.sentences.add(key)
+        if paraphrase:
+            actor, words = paraphrase
+            self.paraphrases.setdefault(words, set()).add(actor)
+
+    def repeats_paraphrase(self, paraphrase):
+        """True when a staged beat has the same words and the same actor.
+
+        `_ACTION_UNKNOWN_ACTOR` means the pronoun beat was staged with no
+        actor known, so it matches any actor's identical beat. Once an actor
+        was known, the entry carries that name and only that character's
+        beat matches it; two named actors never match each other, so no
+        character's beat is hidden by another's.
+        """
+        if not paraphrase:
+            return False
+        actor, words = paraphrase
+        actors = self.paraphrases.get(words)
+        if not actors:
+            return False
+        return (actor in actors
+                or _ACTION_UNKNOWN_ACTOR in actors
+                or actor == _ACTION_UNKNOWN_ACTOR)
+
+    def remembers(self, subject):
+        """Make `subject` the actor a pronoun in a later sentence refers to."""
+        if subject:
+            self.subject = _bare_action_subject(subject)
+
+
+def _unstaged_action(text, staged):
+    """`text` without the action sentences `staged` already holds.
+
+    Every sentence this call keeps is added to `staged`, so one ledger can span
+    the pages of a section and the fallback shots added after them. When the
+    removed sentence named the actor ("MIRA lifts the cup."), that name is
+    carried into a following sentence that opens with "She", "He", "They",
+    "It", "Her", "His", "Their" or "Its", so the trimmed action still reads as
+    a standalone shot description.
+    A sentence that restates a staged beat with a different verb ("MIRA
+    raises the cup." for "MIRA lifts the cup.") is matched by its paraphrase
+    key, so a synonym does not stage the same business twice. The ledger also
+    remembers the last named actor, so a later "She raises the cup." is
+    compared as the beat that actor already staged.
+    Returns an empty string when the whole action was already staged.
+    """
+    sentences = _action_sentences(text)
+    if not sentences:
+        return str(text or "").strip()
+    kept = []
+    carried = ""
+    for original in sentences:
+        sentence = original
+        key = _action_sentence_key(sentence)
+        if key and key not in staged.sentences and carried:
+            sentence = _carry_action_subject(sentence, carried)
+            key = _action_sentence_key(sentence)
+        # A pronoun can also point at a name an earlier shot staged. That
+        # name decides only whether this sentence repeats a beat: it is never
+        # written into this shot's text, so an untouched action keeps its own
+        # wording.
+        compared = sentence
+        if staged.subject:
+            compared = _carry_action_subject(compared, staged.subject)
+        paraphrase = _action_paraphrase_key(sentence) if key else ""
+        # A pronoun resolved to the actor the ledger remembers is compared
+        # as that actor's beat, so it cannot wildcard onto someone else.
+        offered = _action_paraphrase_key(compared) if key else ""
+        if (not key or key in staged.sentences
+                or staged.repeats_paraphrase(offered)):
+            subject = _action_subject(original)
+            if subject and _usable_action_subject(subject):
+                carried = subject
+                staged.remembers(subject)
+            continue
+        # A pronoun beat records the actor the ledger knew when it was
+        # staged, so only that character's named beat can match it later.
+        # With no actor known it stays unresolved and matches any actor's
+        # identical words.
+        if (paraphrase and paraphrase[0] == _ACTION_UNKNOWN_ACTOR
+                and staged.subject):
+            paraphrase = (staged.subject, paraphrase[1])
+        staged.stages(key, paraphrase)
+        subject = _action_subject(original)
+        if subject and _usable_action_subject(subject):
+            staged.remembers(subject)
+        kept.append(sentence)
+        # A kept sentence states its own subject, so a later pronoun refers to
+        # something already present in this shot.
+        carried = ""
+    return " ".join(kept).strip()
+
+
+def _drop_repeated_shot_actions(shots, staged=None):
+    """Keep each action sentence in a single shot; drop a shot left with none.
+
+    The shot's own action field is trimmed in place, so the shot rows, the shot
+    prompts and the storyboards all read the same settled action. Returns the
+    kept shots and the shots dropped because an earlier shot already staged
+    their action.
+    """
+    staged = _ActionLedger() if staged is None else staged
+    kept, dropped = [], []
+    for shot in shots:
+        field = "action" if "action" in shot else "desc"
+        text = str(shot.get(field) or "").strip()
+        if not text:
+            dropped.append(shot)
+            continue
+        remaining = _unstaged_action(text, staged)
+        if not remaining:
+            dropped.append(shot)
+            continue
+        if remaining != text:
+            shot[field] = remaining
+        kept.append(shot)
+    return kept, dropped
+
+
+def _content_words(text):
+    """The distinctive words of one action or source block, case-folded."""
+    words = re.findall(r"[a-z][a-z'\u2019\-]+", str(text or "").casefold())
+    return {word for word in words if len(word) >= 3 and word not in _ORDER_STOPWORDS}
+
+
+def _shot_anchor_positions(shot, source_page):
+    """Page blocks a shot's own action visibly stages, in page order.
+
+    Models often attribute a shot to the wrong `source_blocks` entry (an earlier
+    block kept for context, or a neighbour's ID). The action text is the stronger
+    evidence: an exact source phrase, or three shared distinctive words, binds
+    the shot to that block.
+    """
+    action = shot.get("action") or shot.get("desc") or ""
+    shared_words = _content_words(action)
+    matched = []
+    for position, block in enumerate(source_page):
+        if block.get("type") not in {"ACTION", "DIALOGUE"}:
+            continue
+        block_text = block.get("text") or ""
+        block_words = _content_words(block_text)
+        if not block_words:
+            continue
+        source_words = " ".join(re.findall(r"[a-z0-9']+", block_text.casefold()))
+        action_words = " ".join(re.findall(r"[a-z0-9']+", action.casefold()))
+        if ((source_words and " %s " % source_words in " %s " % action_words)
+                or len(shared_words & block_words) >= 3
+                or _quotes_line(action, block_text)):
+            matched.append(position)
+    return matched
+
+
+def _shot_anchor_position(shot, source_page):
+    """The LAST block a shot's action stages, where its new business sits."""
+    matched = _shot_anchor_positions(shot, source_page)
+    return matched[-1] if matched else None
+
+
+def _staged_block_ids(shot, source_page):
+    """Source blocks this shot actually stages, trusting text over a bad claim.
+
+    When a shot's action anchors textually to one of the blocks it claims, its
+    other claimed blocks are staged in the same shot: the action is often a
+    joined paraphrase ("MIRA lifts the cup and sits down.") that cannot anchor
+    the second block's own words. A claim matching no anchored block is still a
+    misattribution and covers nothing.
+    """
+    matched = _shot_anchor_positions(shot, source_page)
+    if matched:
+        anchored = {position + 1 for position in matched}
+        claimed = set(shot.get("_block_ids") or [])
+        if anchored & claimed:
+            return anchored | claimed
+        return anchored
+    return set(shot.get("_block_ids") or [])
+
+
+def _claimed_position(shot, fallback_index):
+    """The first block a shot claims, used when its text cannot anchor it."""
+    claimed = [int(block_id) - 1 for block_id in shot.get("_content_ids") or []]
+    return min(claimed) if claimed else fallback_index
+
+
+def _order_page_shots(page_shots, source_page):
+    """Put one page's shots back into screenplay order.
+
+    The model writes one object per shot in screenplay order and numbers them;
+    its `source_blocks` attribution is the part that goes wrong. Order follows,
+    in turn: where each action's own text anchors in the page, the shot numbers
+    when every shot carries one, and only then the claimed block IDs.
+    """
+    if not page_shots:
+        return []
+    anchors = [_shot_anchor_position(shot, source_page) for shot in page_shots]
+    if all(anchor is not None for anchor in anchors):
+        keys = [(anchor, index) for index, anchor in enumerate(anchors)]
+    else:
+        ordinals = [shot.get("_ordinal") for shot in page_shots]
+        valid = [number for number in ordinals if isinstance(number, int) and number > 0]
+        if len(valid) == len(page_shots) and len(set(valid)) == len(valid):
+            keys = [(number, index) for index, number in enumerate(ordinals)]
+        else:
+            keys = [(_claimed_position(shot, index), index)
+                    for index, shot in enumerate(page_shots)]
+    return [shot for _, shot in sorted(zip(keys, page_shots), key=lambda pair: pair[0])]
+
+
+def _resolve_shot_coverage(page_shots, source_page, staged_actions=None, dropped=None):
     """Give every ACTION and DIALOGUE block exactly one shot, and drop repeated prose.
 
     * A spoken line stays in the FIRST shot whose action already quotes it; later shots
       that quote the same line lose that clause, so the line is delivered exactly once.
     * A line no shot quotes is appended verbatim to the LAST shot that claims its block,
       so overlapping `source_blocks` can never make two shots say the same line.
-    * A shot whose remaining action repeats an earlier shot's action is dropped, so an
-      action block is staged once instead of twice.
+    * An action sentence stays in the FIRST shot that stages it: later shots lose that
+      sentence, and a shot left with nothing new is dropped, so an action beat is staged
+      once instead of twice. `staged_actions` carries that ledger across the pages of a
+      section; `dropped`, when given, collects the shots this pass removed.
 
     Returns the kept shots in source order and the set of covered source-block IDs.
     """
-    ordered = [shot for _, shot in sorted(
-        enumerate(page_shots), key=lambda pair: (min(pair[1]["_content_ids"] or [0]), pair[0]))]
+    ordered = _order_page_shots(page_shots, source_page)
 
     covered = set()
     for block_id, block in enumerate(source_page, 1):
@@ -2724,15 +3279,15 @@ def _resolve_shot_coverage(page_shots, source_page):
                 claimants[-1]["action"] = f'{claimants[-1]["action"]} {clause}'.strip()
             covered.add(block_id)
 
-    kept, seen = [], set()
-    for shot in ordered:
-        key = _collapse(shot.get("action")).casefold()
-        if not key or key in seen:
-            covered.update(shot["_block_ids"])
-            continue
-        seen.add(key)
-        kept.append(shot)
-        covered.update(shot["_block_ids"])
+    kept, removed = _drop_repeated_shot_actions(ordered, staged_actions)
+    for shot in kept + removed:
+        # A shot with readable action text says which beat it stages; its claimed
+        # IDs only decide coverage when the action is a paraphrase the page text
+        # cannot anchor. Without this a neighbour's claimed ID both hides the
+        # soundtrack beat and leaves the claimed one to be added again.
+        covered.update(_staged_block_ids(shot, source_page))
+    if dropped is not None:
+        dropped.extend(removed)
     return kept, covered
 
 
@@ -4915,6 +5470,10 @@ class ScreenplayFormatterNode:
                   .replace("@@ASPECT@@", aspect).replace("@@MIN@@", str(MIN_H3_SHOT_SECONDS))
                   .replace("@@CHAR_DEFS@@", json.dumps(char_dict)).replace("@@LOC_DEFS@@", json.dumps(loc_dict)))
         shots = []
+        # One action sentence may be staged by one shot only. The ledger spans the
+        # section's pages and the fallback shots added below, so a later page cannot
+        # restate an action an earlier page already shows.
+        staged_actions = _ActionLedger()
         current_location = None
         for page_no, (source_page, formatted_page_lines) in enumerate(pages, 1):
             _check_processing_interrupted()
@@ -4930,7 +5489,10 @@ class ScreenplayFormatterNode:
                        "Do not make camera cuts just because there is a new dialogue line; keep a short exchange together when it plays in one setup. Make every shot differ from the shot before it in shot size or camera angle; never repeat both. "
                        "Use source_blocks to cover each ACTION and DIALOGUE block exactly; scene headings, character cues, parentheticals and transitions are context, not separate required shots. "
                        "Use around 15-30 words and 1-3 formatted lines as soft targets for action beats, never as truncation limits. "
-                       "Do not truncate, omit, or rewrite spoken dialogue.\n"
+                       "Do not truncate, omit, or rewrite spoken dialogue. "
+                       "Do not restate an action, gesture or event staged in another shot: "
+                       "each action beat belongs to exactly one shot, and `action` carries "
+                       "only this shot's new business.\n"
                        f"PAGE SOURCE BLOCKS (local ID, type, source lines, exact text):\n{source_text}")
             response = self._call_ollama_api(request, model, url, timeout=900)
             page_shots = []
@@ -4961,6 +5523,10 @@ class ScreenplayFormatterNode:
                 if not locations and current_location is not None:
                     locations = [current_location]
                 source_content = " ".join(block["text"] for block in content_blocks)
+                try:
+                    ordinal = int(obj.get("shot") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    ordinal = 0
                 page_shots.append({
                     "source_line": min(block["start_line"] for block in content_blocks),
                     "source_text": source_content,
@@ -4974,9 +5540,16 @@ class ScreenplayFormatterNode:
                     "_block_ids": block_ids,
                     "_content_ids": [block_id for block_id in block_ids
                                      if source_page[block_id - 1]["type"] in {"ACTION", "DIALOGUE"}],
+                    "_ordinal": ordinal,
                 })
 
-            page_shots, covered = _resolve_shot_coverage(page_shots, source_page)
+            dropped_actions = []
+            page_shots, covered = _resolve_shot_coverage(
+                page_shots, source_page, staged_actions, dropped_actions,
+            )
+            for dropped_shot in dropped_actions:
+                print("  ├─ [Shot Pipeline] Merged a shot whose action was already "
+                      "staged: %s" % _short_desc(dropped_shot.get("action"), 14))
 
             # Preserve every action paragraph and dialogue exchange if the model misses a block.
             for block_id, block in enumerate(source_page, 1):
@@ -4990,19 +5563,35 @@ class ScreenplayFormatterNode:
                 if any(_quotes_line(shot.get("action"), block["text"]) for shot in page_shots):
                     continue
                 text = _synthesized_dialogue(block) if block["type"] == "DIALOGUE" else block["text"]
+                # Only the part of the block no shot has staged yet: the model may
+                # have paraphrased it without claiming the block ID, and adding the
+                # whole paragraph again would stage the same action twice.
+                text = _unstaged_action(text, staged_actions)
                 if not text:
+                    covered.add(block_id)
                     continue
-                page_shots.append({
+                # Insert the missed block where it belongs in the page, not at
+                # the end: appending it would put an early beat after every
+                # shot the model did write.
+                block_position = block_id - 1
+                insert_at = len(page_shots)
+                for position, existing in enumerate(page_shots):
+                    existing_anchor = _shot_anchor_position(existing, source_page)
+                    if existing_anchor is None:
+                        existing_anchor = _claimed_position(existing, position)
+                    if existing_anchor > block_position:
+                        insert_at = position
+                        break
+                page_shots.insert(insert_at, {
                     "source_line": block["start_line"], "source_text": block["text"],
                     "characters": [], "props": [], "locations": [current_location] if current_location else [],
-                    "camera": _continuation_camera(page_shots[-1].get("camera") if page_shots else ""),
+                    "camera": _continuation_camera(page_shots[insert_at - 1].get("camera")
+                                                   if insert_at else ""),
                     "duration": MIN_SHOT_SECONDS,
                     "action": text,
                     "continuity": "FIXED: preserve the current scene state. VARIABLE: show this action beat or dialogue exchange.",
                     "_from_llm": False,
                 })
-
-            page_shots.sort(key=lambda shot: shot["source_line"])
             raw_durations = [max(MIN_H3_SHOT_SECONDS, self._shot_duration(shot)) for shot in page_shots]
             target_seconds = max(target_seconds, sum(raw_durations))
             extra = target_seconds - sum(raw_durations)
@@ -5287,6 +5876,12 @@ class ScreenplayFormatterNode:
             if not shots:
                 print("  ├─ Running rule-based heuristic shot generator...")
                 shots = self._shots_from_blocks(blocks, aspect, registry)
+                # The same one-staging rule the LLM path enforces: a screenplay
+                # paragraph staged once is not staged again by a later shot.
+                shots, repeated = _drop_repeated_shot_actions(shots)
+                if repeated:
+                    print("  ├─ Dropped %d heuristic shot(s) that only repeated an "
+                          "earlier action." % len(repeated))
             lengths = [max(MIN_H3_SHOT_SECONDS, self._shot_duration(s)) for s in shots]
         if not shots:
             return "", "", []
