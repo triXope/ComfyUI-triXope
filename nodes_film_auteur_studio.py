@@ -5250,6 +5250,10 @@ STORYBOARD_PLACE_PLATE_NAME = (
 #: frame, so the upscale, DLSS and face passes cannot shift the grade.
 STORYBOARD_TONE_LOCK = 0.6
 STORYBOARD_CHROMA_LOCK = 0.8
+#: Visible frames from the previous clip a base shot is grade-locked to.
+#: A second and a half averages out a single flicker frame while still
+#: describing the light the new shot is cutting from.
+BASE_SHOT_GRADE_LOCK_FRAMES = 39
 STORYBOARD_SHEET_SECTION_STOPS = (
     "subject_definitions", "retention_analysis", "overall_soundscape",
     "non_diegetic_music", "shot_definitions",
@@ -9376,6 +9380,70 @@ def _cross_shot_end(shot):
     return max(0.0, plan["media"] - plan["trim_out"])
 
 
+def _shots_share_lighting_run(previous, shot, scene_times, scene_breaks,
+                              hour_changes):
+    """True when two adjacent shots continue one place at one locked hour.
+
+    The base shot's first render is matched to the clip before it only
+    across a cut that stays in the same place at the same locked time of
+    day. A new place, a deliberate time jump and a new section that opens
+    at another hour all relight the film on purpose, so those shots keep
+    the grade the model gave them. A shot with no known place is not
+    elsewhere: it joins the run it sits in, exactly as the continuity and
+    cross-shot tail rules treat it.
+    """
+    if not isinstance(previous, dict) or not isinstance(shot, dict):
+        return False
+    shot_id = shot.get("id")
+    if shot_id in (hour_changes or ()) or shot_id in (scene_breaks or ()):
+        return False
+    if _shot_time_jump(shot):
+        return False
+    previous_hour = ((scene_times or {}).get(previous.get("id"))
+                     or _shot_time_of_day(previous))
+    hour = ((scene_times or {}).get(shot_id) or _shot_time_of_day(shot))
+    if previous_hour != hour:
+        return False
+    place = _shot_place_key(shot)
+    previous_place = _shot_place_key(previous)
+    if not place:
+        return True
+    return bool(previous_place) and place == previous_place
+
+
+def _base_shot_grade_reference(previous, shot, scene_times, scene_breaks,
+                               hour_changes, width=None, height=None,
+                               carried=None):
+    """The previous clip's visible tail when a shot continues its light.
+
+    Only a shot that shares the previous shot's lighting run is matched to
+    it. The reference is the previous clip's visible last frames, never its
+    whole file, and a tail already decoded for cross-shot context is reused
+    when it came from that same shot, so the clip is never decoded twice.
+    """
+    if not _shots_share_lighting_run(
+            previous, shot, scene_times, scene_breaks, hour_changes):
+        return None
+    if not (previous.get("segment")
+            and _asset_exists({"file": previous.get("segment")})):
+        return None
+    if carried is not None:
+        return carried
+    try:
+        reference = _load_video_frames(
+            {"file": previous.get("segment")}, width, height,
+            last=BASE_SHOT_GRADE_LOCK_FRAMES,
+            end_seconds=_cross_shot_end(previous),
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] shot %s grade reference unavailable: %s"
+              % (shot.get("id"), error))
+        return None
+    if reference is None or int(reference.shape[0]) < 1:
+        return None
+    return reference
+
+
 def _load_segment_tail_audio(asset, seconds):
     """The last ``seconds`` of a rendered clip's audio, as a ComfyUI AUDIO."""
     path = _asset_path({"file": (asset or {}).get("file")})
@@ -10337,6 +10405,30 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 label="shot %s" % shot.get("id"),
                 apply_upscale_mode=True,
             )
+            # The first render of a shot is an independent H3 pass, so its
+            # exposure and white balance can land away from the shot it cuts
+            # from. Match it to the previous clip's visible tail when the two
+            # are one continuous place at one locked hour; a new place or a
+            # deliberate time jump keeps the grade the model gave it.
+            previous_shot = shots[shot_position - 1] if shot_position > 0 else None
+            grade_reference = _base_shot_grade_reference(
+                previous_shot, shot, scene_times, scene_breaks, hour_changes,
+                base_w, base_h,
+                carried=(tail_frames if context_source is previous_shot else None),
+            )
+            if grade_reference is not None:
+                try:
+                    frames = _storyboard_grade_lock(frames, grade_reference)
+                except Exception as error:
+                    # A grade match is an extra stage: it must never cost the
+                    # rendered shot when it cannot run.
+                    print("[FilmAuteurStudio] shot %s grade lock skipped: %s"
+                          % (shot.get("id"), error))
+                else:
+                    print(
+                        "[FilmAuteurStudio] shot %s grade locked to shot %s's tail"
+                        % (shot.get("id"), previous_shot.get("id"))
+                    )
             asset = _save_video_asset(
                 node_id, frames, "segments", int(shot.get("index") or 1), shot.get("id"),
                 fps=fps, crf=int(settings.get("segment_crf", 16) or 16),

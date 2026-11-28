@@ -30,20 +30,18 @@ import sys
 import time
 
 try:
-    from .film_auteur_camera import (
-        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
-        FALLBACK_CAMERA as _FALLBACK_CAMERA,
-        camera_angle as _camera_angle,
-        reframe_camera_angle as _reframe_camera_angle,
-    )
+    from . import film_auteur_camera as _film_auteur_camera
 except ImportError:                 # loaded outside the package (tests, standalone tools)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from film_auteur_camera import (
-        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
-        FALLBACK_CAMERA as _FALLBACK_CAMERA,
-        camera_angle as _camera_angle,
-        reframe_camera_angle as _reframe_camera_angle,
-    )
+    import film_auteur_camera as _film_auteur_camera
+
+_CAMERA_ANGLE_ALTERNATES = _film_auteur_camera.CAMERA_ANGLE_ALTERNATES
+_camera_angle = _film_auteur_camera.camera_angle
+_reframe_camera_angle = _film_auteur_camera.reframe_camera_angle
+# A pack updated one file at a time can leave an older film_auteur_camera.py beside this
+# module. Reading the fallback this way keeps every node importable; copying the current
+# camera module in restores the shared constant.
+_FALLBACK_CAMERA = getattr(_film_auteur_camera, "FALLBACK_CAMERA", "a wide shot")
 
 FPS_VALUES = [8, 12, 16, 24, 25, 30, 48, 50, 60]
 
@@ -350,6 +348,75 @@ def split_shot_camera(text):
         action = f"{heading}. {action}" if action else f"{heading}."
     return camera, action
 
+#: The hour a scene heading ends with. CONTINUOUS and a bare LATER are
+#: scene-order words, not a locked hour, so they are not read as one here.
+_SCENE_HOUR_SUFFIX = re.compile(
+    r"[-\u2013\u2014]\s*(DAY|NIGHT|DAWN|DUSK|MORNING|AFTERNOON|EVENING|"
+    r"MIDNIGHT|MAGIC HOUR)\s*$",
+    re.IGNORECASE,
+)
+_TIME_WORD = r"(?:MORNING|AFTERNOON|EVENING|NIGHT|DAY|DAWN|DUSK)"
+_TIME_JUMP_PHRASE = (
+    r"(?:(?:THE\s+)?(?:NEXT|FOLLOWING)\s+%s"
+    r"|(?:A\s+)?(?:MOMENTS?\s+)?LATER(?:\s+THAT\s+(?:SAME\s+)?%s)?)"
+    % (_TIME_WORD, _TIME_WORD)
+)
+#: A deliberate clock jump is part of the time, never the place.
+_SCENE_TIME_JUMP_SUFFIX = re.compile(
+    r"[-\u2013\u2014]\s*(?P<jump>%s)\s*$" % _TIME_JUMP_PHRASE,
+    re.IGNORECASE,
+)
+#: The time (or jump) a heading ends with. A place is the heading without it.
+_SCENE_TIME_SUFFIX = re.compile(
+    r"\s*[-\u2013\u2014]\s*(?:%s|CONTINUOUS|LATER|MORNING|AFTERNOON|EVENING|"
+    r"NIGHT|DAY|DAWN|DUSK|MIDNIGHT|MAGIC HOUR)\s*$"
+    % _TIME_JUMP_PHRASE,
+    re.IGNORECASE,
+)
+
+
+def _scene_heading(shot):
+    """The scene heading a shot opens with, from its own field or its line."""
+    if not isinstance(shot, dict):
+        return ""
+    for field in ("heading", "action", "description", "prompt"):
+        heading, _rest = split_scene_heading(str(shot.get(field) or ""))
+        if heading:
+            return heading
+    return ""
+
+
+def _scene_hour(shot):
+    """The hour a shot's heading names, or "" for no named hour."""
+    heading = _scene_heading(shot)
+    found = _SCENE_HOUR_SUFFIX.search(heading)
+    if found is not None:
+        return found.group(1).upper()
+    jumped = _SCENE_TIME_JUMP_SUFFIX.search(heading)
+    if jumped is not None:
+        words = jumped.group("jump").upper().split()
+        for word in ("MORNING", "AFTERNOON", "EVENING", "NIGHT", "DAY",
+                     "DAWN", "DUSK"):
+            if word in words:
+                return word
+    return ""
+
+
+def _scene_time_jump(shot):
+    """True when the shot's heading deliberately moves the clock."""
+    return _SCENE_TIME_JUMP_SUFFIX.search(_scene_heading(shot)) is not None
+
+
+def _scene_place(shot):
+    """A shot's set, with its time or jump suffix removed and case folded."""
+    place = _scene_heading(shot)
+    while place:
+        stripped = _SCENE_TIME_SUFFIX.sub("", place).strip()
+        if stripped == place:
+            break
+        place = stripped
+    return " ".join(place.upper().split())
+
 
 # ---------------------------------------------------- camera angles across a cut
 # The angle language lives in film_auteur_camera, the one table the plan, the
@@ -361,43 +428,83 @@ def split_shot_camera(text):
 # moves to another angle on the same side of the action line, so the camera
 # stands somewhere else and screen direction never mirrors.
 def vary_shot_camera_angles(shots):
-    """Keep two neighbouring shots in one scene from sharing a camera angle.
+    """Keep neighbouring shots in one lighting run from sharing a camera angle.
 
-    A cut that keeps the camera's angle keeps the camera's position: the
-    second frame lands where the first one stood, so the cut reads as a jump
-    cut, however far the framing was pushed in or pulled back. Within one
-    scene, a shot that repeats its neighbour's angle moves to another angle
-    on the same side of the action line, so the camera stands somewhere else
-    and screen direction never mirrors. The rewrite happens in place, before
-    the timeline, the storyboards and the shot prompts read the shot, so all
-    three describe the same camera. Returns the same shot list.
+    A cut that keeps the camera's angle keeps the camera's position: the second
+    frame lands where the first one stood, so the cut reads as a jump cut,
+    however far the framing was pushed in or pulled back. The run is the place
+    and the locked time of day, not the prompt section: a scene split across
+    ``|`` sections whose first shots stay in the same place at the same locked
+    hour is one continuous run, so its sections do not each open on the same
+    wide setup. A new place, a named hour that differs, and a deliberate clock
+    jump each start a new run. Within a section the rule is unchanged.
+
+    A shot that repeats its neighbour's angle moves to another angle on the
+    same side of the action line, so the camera stands somewhere else and
+    screen direction never mirrors. The rewrite happens in place, before the
+    timeline, the storyboards and the shot prompts read the shot, so all three
+    describe the same camera. Returns the same shot list.
     """
-    runs, last = [], object()
+    run_started = False
+    previous_section = object()
+    place = ""
+    locked = ""
+    previous_angle = None
+    turn = 0
     for shot in shots or []:
         if not isinstance(shot, dict):
             continue
         section = shot.get("section")
-        if not runs or section != last:
-            runs.append([])
-            last = section
-        runs[-1].append(shot)
-    for run in runs:
-        previous, turn = None, 0
-        for shot in run:
-            camera = " ".join(str(shot.get("camera") or "").split())
-            if not camera:
-                # A shot that writes no camera has no framing to repeat.
-                previous = None
-                continue
-            angle, match = _camera_angle(camera)
-            if previous is not None and angle == previous:
-                choices = _CAMERA_ANGLE_ALTERNATES.get(angle) or ("eye-level",)
-                shot["camera"] = _reframe_camera_angle(
-                    camera, match, choices[turn % len(choices)],
-                )
-                turn += 1
-                angle = _camera_angle(shot["camera"])[0]
-            previous = angle
+        boundary = run_started and section != previous_section
+        shot_place = _scene_place(shot)
+        own_hour = _scene_hour(shot)
+        jumped = _scene_time_jump(shot)
+        # The hour this shot plays at if it continues the current place run.
+        # A named hour at the head of a new section is the writer's new scene,
+        # so it is not inherited from the previous section's lock.
+        if shot_place:
+            if jumped or (boundary and own_hour):
+                shot_locked = own_hour
+            elif shot_place == place:
+                shot_locked = locked or own_hour
+            else:
+                shot_locked = own_hour
+        else:
+            shot_locked = own_hour if jumped else (locked or own_hour)
+        new_run = not run_started
+        if boundary and not new_run:
+            if (not shot_place or not place or shot_place != place
+                    or jumped or shot_locked != locked):
+                new_run = True
+        if new_run:
+            previous_angle, turn = None, 0
+            # An unknown place starts a blank run: it cannot claim the set
+            # around it, so the next known place still starts its own run.
+            place = shot_place
+            locked = own_hour
+            run_started = True
+        elif shot_place:
+            if shot_place != place or jumped:
+                place, locked = shot_place, own_hour
+            elif not locked:
+                locked = own_hour
+        elif jumped:
+            locked = own_hour
+        previous_section = section
+        camera = " ".join(str(shot.get("camera") or "").split())
+        if not camera:
+            # A shot that writes no camera has no framing to repeat.
+            previous_angle = None
+            continue
+        angle, match = _camera_angle(camera)
+        if previous_angle is not None and angle == previous_angle:
+            choices = _CAMERA_ANGLE_ALTERNATES.get(angle) or ("eye-level",)
+            shot["camera"] = _reframe_camera_angle(
+                camera, match, choices[turn % len(choices)],
+            )
+            turn += 1
+            angle = _camera_angle(shot["camera"])[0]
+        previous_angle = angle
     return shots
 
 
@@ -425,7 +532,7 @@ def split_spatial_states(action):
 
 
 def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
-               total_seconds=None):
+               total_seconds=None, warnings=None):
     """Placeholders for every shot the prompt describes.
 
     The rules mirror the H3FilmEngine planner for the common cases: a prompt split
@@ -437,6 +544,11 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
     the planned shots. Story-beat parsing stays in the sampler; placeholders only
     need shot count and length, so a missing or partial beat sheet still produces
     a usable timeline.
+
+    ``warnings`` is an optional list. A section that asks for more shots than
+    it has ``[Shot N]`` lines is planned with only the rows that have their
+    own line, and the mismatch is appended there instead of every extra row
+    rendering the whole section again.
     """
     sections = split_sections(prompt)
     lengths = shot_length_values(shot_lengths)
@@ -456,19 +568,44 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
             total = None
     planned_sections = []
     total_count = 0
-    for section in sections:
+    for section_number, section in enumerate(sections, 1):
         headers = sorted({int(number) for number in _SHOT_HEADER.findall(section)})
         # The headers are the shots, whatever numbers they carry: a section
         # split out of a longer film keeps the film's numbering, and reading
         # the gaps as shots would plan empty rows that render the whole
         # section once more, camera line and all.
+        texts = dict(shot_lines(section))
+        line_count = len(texts)
         count = len(headers)
+        reasons = []
         if not headers:
             count = 1
             if len(sections) == 1:
-                count = max(count, beat_count)
-                if lengths:
-                    count = max(count, len(lengths))
+                if beat_count > count:
+                    count = beat_count
+                    reasons.append("story beats")
+                if lengths and len(lengths) > count:
+                    count = len(lengths)
+                    reasons.append("shot lengths")
+        if count > 1 and count > line_count:
+            # A row with no line of its own would render the whole section
+            # again. Keep only the rows that have their own line and report
+            # the mismatch; never plan a duplicate of the section.
+            requested = count
+            count = max(1, line_count)
+            if warnings is not None:
+                source = " and ".join(reasons) or "the shot list"
+                if line_count:
+                    lines = "%d [Shot N] line%s" % (
+                        line_count, "" if line_count == 1 else "s",
+                    )
+                else:
+                    lines = "no [Shot N] lines"
+                warnings.append(
+                    "section %d asks for %d shots from %s but has %s; "
+                    "planning %d so no row repeats the whole section"
+                    % (section_number, requested, source, lines, count)
+                )
         planned_sections.append((section, count))
         total_count += count
     per_shot_total = (total / total_count) if total is not None and total_count else None
