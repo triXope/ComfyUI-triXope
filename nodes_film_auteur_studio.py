@@ -4671,7 +4671,8 @@ def _polish_reference_image(images, positive, model, vae, settings):
 
 
 def _polish_storyboard_image(images, positive, model, vae, settings,
-                             reference_face=None, clip=None, prompt=""):
+                             reference_face=None, clip=None, prompt="",
+                             shot_id=""):
     """A storyboard's polish: DLSS5 at 1x, then the face detailer.
 
     The storyboard is already generated at its full 10752x4608 size, so there
@@ -4685,7 +4686,8 @@ def _polish_storyboard_image(images, positive, model, vae, settings,
     which the storyboard's own prompt builds: a storyboard is its own render,
     not a crop of another frame. The result is grade-locked back to the
     7392x3168 frame the passes started from, so DLSS and the face detailer
-    cannot shift its grade.
+    cannot shift its grade. ``shot_id`` only names the shot in the lock-back's
+    log line.
     """
     images = _storyboard_final_frame(images)
     if positive is None:
@@ -4719,7 +4721,38 @@ def _polish_storyboard_image(images, positive, model, vae, settings,
     polished = _storyboard_final_frame(polished)
     # The frame the passes start from is the grade this keyframe has to keep:
     # every pass above redrew it, so the result is locked back to it.
-    return _storyboard_grade_lock(polished, images)
+    grade_report = {}
+    locked = _storyboard_grade_lock(
+        polished, images, tone=GRADE_LOCK_FULL, chroma=GRADE_LOCK_FULL,
+        report=grade_report,
+    )
+    # The same report the shot and extension locks print, written where this
+    # lock-back actually runs, so keyframe drift can be read as a lock that did
+    # not run or one that under-corrected.
+    subject = ("shot %s " % shot_id) if shot_id else ""
+    if grade_report.get("ran"):
+        print(
+            "[FilmAuteurStudio] %skeyframe grade lock: locked the polished "
+            "storyboard back to its pre-polish frame; tone=%.2f chroma=%.2f; "
+            "gain %s; offset %s"
+            % (
+                subject,
+                float(grade_report.get("tone", GRADE_LOCK_FULL)),
+                float(grade_report.get("chroma", GRADE_LOCK_FULL)),
+                _grade_lock_channels(grade_report.get("gains")),
+                _grade_lock_channels(grade_report.get("offsets"), signed=True),
+            )
+        )
+    else:
+        print(
+            "[FilmAuteurStudio] %skeyframe grade lock: skipped (%s)"
+            % (
+                subject,
+                grade_report.get("reason")
+                or "the polished frame could not be measured",
+            )
+        )
+    return locked
 
 
 def _storyboard_panel_conditioning(clip, vae, prompt):
@@ -5242,14 +5275,20 @@ STORYBOARD_PLACE_PLATE_NAME = (
     "the place from an earlier storyboard in this location, with its people "
     "cropped away"
 )
-#: A panel is grade-locked to the panel before it, with the same two locks
-#: the shot pipeline applies after DLSS: the predecessor's low-frequency
-#: tone and colour are matched onto the new panel, so grade, key light and
-#: wardrobe palette carry from cell to cell without a single pixel of its
-#: people. A polished panel is then locked back to its own pre-upscale
-#: frame, so the upscale, DLSS and face passes cannot shift the grade.
+#: A panel is grade-locked to the panel before it with the same whole-frame
+#: tone and chroma match the shot pipeline applies after DLSS: one gain and
+#: one offset per channel, so grade, key light and wardrobe palette carry
+#: from cell to cell without a single pixel of its people. The storyboard
+#: weights are a look carry, not a hard lock: neighbouring cells frame
+#: different subjects, so part of each panel's own grade is kept.
 STORYBOARD_TONE_LOCK = 0.6
 STORYBOARD_CHROMA_LOCK = 0.8
+#: A lock with no second composition to protect -- the same frame after a
+#: redraw, or a take continuing from its own edge -- is applied whole. A cut
+#: between differently framed shots keeps the softer storyboard weights: a
+#: whole-frame mean match across a cut can flatten the new framing onto the
+#: composition of the shot before it.
+GRADE_LOCK_FULL = 1.0
 #: Visible frames from the previous clip a base shot is grade-locked to.
 #: A second and a half averages out a single flicker frame while still
 #: describing the light the new shot is cutting from.
@@ -7022,7 +7061,7 @@ def _storyboard_grade_levels(frames):
 
 
 def _storyboard_grade_lock(panel, reference, tone=STORYBOARD_TONE_LOCK,
-                           chroma=STORYBOARD_CHROMA_LOCK):
+                           chroma=STORYBOARD_CHROMA_LOCK, report=None):
     """Match one panel's grade to the panel before it, globally.
 
     Exposure, white balance and colour are matched as one gain and one offset
@@ -7036,8 +7075,17 @@ def _storyboard_grade_lock(panel, reference, tone=STORYBOARD_TONE_LOCK,
     The spread ratio carries saturation and colour cast, the mean difference
     carries exposure and white balance, and neither can move a pixel sideways.
     A panel with no predecessor is returned as it is.
+
+    ``report``, when given, is a dict this fills with what the lock did --
+    ``ran``, ``reason``, ``gains``, ``offsets``, ``tone``, ``chroma``, and the
+    measured per-channel ``before``, ``after`` and ``reference`` frame means --
+    so the per-shot log can say whether the lock ran, how far it moved each
+    channel, and what residual it left against the tail it matched.
     """
     if panel is None or reference is None:
+        if report is not None:
+            report["ran"] = False
+            report["reason"] = "no frame or no reference"
         return panel
     frame = panel[..., :3]
     if (
@@ -7050,6 +7098,9 @@ def _storyboard_grade_lock(panel, reference, tone=STORYBOARD_TONE_LOCK,
     panel_mean, panel_spread = _storyboard_grade_levels(frame)
     ref_mean, ref_spread = _storyboard_grade_levels(reference)
     if not panel_mean or not ref_mean:
+        if report is not None:
+            report["ran"] = False
+            report["reason"] = "no measurable frame levels"
         return panel
     gains = []
     offsets = []
@@ -7058,6 +7109,17 @@ def _storyboard_grade_lock(panel, reference, tone=STORYBOARD_TONE_LOCK,
         ratio = min(2.0, max(0.5, ratio))
         gains.append(1.0 + (ratio - 1.0) * float(chroma))
         offsets.append((ref_mean[index] - level) * float(tone))
+    if report is not None:
+        report["ran"] = True
+        report["reason"] = ""
+        report["gains"] = list(gains)
+        report["offsets"] = list(offsets)
+        report["tone"] = float(tone)
+        report["chroma"] = float(chroma)
+        report["before"] = list(panel_mean)
+        # The reference as the match measured it (after any resize to the
+        # panel), so the log can show what the lock was pulling toward.
+        report["reference"] = list(ref_mean)
     import torch
 
     def levels(values):
@@ -7070,6 +7132,12 @@ def _storyboard_grade_lock(panel, reference, tone=STORYBOARD_TONE_LOCK,
     locked = locked.clamp(0.0, 1.0)
     if int(panel.shape[-1]) > 3:
         locked = torch.cat([locked, panel[..., 3:]], dim=-1)
+    if report is not None:
+        # Measured on the frame that is actually returned, clamping included:
+        # the gap between this mean and the reference's is the residual a soft
+        # pull leaves behind.
+        after_mean, _after_spread = _storyboard_grade_levels(locked[..., :3])
+        report["after"] = after_mean
     return locked
 
 
@@ -7326,18 +7394,24 @@ def _storyboard_duplicate_panel(cells, panel_texts, values, settings):
 
 
 def _plan_shots(prompt, shot_lengths=None, length_seconds=5.0,
-                story_beats="", total_seconds=None):
+                story_beats="", total_seconds=None, warnings=None):
     """Plan the timeline's shots, then settle their cameras for the cut.
 
     The writer gives each shot its own camera, so two neighbours in one scene
     can land on one camera position and render as a jump cut. The backstop
     runs here, before the timeline, the storyboards and the shot prompts read
     the plan, so the editor shows the camera each shot really renders from.
+    A section that asks for more shots than it has shot lines is capped and
+    reported here instead of rendering the same section on every extra row.
     """
+    messages = warnings if warnings is not None else []
     shots = plan_shots(
         prompt, shot_lengths, length_seconds,
         story_beats=story_beats, total_seconds=total_seconds,
+        warnings=messages,
     )
+    for message in messages:
+        print("[FilmAuteurStudio] plan: %s" % message)
     return vary_shot_camera_angles(shots)
 
 
@@ -9381,7 +9455,7 @@ def _cross_shot_end(shot):
 
 
 def _shots_share_lighting_run(previous, shot, scene_times, scene_breaks,
-                              hour_changes):
+                              hour_changes, report=None):
     """True when two adjacent shots continue one place at one locked hour.
 
     The base shot's first render is matched to the clip before it only
@@ -9391,42 +9465,78 @@ def _shots_share_lighting_run(previous, shot, scene_times, scene_breaks,
     the grade the model gave them. A shot with no known place is not
     elsewhere: it joins the run it sits in, exactly as the continuity and
     cross-shot tail rules treat it.
+
+    ``report``, when given, receives the ``reason`` a shot has no run to
+    share, for the per-shot grade-lock log.
     """
+
+    def skip(reason):
+        if report is not None:
+            report["reason"] = reason
+        return False
+
     if not isinstance(previous, dict) or not isinstance(shot, dict):
-        return False
+        return skip("no previous shot")
     shot_id = shot.get("id")
-    if shot_id in (hour_changes or ()) or shot_id in (scene_breaks or ()):
-        return False
+    if shot_id in (scene_breaks or ()):
+        return skip("scene break")
+    if shot_id in (hour_changes or ()):
+        return skip("hour changed")
     if _shot_time_jump(shot):
-        return False
+        return skip("time jump")
     previous_hour = ((scene_times or {}).get(previous.get("id"))
                      or _shot_time_of_day(previous))
     hour = ((scene_times or {}).get(shot_id) or _shot_time_of_day(shot))
     if previous_hour != hour:
-        return False
+        return skip("hour differs from the previous shot")
     place = _shot_place_key(shot)
     previous_place = _shot_place_key(previous)
     if not place:
         return True
-    return bool(previous_place) and place == previous_place
+    if not previous_place or place != previous_place:
+        return skip("new place")
+    return True
+
+
+def _grade_lock_channels(values, signed=False):
+    """R/G/B channel numbers for the per-shot grade-lock log."""
+    text = []
+    for name, value in zip(("R", "G", "B"), values or ()):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        text.append(
+            "%s=%+.4f" % (name, number)
+            if signed else "%s=%.4f" % (name, number)
+        )
+    return " ".join(text) if text else "none"
 
 
 def _base_shot_grade_reference(previous, shot, scene_times, scene_breaks,
                                hour_changes, width=None, height=None,
-                               carried=None):
+                               carried=None, report=None):
     """The previous clip's visible tail when a shot continues its light.
 
     Only a shot that shares the previous shot's lighting run is matched to
     it. The reference is the previous clip's visible last frames, never its
     whole file, and a tail already decoded for cross-shot context is reused
     when it came from that same shot, so the clip is never decoded twice.
+
+    ``report``, when given, receives the shot this reference belongs to and
+    the reason there is none, for the per-shot grade-lock log.
     """
     if not _shots_share_lighting_run(
-            previous, shot, scene_times, scene_breaks, hour_changes):
+            previous, shot, scene_times, scene_breaks, hour_changes,
+            report=report):
         return None
     if not (previous.get("segment")
             and _asset_exists({"file": previous.get("segment")})):
+        if report is not None:
+            report["reason"] = "the previous clip has no rendered segment"
         return None
+    if report is not None:
+        report["matched"] = previous.get("id")
     if carried is not None:
         return carried
     try:
@@ -9436,10 +9546,14 @@ def _base_shot_grade_reference(previous, shot, scene_times, scene_breaks,
             end_seconds=_cross_shot_end(previous),
         )
     except Exception as error:
+        if report is not None:
+            report["reason"] = "grade reference unavailable: %s" % error
         print("[FilmAuteurStudio] shot %s grade reference unavailable: %s"
               % (shot.get("id"), error))
         return None
     if reference is None or int(reference.shape[0]) < 1:
+        if report is not None:
+            report["reason"] = "the previous clip's tail is empty"
         return None
     return reference
 
@@ -9613,8 +9727,37 @@ def _extend_shot_media(*, node_id, shot, side, seconds, prompt, mode, refs, ref_
     # frame, so the extension cannot flicker and none of the guide's picture is
     # reused. This runs after Color FX/DLSS/face, which could otherwise shift
     # the grade back, and before the splice.
+    grade_report = {}
     if cross_shot_video_reference is not None:
-        frames = _storyboard_grade_lock(frames, cross_shot_video_reference)
+        frames = _storyboard_grade_lock(
+            frames, cross_shot_video_reference,
+            tone=GRADE_LOCK_FULL, chroma=GRADE_LOCK_FULL,
+            report=grade_report,
+        )
+    # The lock is logged where it ran, with what it applied. Announcing it
+    # before this point claimed a match for an extension that was still waiting
+    # on the clip before it, or that was cancelled before it ran.
+    if grade_report.get("ran"):
+        print(
+            "[FilmAuteurStudio] shot %s grade lock: matched the clip's edge "
+            "for the %s extension; tone=%.2f chroma=%.2f; gain %s; offset %s"
+            % (
+                shot.get("id"), side,
+                float(grade_report.get("tone", GRADE_LOCK_FULL)),
+                float(grade_report.get("chroma", GRADE_LOCK_FULL)),
+                _grade_lock_channels(grade_report.get("gains")),
+                _grade_lock_channels(grade_report.get("offsets"), signed=True),
+            )
+        )
+    else:
+        print(
+            "[FilmAuteurStudio] shot %s grade lock: skipped (%s extension: %s)"
+            % (
+                shot.get("id"), side,
+                grade_report.get("reason")
+                or "no edge window to match the new seconds against",
+            )
+        )
     new_frames = _frame_array(frames)
     # Every frame of the clip, never the location reference's every-sixth
     # sampling: this copy is spliced back into the finished segment.
@@ -10125,6 +10268,15 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # clip keeps the material it has and records the exact text it
             # would be fed, so More has the real prompt without a re-render.
             shot["conditioning_prompt"] = digest_prompt
+            if not owed:
+                # The clip keeps the grade baked into it. An owed edge claims
+                # nothing here: the extension pass logs the edge lock itself,
+                # once it has actually run (it may still be waiting on the clip
+                # before it, or be cancelled).
+                print(
+                    "[FilmAuteurStudio] shot %s grade lock: not applied "
+                    "(clip reused; its saved grade is kept)" % shot.get("id")
+                )
             if owed:
                 # The shot is finished; only the seconds its edges gained are
                 # new. Continue from the frame on that edge with the shot's own
@@ -10409,26 +10561,79 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # exposure and white balance can land away from the shot it cuts
             # from. Match it to the previous clip's visible tail when the two
             # are one continuous place at one locked hour; a new place or a
-            # deliberate time jump keeps the grade the model gave it.
+            # deliberate time jump keeps the grade the model gave it. The
+            # match stays at the softer storyboard weight on purpose: the
+            # tail is a differently framed view of the scene, so a whole-frame
+            # mean match at full strength would pull this shot's composition
+            # onto the last one's instead of only carrying its light.
             previous_shot = shots[shot_position - 1] if shot_position > 0 else None
+            grade_report = {}
             grade_reference = _base_shot_grade_reference(
                 previous_shot, shot, scene_times, scene_breaks, hour_changes,
                 base_w, base_h,
                 carried=(tail_frames if context_source is previous_shot else None),
+                report=grade_report,
             )
             if grade_reference is not None:
                 try:
-                    frames = _storyboard_grade_lock(frames, grade_reference)
+                    frames = _storyboard_grade_lock(
+                        frames, grade_reference,
+                        tone=STORYBOARD_TONE_LOCK,
+                        chroma=STORYBOARD_CHROMA_LOCK,
+                        report=grade_report,
+                    )
                 except Exception as error:
                     # A grade match is an extra stage: it must never cost the
                     # rendered shot when it cannot run.
-                    print("[FilmAuteurStudio] shot %s grade lock skipped: %s"
-                          % (shot.get("id"), error))
-                else:
                     print(
-                        "[FilmAuteurStudio] shot %s grade locked to shot %s's tail"
-                        % (shot.get("id"), previous_shot.get("id"))
+                        "[FilmAuteurStudio] shot %s grade lock: skipped, matching "
+                        "shot %s failed: %s"
+                        % (
+                            shot.get("id"),
+                            grade_report.get("matched")
+                            or (previous_shot or {}).get("id"),
+                            error,
+                        )
                     )
+                else:
+                    if grade_report.get("ran"):
+                        print(
+                            "[FilmAuteurStudio] shot %s grade lock: matched shot "
+                            "%s's tail; tone=%.2f chroma=%.2f; gain %s; offset %s; "
+                            "mean before %s; after %s; reference %s"
+                            % (
+                                shot.get("id"),
+                                grade_report.get("matched")
+                                or (previous_shot or {}).get("id"),
+                                float(grade_report.get("tone", GRADE_LOCK_FULL)),
+                                float(grade_report.get("chroma", GRADE_LOCK_FULL)),
+                                _grade_lock_channels(grade_report.get("gains")),
+                                _grade_lock_channels(
+                                    grade_report.get("offsets"), signed=True,
+                                ),
+                                _grade_lock_channels(grade_report.get("before")),
+                                _grade_lock_channels(grade_report.get("after")),
+                                _grade_lock_channels(
+                                    grade_report.get("reference")),
+                            )
+                        )
+                    else:
+                        print(
+                            "[FilmAuteurStudio] shot %s grade lock: skipped (%s)"
+                            % (
+                                shot.get("id"),
+                                grade_report.get("reason")
+                                or "no measurable grade",
+                            )
+                        )
+            else:
+                print(
+                    "[FilmAuteurStudio] shot %s grade lock: skipped (%s)"
+                    % (
+                        shot.get("id"),
+                        grade_report.get("reason") or "no reference",
+                    )
+                )
             asset = _save_video_asset(
                 node_id, frames, "segments", int(shot.get("index") or 1), shot.get("id"),
                 fps=fps, crf=int(settings.get("segment_crf", 16) or 16),
@@ -12496,14 +12701,63 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                     )
                     plate_image = None
                     source = previous_ref
+                    source_shot = previous_asset
                     if cell == 0 and isinstance(chain_asset, dict):
                         source = _storyboard_grade_reference(chain_asset)
+                        source_shot = chain_asset
                     frame = _storyboard_final_frame(tile)
                     tile = None
-                    frame = _storyboard_grade_lock(frame, source)
+                    # The chain's report is printed here, where the panel is
+                    # locked: matched or skipped, with the weights and the
+                    # per-channel move, so a drifting keyframe can be read
+                    # without a debugger.
+                    storyboard_grade = {}
+                    frame = _storyboard_grade_lock(
+                        frame, source, report=storyboard_grade,
+                    )
+                    if storyboard_grade.get("ran"):
+                        matched_id = (source_shot or {}).get("shot_id")
+                        print(
+                            "[FilmAuteurStudio] shot %s storyboard grade lock: "
+                            "matched %s; tone=%.2f chroma=%.2f; gain %s; offset %s"
+                            % (
+                                shot.get("id"),
+                                ("shot %s's storyboard" % matched_id
+                                 if matched_id else "the storyboard before it"),
+                                float(storyboard_grade.get(
+                                    "tone", STORYBOARD_TONE_LOCK)),
+                                float(storyboard_grade.get(
+                                    "chroma", STORYBOARD_CHROMA_LOCK)),
+                                _grade_lock_channels(
+                                    storyboard_grade.get("gains")),
+                                _grade_lock_channels(
+                                    storyboard_grade.get("offsets"), signed=True),
+                            )
+                        )
+                    else:
+                        if source is not None:
+                            reason = (storyboard_grade.get("reason")
+                                      or "the frame could not be measured")
+                        elif previous_asset is None:
+                            reason = "no previous storyboard"
+                        else:
+                            # The previous storyboard exists but its pixels
+                            # never reached the lock: an unreadable reuse or a
+                            # supplied still. The line must not say there was
+                            # nothing to match.
+                            previous_id = (source_shot or {}).get("shot_id")
+                            reason = (
+                                "shot %s's storyboard could not be read"
+                                % previous_id if previous_id
+                                else "the previous storyboard could not be read"
+                            )
+                        print(
+                            "[FilmAuteurStudio] shot %s storyboard grade lock: "
+                            "skipped (%s)" % (shot.get("id"), reason)
+                        )
                     polished = _polish_storyboard_image(
                         frame, None, image_model, image_vae, settings,
-                        clip=clip, prompt=prompt,
+                        clip=clip, prompt=prompt, shot_id=shot["id"],
                     )
                     frame = None
                     asset = _save_image_asset(
