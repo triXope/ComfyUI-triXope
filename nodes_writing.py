@@ -25,7 +25,12 @@ try:
     from .film_auteur_camera import (
         CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
         CAMERA_ANGLE_TAIL as _CAMERA_ANGLE_TAIL,
+        CAMERA_SIZES as _CAMERA_SIZES,
+        CAMERA_SIZE_PATTERNS as _CAMERA_SIZE_PATTERNS,
+        CAMERA_SIZE_TEXT as _CAMERA_SIZE_TEXT,
         camera_angle as _camera_angle,
+        camera_size as _camera_size,
+        camera_step as _camera_step,
         reframe_camera,
     )
 except ImportError:                 # loaded outside the package (tests, standalone tools)
@@ -33,7 +38,12 @@ except ImportError:                 # loaded outside the package (tests, standal
     from film_auteur_camera import (
         CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
         CAMERA_ANGLE_TAIL as _CAMERA_ANGLE_TAIL,
+        CAMERA_SIZES as _CAMERA_SIZES,
+        CAMERA_SIZE_PATTERNS as _CAMERA_SIZE_PATTERNS,
+        CAMERA_SIZE_TEXT as _CAMERA_SIZE_TEXT,
         camera_angle as _camera_angle,
+        camera_size as _camera_size,
+        camera_step as _camera_step,
         reframe_camera,
     )
 
@@ -3353,23 +3363,9 @@ def _assemble_reference_prompt(sections, registry, allowed_kinds, trigger_words=
 # definitions, so identical camera text renders nearly identical frames. The breakdown model
 # writes each `camera` field on its own, so nothing stops it from repeating a setup;
 # _vary_camera() is the deterministic backstop that runs before the shot list is assembled.
-_CAMERA_SIZES = ("extreme wide", "wide", "full", "medium wide", "medium",
-                 "medium close", "close", "extreme close")
-_CAMERA_SIZE_PATTERNS = (
-    ("extreme wide", r"extreme[\s-]+wide(?:[\s-]+shot)?|\bE\.?W\.?S\.?\b|aerial\s+(?:shot|view)"),
-    ("extreme close", r"extreme[\s-]+close(?:[\s-]*up)?|\bE\.?C\.?U\.?\b|macro\s+shot"),
-    ("medium close", r"medium[\s-]+close(?:[\s-]*up)?|\bM\.?C\.?U\.?\b"),
-    ("medium wide", r"medium[\s-]+wide(?:[\s-]+shot)?"),
-    ("close", r"close(?:[\s-]*up)?|\bC\.?U\.?\b|tight\s+(?:shot|framing|on)\b|insert\s+shot|detail\s+shot"),
-    ("full", r"full[\s-]+(?:body\s+)?shot|cowboy\s+shot"),
-    ("wide", r"(?:wide|long|establishing)[\s-]+(?:angle\s+)?shot|\bwide\b"),
-    ("medium", r"medium[\s-]+(?:shot|two[\s-]?shot)|\bmid[\s-]+shot\b|\bmedium\b"),
-)
-_CAMERA_SIZE_TEXT = {
-    "extreme wide": "extreme wide shot", "wide": "wide shot", "full": "full shot",
-    "medium wide": "medium wide shot", "medium": "medium shot",
-    "medium close": "medium close-up", "close": "close-up", "extreme close": "extreme close-up",
-}
+#: The size ladder and its parser live in film_auteur_camera, the one table the
+#: plan, the writer and the client read; _camera_fits_action below is the
+#: writer's own rule for when a size may move.
 #: After this many shots that never changed their angle, the next shot crosses to the other side
 #: of the action line. A scene that only steps its size keeps reading from one axis, which is what
 #: lets a keyframe fall back on the location picture's composition; a reverse angle gives the
@@ -3385,15 +3381,6 @@ _CAMERA_WIDE_WORDS = re.compile(
     r"buildings?|arena|stadium|stage|walkway|platform|bridges?|squares?|marketplace)\b")
 
 
-def _camera_size(camera):
-    """(canonical shot size, match) for a camera phrase; medium when it names no size."""
-    for name, pattern in _CAMERA_SIZE_PATTERNS:
-        found = re.search(pattern, camera, re.IGNORECASE)
-        if found:
-            return name, found
-    return "medium", None
-
-
 def _camera_fits_action(shot, size):
     """False when the shot's own action text rules this framing out."""
     action = str(shot.get("action") or shot.get("desc") or "").lower()
@@ -3405,14 +3392,6 @@ def _camera_fits_action(shot, size):
     if index <= _CAMERA_SIZES.index("full") and tight and not wide:
         return False
     return True
-
-
-def _camera_step(size, direction):
-    """Next rung on the size ladder, reversing direction at either end."""
-    index = _CAMERA_SIZES.index(size) + direction
-    if 0 <= index < len(_CAMERA_SIZES):
-        return _CAMERA_SIZES[index], direction
-    return _CAMERA_SIZES[_CAMERA_SIZES.index(size) - direction], -direction
 
 
 def _reframe_camera(camera, size_match, angle_match, new_size, new_angle):

@@ -36,12 +36,38 @@ except ImportError:                 # loaded outside the package (tests, standal
     import film_auteur_camera as _film_auteur_camera
 
 _CAMERA_ANGLE_ALTERNATES = _film_auteur_camera.CAMERA_ANGLE_ALTERNATES
+_CAMERA_SIZES = getattr(
+    _film_auteur_camera, "CAMERA_SIZES",
+    ("extreme wide", "wide", "full", "medium wide", "medium",
+     "medium close", "close", "extreme close"),
+)
+_CAMERA_SIZE_TEXT = getattr(_film_auteur_camera, "CAMERA_SIZE_TEXT", {})
 _camera_angle = _film_auteur_camera.camera_angle
+_camera_size = getattr(
+    _film_auteur_camera, "camera_size", lambda camera: ("medium", None),
+)
+_camera_step = getattr(
+    _film_auteur_camera, "camera_step", lambda size, direction: (size, direction),
+)
+_reframe_camera = getattr(_film_auteur_camera, "reframe_camera", None)
 _reframe_camera_angle = _film_auteur_camera.reframe_camera_angle
 # A pack updated one file at a time can leave an older film_auteur_camera.py beside this
 # module. Reading the fallback this way keeps every node importable; copying the current
 # camera module in restores the shared constant.
 _FALLBACK_CAMERA = getattr(_film_auteur_camera, "FALLBACK_CAMERA", "a wide shot")
+
+def _reframe_shot_camera(camera, size_match, angle_match, size, angle):
+    """Rewrite a shot camera's size and/or angle; the distance is optional."""
+    if _reframe_camera is not None:
+        return _reframe_camera(
+            camera, size_match, angle_match, size, angle, _CAMERA_SIZE_TEXT,
+        )
+    if angle is not None:
+        try:
+            return _reframe_camera_angle(camera, angle_match, angle)
+        except TypeError:       # an older camera module's two-argument helper
+            return _reframe_camera_angle(camera, angle)
+    return camera
 
 FPS_VALUES = [8, 12, 16, 24, 25, 30, 48, 50, 60]
 
@@ -439,19 +465,23 @@ def vary_shot_camera_angles(shots):
     wide setup. A new place, a named hour that differs, and a deliberate clock
     jump each start a new run. Within a section the rule is unchanged.
 
-    A shot that repeats its neighbour's angle moves to another angle on the
-    same side of the action line, so the camera stands somewhere else and
-    screen direction never mirrors. The rewrite happens in place, before the
-    timeline, the storyboards and the shot prompts read the shot, so all three
-    describe the same camera. Returns the same shot list.
+    A shot that repeats a camera position the run has already used moves to
+    an angle the run has not, keeping the distance the writer gave it. Once
+    every angle is used, the next rung on the size ladder gives the run a
+    framing it has not used, so a long run of one written camera keeps
+    finding a new shot instead of cycling back to the first one, and screen
+    direction never mirrors. The rewrite happens in place, before the
+    timeline, the storyboards and the shot prompts read the shot, so all
+    three describe the same camera. Returns the same shot list.
     """
     run_started = False
     previous_section = object()
     place = ""
     locked = ""
-    previous_angle = None
-    turn = 0
-    for shot in shots or []:
+    used_at = {}
+    used_angles = set()
+    direction = 1
+    for position, shot in enumerate(shots or []):
         if not isinstance(shot, dict):
             continue
         section = shot.get("section")
@@ -477,7 +507,9 @@ def vary_shot_camera_angles(shots):
                     or jumped or shot_locked != locked):
                 new_run = True
         if new_run:
-            previous_angle, turn = None, 0
+            used_at = {}
+            used_angles = set()
+            direction = 1
             # An unknown place starts a blank run: it cannot claim the set
             # around it, so the next known place still starts its own run.
             place = shot_place
@@ -494,17 +526,48 @@ def vary_shot_camera_angles(shots):
         camera = " ".join(str(shot.get("camera") or "").split())
         if not camera:
             # A shot that writes no camera has no framing to repeat.
-            previous_angle = None
             continue
-        angle, match = _camera_angle(camera)
-        if previous_angle is not None and angle == previous_angle:
-            choices = _CAMERA_ANGLE_ALTERNATES.get(angle) or ("eye-level",)
-            shot["camera"] = _reframe_camera_angle(
-                camera, match, choices[turn % len(choices)],
+        size, size_match = _camera_size(camera)
+        angle, angle_match = _camera_angle(camera)
+        if angle in used_angles:
+            # The run has stood here already. A cut that only changes the
+            # size still keeps the camera's position, so an unused angle
+            # moves the shot even at a new distance. Only once every angle
+            # is used does a free framing at a used position keep the
+            # writer's camera, and a used framing step the distance.
+            order = [angle] + list(
+                _CAMERA_ANGLE_ALTERNATES.get(angle) or ("eye-level",)
             )
-            turn += 1
-            angle = _camera_angle(shot["camera"])[0]
-        previous_angle = angle
+            unused = [
+                choice for choice in order if choice not in used_angles
+            ]
+            if unused:
+                best = unused[0]
+                shot["camera"] = _reframe_shot_camera(
+                    camera, size_match, angle_match, None, best,
+                )
+                angle = best
+            elif (size, angle) in used_at:
+                stepped, next_direction = _camera_step(size, direction)
+                best = angle
+                for _ in range(len(_CAMERA_SIZES)):
+                    free = [
+                        choice for choice in order
+                        if (stepped, choice) not in used_at
+                    ]
+                    if free:
+                        best = free[0]
+                        break
+                    stepped, next_direction = _camera_step(
+                        stepped, next_direction,
+                    )
+                shot["camera"] = _reframe_shot_camera(
+                    camera, size_match, angle_match, stepped, best,
+                )
+                size, angle = stepped, best
+                direction = next_direction
+        used_angles.add(angle)
+        used_at[(size, angle)] = position
     return shots
 
 

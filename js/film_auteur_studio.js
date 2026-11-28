@@ -3486,8 +3486,9 @@ function splitShotCamera(text) {
 // the same style block and the same subject definitions, so the second frame lands where the
 // first one stood and the cut reads as a jump cut, however far the framing was pushed in or
 // pulled back. The breakdown writes each shot's camera on its own, so this is the deterministic
-// backstop, run before the plan is shown or rendered: within one scene, a shot that repeats its
-// neighbour's angle moves to another angle on the same side of the action line.
+// backstop, run before the plan is shown or rendered: within one scene, a shot that repeats an
+// angle the run has already used moves to the angle it used longest ago, on the same side of
+// the action line, so the pass cycles through every alternate before returning to one.
 // film_auteur_studio_plan.vary_shot_camera_angles applies the same pass before the node renders;
 // the two are kept in step by tests/test_film_auteur_studio_camera_parity.py.
 // The camera a shot line that names none is planned with: a neutral eye-level
@@ -3532,6 +3533,29 @@ const CAMERA_ANGLE_ALTERNATES = {
   "reverse angle": ["eye-level", "low angle", "high angle"],
 };
 
+// The size ladder is the plan's second axis: once a run has used every angle at one
+// distance, the next shot steps to the next rung so a long run of one written camera
+// still gets a setup it has not used. film_auteur_camera.py owns the same table.
+const CAMERA_SIZES = [
+  "extreme wide", "wide", "full", "medium wide", "medium",
+  "medium close", "close", "extreme close",
+];
+const CAMERA_SIZE_PATTERNS = [
+  ["extreme wide", /extreme[\s-]+wide(?:[\s-]+shot)?|\bE\.?W\.?S\.?\b|aerial\s+(?:shot|view)/i],
+  ["extreme close", /extreme[\s-]+close(?:[\s-]*up)?|\bE\.?C\.?U\.?\b|macro\s+shot/i],
+  ["medium close", /medium[\s-]+close(?:[\s-]*up)?|\bM\.?C\.?U\.?\b/i],
+  ["medium wide", /medium[\s-]+wide(?:[\s-]+shot)?/i],
+  ["close", /close(?:[\s-]*up)?|\bC\.?U\.?\b|tight\s+(?:shot|framing|on)\b|insert\s+shot|detail\s+shot/i],
+  ["full", /full[\s-]+(?:body\s+)?shot|cowboy\s+shot/i],
+  ["wide", /(?:wide|long|establishing)[\s-]+(?:angle\s+)?shot|\bwide\b/i],
+  ["medium", /medium[\s-]+(?:shot|two[\s-]?shot)|\bmid[\s-]+shot\b|\bmedium\b/i],
+];
+const CAMERA_SIZE_TEXT = {
+  "extreme wide": "extreme wide shot", wide: "wide shot", full: "full shot",
+  "medium wide": "medium wide shot", medium: "medium shot",
+  "medium close": "medium close-up", close: "close-up", "extreme close": "extreme close-up",
+};
+
 // This is the client's mirror of film_auteur_camera.py, the one table the plan and the writer
 // read. tests/test_film_auteur_studio_camera_parity.py compares the two tables, so neither the
 // wording nor the patterns can change on one side alone.
@@ -3545,6 +3569,13 @@ const CAMERA_ANGLE_TABLE = {
   tail: CAMERA_ANGLE_TAIL,
   alternates: CAMERA_ANGLE_ALTERNATES,
   fallback: FALLBACK_SHOT_CAMERA,
+  sizes: CAMERA_SIZES,
+  sizePatterns: CAMERA_SIZE_PATTERNS.map(([name, pattern]) => ({
+    name,
+    source: pattern.source,
+    flags: pattern.flags,
+  })),
+  sizeText: CAMERA_SIZE_TEXT,
 };
 
 function cameraAngle(camera) {
@@ -3555,40 +3586,81 @@ function cameraAngle(camera) {
   return ["eye-level", null];
 }
 
+function cameraSize(camera) {
+  for (const [name, pattern] of CAMERA_SIZE_PATTERNS) {
+    const found = pattern.exec(String(camera || ""));
+    if (found) return [name, found];
+  }
+  return ["medium", null];
+}
+
+function cameraStep(size, direction) {
+  const index = CAMERA_SIZES.indexOf(size) + direction;
+  if (index >= 0 && index < CAMERA_SIZES.length) {
+    return [CAMERA_SIZES[index], direction];
+  }
+  return [CAMERA_SIZES[CAMERA_SIZES.indexOf(size) - direction], -direction];
+}
+
 function cameraCase(replacement, original) {
   return /^[A-Z]/.test(original)
     ? replacement.slice(0, 1).toUpperCase() + replacement.slice(1)
     : replacement;
 }
 
-function reframeCameraAngle(camera, match, angle) {
+function reframeCamera(camera, sizeMatch, angleMatch, newSize, newAngle, sizeText) {
   let text = String(camera || "").trim();
-  if (!match) {
-    const body = text.replace(/[ .,;:]+$/, "");
-    return body ? `${body}, ${CAMERA_ANGLE_TAIL[angle]}.` : camera;
+  const edits = [];
+  const tails = [];
+  if (newSize) {
+    if (sizeMatch) {
+      edits.push([
+        sizeMatch.index,
+        sizeMatch.index + sizeMatch[0].length,
+        cameraCase(sizeText[newSize], sizeMatch[0]),
+      ]);
+    } else {
+      tails.push(sizeText[newSize]);
+    }
   }
-  let start = match.index;
-  const end = start + match[0].length;
-  let source;
-  let replacement;
-  // "at eye level" is one prepositional phrase: swapping only the words "eye level" would leave
-  // "at reverse angle" behind, so the preposition goes with the angle and the full phrase comes
-  // back.
-  const lead = /(?:at|from)\s+$/i.exec(text.slice(0, start));
-  if (lead) {
-    start = lead.index;
-    source = lead[0];
-    replacement = CAMERA_ANGLE_TAIL[angle];
-  } else if (/^(?:at|from)\s+/i.test(match[0])) {
-    source = match[0];
-    replacement = CAMERA_ANGLE_TAIL[angle];
-  } else {
-    source = match[0];
-    replacement = CAMERA_ANGLE_TEXT[angle];
+  if (newAngle) {
+    if (angleMatch) {
+      let start = angleMatch.index;
+      const end = start + angleMatch[0].length;
+      let source;
+      let replacement;
+      // "at eye level" is one prepositional phrase: swapping only the words "eye level" would
+      // leave "at reverse angle" behind, so the preposition goes with the angle and the full
+      // phrase comes back.
+      const lead = /(?:at|from)\s+$/i.exec(text.slice(0, start));
+      if (lead) {
+        start = lead.index;
+        source = lead[0];
+        replacement = CAMERA_ANGLE_TAIL[newAngle];
+      } else if (/^(?:at|from)\s+/i.test(angleMatch[0])) {
+        source = angleMatch[0];
+        replacement = CAMERA_ANGLE_TAIL[newAngle];
+      } else {
+        source = angleMatch[0];
+        replacement = CAMERA_ANGLE_TEXT[newAngle];
+      }
+      edits.push([start, end, cameraCase(replacement, source)]);
+    } else {
+      tails.push(CAMERA_ANGLE_TAIL[newAngle]);
+    }
   }
-  text = text.slice(0, start) + cameraCase(replacement, source) + text.slice(end);
+  if (!edits.length && !tails.length) return camera;
+  edits.sort((left, right) => right[0] - left[0]);
+  for (const [start, end, replacement] of edits) {
+    text = text.slice(0, start) + replacement + text.slice(end);
+  }
   const body = text.replace(/[ .,;:]+$/, "");
-  return body ? `${body}.` : camera;
+  if (!body) return camera;
+  return tails.length ? `${body}, ${tails.join(", ")}.` : `${body}.`;
+}
+
+function reframeCameraAngle(camera, match, angle) {
+  return reframeCamera(camera, null, match, null, angle, {});
 }
 
 function varyShotCameras(shots) {
@@ -3597,9 +3669,10 @@ function varyShotCameras(shots) {
   let previousSection;
   let place = "";
   let locked = "";
-  let previous = null;
-  let turn = 0;
-  for (const shot of shots) {
+  const usedAt = new Map();
+  const usedAngles = new Set();
+  let direction = 1;
+  for (const [position, shot] of shots.entries()) {
     if (!shot || typeof shot !== "object") continue;
     const section = shot.section;
     const boundary = runStarted && section !== previousSection;
@@ -3624,8 +3697,9 @@ function varyShotCameras(shots) {
       }
     }
     if (newRun) {
-      previous = null;
-      turn = 0;
+      usedAt.clear();
+      usedAngles.clear();
+      direction = 1;
       // An unknown place starts a blank run: it cannot claim the set around
       // it, so the next known place still starts its own run.
       place = shotPlace;
@@ -3645,17 +3719,47 @@ function varyShotCameras(shots) {
     const camera = String(shot.camera || "").replace(/\s+/g, " ").trim();
     if (!camera) {
       // A shot that writes no camera has no framing to repeat.
-      previous = null;
       continue;
     }
-    let [angle, match] = cameraAngle(camera);
-    if (previous !== null && angle === previous) {
-      const choices = CAMERA_ANGLE_ALTERNATES[angle] || ["eye-level"];
-      shot.camera = reframeCameraAngle(camera, match, choices[turn % choices.length]);
-      turn += 1;
-      angle = cameraAngle(shot.camera)[0];
+    let [size, sizeMatch] = cameraSize(camera);
+    let [angle, angleMatch] = cameraAngle(camera);
+    if (usedAngles.has(angle)) {
+      // The run has stood here already. A cut that only changes the size
+      // still keeps the camera's position, so an unused angle moves the
+      // shot even at a new distance. Only once every angle is used does a
+      // free framing at a used position keep the writer's camera, and a
+      // used framing step the distance.
+      const order = [angle, ...(CAMERA_ANGLE_ALTERNATES[angle] || ["eye-level"])];
+      const unused = order.filter((choice) => !usedAngles.has(choice));
+      if (unused.length) {
+        const best = unused[0];
+        shot.camera = reframeCamera(
+          camera, sizeMatch, angleMatch, null, best, CAMERA_SIZE_TEXT,
+        );
+        angle = cameraAngle(shot.camera)[0];
+      } else if (usedAt.has(`${size}|${angle}`)) {
+        let free = [];
+        let stepped = cameraStep(size, direction)[0];
+        let nextDirection = cameraStep(size, direction)[1];
+        let best = angle;
+        for (let step = 0; step < CAMERA_SIZES.length; step += 1) {
+          free = order.filter((choice) => !usedAt.has(`${stepped}|${choice}`));
+          if (free.length) {
+            best = free[0];
+            break;
+          }
+          [stepped, nextDirection] = cameraStep(stepped, nextDirection);
+        }
+        shot.camera = reframeCamera(
+          camera, sizeMatch, angleMatch, stepped, best, CAMERA_SIZE_TEXT,
+        );
+        size = stepped;
+        angle = best;
+        direction = nextDirection;
+      }
     }
-    previous = angle;
+    usedAngles.add(angle);
+    usedAt.set(`${size}|${angle}`, position);
   }
   return shots;
 }

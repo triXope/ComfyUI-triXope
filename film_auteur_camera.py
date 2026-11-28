@@ -60,6 +60,27 @@ CAMERA_ANGLE_ALTERNATES = {
     "dutch angle": ("eye-level", "low angle", "high angle"),
     "reverse angle": ("eye-level", "low angle", "high angle"),
 }
+#: The shot sizes a camera phrase can name, widest first. The plan steps
+#: down this ladder when a run has used every angle at one distance, so a
+#: long run of one written camera still gets a new setup instead of
+#: repeating the same shot.
+CAMERA_SIZES = ("extreme wide", "wide", "full", "medium wide", "medium",
+                "medium close", "close", "extreme close")
+CAMERA_SIZE_PATTERNS = (
+    ("extreme wide", r"extreme[\s-]+wide(?:[\s-]+shot)?|\bE\.?W\.?S\.?\b|aerial\s+(?:shot|view)"),
+    ("extreme close", r"extreme[\s-]+close(?:[\s-]*up)?|\bE\.?C\.?U\.?\b|macro\s+shot"),
+    ("medium close", r"medium[\s-]+close(?:[\s-]*up)?|\bM\.?C\.?U\.?\b"),
+    ("medium wide", r"medium[\s-]+wide(?:[\s-]+shot)?"),
+    ("close", r"close(?:[\s-]*up)?|\bC\.?U\.?\b|tight\s+(?:shot|framing|on)\b|insert\s+shot|detail\s+shot"),
+    ("full", r"full[\s-]+(?:body\s+)?shot|cowboy\s+shot"),
+    ("wide", r"(?:wide|long|establishing)[\s-]+(?:angle\s+)?shot|\bwide\b"),
+    ("medium", r"medium[\s-]+(?:shot|two[\s-]?shot)|\bmid[\s-]+shot\b|\bmedium\b"),
+)
+CAMERA_SIZE_TEXT = {
+    "extreme wide": "extreme wide shot", "wide": "wide shot", "full": "full shot",
+    "medium wide": "medium wide shot", "medium": "medium shot",
+    "medium close": "medium close-up", "close": "close-up", "extreme close": "extreme close-up",
+}
 #: The camera a shot line that names none is planned with. A neutral eye-level
 #: wide is the least presumptuous framing, and the variation pass moves the
 #: next shot off it, so two camera-less lines never share a setup.
@@ -73,6 +94,23 @@ def camera_angle(camera):
         if found:
             return name, found
     return "eye-level", None
+
+
+def camera_size(camera):
+    """(canonical shot size, match) for a camera phrase; medium when it names no size."""
+    for name, pattern in CAMERA_SIZE_PATTERNS:
+        found = re.search(pattern, str(camera or ""), re.IGNORECASE)
+        if found:
+            return name, found
+    return "medium", None
+
+
+def camera_step(size, direction):
+    """Next rung on the size ladder, reversing direction at either end."""
+    index = CAMERA_SIZES.index(size) + direction
+    if 0 <= index < len(CAMERA_SIZES):
+        return CAMERA_SIZES[index], direction
+    return CAMERA_SIZES[CAMERA_SIZES.index(size) - direction], -direction
 
 
 def match_case(replacement, original):
@@ -144,4 +182,10 @@ def camera_angle_table():
         "alternates": {
             name: list(values) for name, values in CAMERA_ANGLE_ALTERNATES.items()
         },
+        "sizes": list(CAMERA_SIZES),
+        "size_patterns": [
+            {"name": name, "source": pattern}
+            for name, pattern in CAMERA_SIZE_PATTERNS
+        ],
+        "size_text": dict(CAMERA_SIZE_TEXT),
     }
