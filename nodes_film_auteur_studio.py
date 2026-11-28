@@ -1093,8 +1093,19 @@ class FilmAuteurStudio(io.ComfyNode):
             shot_lengths = write_result["shot_lengths"]
             total_seconds = int(write_result["story_length"] or 0) or None
         else:
-            prompt_value = prompt_text
-            beats_value = story_beats_text
+            # The hidden script widgets are a legacy fallback, not the
+            # film's script any more: a workflow saved before a rewrite
+            # still carries the replaced screenplay there, and reading it
+            # first would plan that film again on the next render. The
+            # locked write record is the screenplay the project owns.
+            prompt_value = (
+                str(stored_write.get("shot_list") or "").strip()
+                or prompt_text
+            )
+            beats_value = (
+                str(stored_write.get("story_beats") or "").strip()
+                or story_beats_text
+            )
             shot_lengths = stored_write.get("shot_lengths")
             total_seconds = int(stored_write.get("story_length") or 0) or None
             if not str(prompt_value or "").strip():
@@ -1138,7 +1149,18 @@ class FilmAuteurStudio(io.ComfyNode):
         else:
             shots = plan_shots(prompt_value, shot_lengths, length_seconds,
                                story_beats=beats_value, total_seconds=total_seconds)
-        project = merge_project(state, shots, int(fps), state.get("name") or "")
+        # A successful write replaces the film, not only its text: the
+        # previous screenplay's shots, renders, edits and generated assets
+        # belong to the screenplay that produced them, so the new plan starts
+        # without them. The project folder, name, tracks, grading spans and
+        # view state stay.
+        plan_state = (
+            _state_for_new_screenplay(state)
+            if write_result is not None else state
+        )
+        project = merge_project(
+            plan_state, shots, int(fps), state.get("name") or "",
+        )
         if fresh:
             project["fresh"] = True
         project["project_path"] = _clean_project_path(project.get("project_path"))
@@ -1146,6 +1168,11 @@ class FilmAuteurStudio(io.ComfyNode):
             # The written screenplay is the project's own now: the next queue
             # plans from it again instead of asking the text model to write.
             project["write"] = dict(write_result)
+            # This publish tells the editor the film was replaced, not
+            # re-planned from the same screenplay: it adopts this timeline
+            # wholesale and drops the previous film's reference cards and
+            # export link. A later merge drops the marker again.
+            project["script_regenerated"] = round(time.time(), 3)
             stored_lists = write_result.get("lists") or {}
         elif isinstance(state.get("write"), dict):
             # merge_project rebuilds a fixed key set; the screenplay, its lists
@@ -1166,6 +1193,17 @@ class FilmAuteurStudio(io.ComfyNode):
                 project["prompt"] = prompt_value
             if str(beats_value or "").strip():
                 project["story_beats"] = beats_value
+        if write_result is not None:
+            # The folder's own file must name the new film before the previous
+            # screenplay's media is deleted: the editor's save can arrive late
+            # or fail, and a file still naming the retired clips would point at
+            # media that no longer exists.
+            if _save_regenerated_project(project, payloads=payloads):
+                # The old screenplay's files are retired with its timeline, so a
+                # later run or the Project Manager cannot pick one back up. This
+                # runs only after the writer produced a usable film and the file
+                # that replaces it is on disk.
+                _retire_previous_screenplay(node_id, project)
         assets = project.get("assets")
         if not isinstance(assets, dict):
             assets = {}
@@ -1204,7 +1242,10 @@ class FilmAuteurStudio(io.ComfyNode):
             # emptied set below, once the files are gone.
             raw_ui = str(ui_action or "").strip().lower()
             resetting = raw_ui == "reset" or raw_ui.startswith("reset:")
-            if not resetting:
+            # A write just replaced the film: nothing from an earlier project
+            # snapshot or project file may put the previous screenplay's
+            # references, storyboards or finished clips back into it.
+            if not resetting and write_result is None:
                 _migrate_asset_names(assets, values)
                 # A prompt carries the project as it was when it was queued, so a
                 # run that starts after another one finished would otherwise drop
@@ -1707,6 +1748,50 @@ def _adopt_saved_shot_state(saved, project):
                 shot[field] = earlier[field]
 
 
+def _different_written_films(left, right):
+    """True when two project states carry different locked screenplays.
+
+    A project file belongs to the film it was saved with. A workflow that
+    has just written a new screenplay is a different film even when it
+    points at the same folder, so the old file's references, storyboards
+    and finished clips must not be grafted onto it before the new file is
+    saved. A project without a locked record cannot be compared this way,
+    so the existing repair behavior stays for those files.
+    """
+    if not (_has_written_record(left) and _has_written_record(right)):
+        return False
+
+    def differs(record, other, key):
+        # A field missing from one record is what the file repairs, not
+        # evidence of another film: an older copy may simply not carry the
+        # list or the shot list the durable file still holds.
+        if key not in record or key not in other:
+            return False
+        return (
+            json.dumps(record.get(key), sort_keys=True, default=str)
+            != json.dumps(other.get(key), sort_keys=True, default=str)
+        )
+
+    write = left.get("write")
+    saved_write = right.get("write")
+    for key in (
+        "script", "shot_list", "story_beats", "story_length",
+        "shot_count", "shot_lengths", "stored_generation",
+    ):
+        if differs(write, saved_write, key):
+            return True
+    write_lists = write.get("lists")
+    saved_lists = saved_write.get("lists")
+    if isinstance(write_lists, dict) and isinstance(saved_lists, dict):
+        for key in (
+            "character_list", "prop_list", "location_list",
+            "color_palette", "asset_list",
+        ):
+            if differs(write_lists, saved_lists, key):
+                return True
+    return False
+
+
 def _restore_saved_assets(state, project, values, assets, payloads=None):
     """Pick the finished references, storyboards and clips back up from the project file.
 
@@ -1733,6 +1818,12 @@ def _restore_saved_assets(state, project, values, assets, payloads=None):
         return
     saved = payload.get("project")
     if not isinstance(saved, dict):
+        return
+    # The file belongs to the film it was saved with. A workflow that has
+    # just written a new screenplay points at the same folder but is a
+    # different film, so the old file's assets and finished shots must not
+    # be grafted onto it before the new file is saved.
+    if _different_written_films(project, saved):
         return
     _adopt_asset_lists(saved, project, values, assets)
     _adopt_saved_shot_state(saved, project)
@@ -13156,7 +13247,9 @@ def _clear_asset_folders(node_id, project_path, categories):
 
     Each folder is removed as a whole, not only the files the current lists
     still name, so images from earlier runs (older names, hashes and seeds)
-    leave storage too. Exports and rendered shots are never touched.
+    leave storage too. The caller chooses the sets: a Reset leaves exports
+    and rendered shots alone, while a new screenplay retires everything it
+    generated except the exports.
     """
     import shutil
 
@@ -13195,6 +13288,88 @@ def _clear_asset_folders(node_id, project_path, categories):
             shutil.rmtree(directory)
         except OSError as error:
             print("[FilmAuteurStudio] could not clear %s: %s" % (directory, error))
+    return removed
+
+
+#: The generated media a new screenplay replaces. Exports are the finished
+#: film, not working state, so they stay; everything else is rebuilt from
+#: the new screenplay.
+_RETIRED_SCREENPLAY_MEDIA = (
+    "character_list", "prop_list", "location_list", "character_audio",
+    "location_images", "storyboards", "segments", "voice_debug",
+)
+
+
+def _save_regenerated_project(project, payloads=None):
+    """Save the regenerated film to its project folder before old media goes.
+
+    The editor saves the project when it adopts the publish, but that save
+    can arrive late or fail. The file the folder already holds still names
+    the previous screenplay's clips and references, so retiring those files
+    first would leave it pointing at media that no longer exists. Writing
+    the regenerated project here makes the durable copy name the new film
+    before anything is deleted.
+
+    The settings the file already carries are kept as they are: a rewrite
+    replaces the film, not the project's settings, and the queued node's
+    widgets are no substitute for the choices the editor saved. The
+    transient ``script_regenerated`` marker is dropped from the file; it
+    only tells the open editor that this publish replaced the film.
+
+    Returns True when the folder now holds the new film, or when there is
+    no project folder to save to, and False when the save failed. The
+    caller retires the previous screenplay's media only after a True: a
+    file that still names those files has to keep them.
+    """
+    root = _clean_project_path(
+        project.get("project_path") if isinstance(project, dict) else ""
+    )
+    # A folder that does not exist has no project file to leave stale, and
+    # creating one here would only add a second empty project.
+    if not root or not os.path.isdir(root):
+        return True
+    cache = payloads if isinstance(payloads, dict) else {}
+    saved = _saved_project_payload(root, cache)
+    settings = saved.get("settings") if isinstance(saved, dict) else None
+    record = dict(project)
+    # The marker belongs to the publish, not to the durable project: a file
+    # that kept it would tell a later load the film had just been replaced.
+    record.pop("script_regenerated", None)
+    try:
+        _write_project_file(
+            root, record, settings if isinstance(settings, dict) else {},
+        )
+    except Exception as error:
+        print(
+            "[FilmAuteurStudio] could not save the regenerated project file, "
+            "so the previous screenplay's media was kept: %s" % error
+        )
+        return False
+    return True
+
+
+def _retire_previous_screenplay(node_id, project):
+    """Delete the media the previous screenplay generated.
+
+    A write replaces the film. Leaving its references, storyboards, voices
+    and finished clips on disk would let a later run or the Project Manager
+    pick an old file back up, so the folders are removed as whole sets
+    exactly like a Reset, and exports (the finished film) are kept.
+    """
+    root = project.get("project_path") if isinstance(project, dict) else ""
+    try:
+        removed = _clear_asset_folders(node_id, root, _RETIRED_SCREENPLAY_MEDIA)
+    except Exception as error:
+        print(
+            "[FilmAuteurStudio] could not clear the previous screenplay's "
+            "media: %s" % error
+        )
+        return 0
+    if removed:
+        print(
+            "[FilmAuteurStudio] cleared %d file(s) from the previous "
+            "screenplay" % removed
+        )
     return removed
 
 
@@ -13487,6 +13662,26 @@ def _read_project_payload(path):
         "project": project,
         "settings": settings if isinstance(settings, dict) else {},
     }
+
+
+def _state_for_new_screenplay(state):
+    """The project state a freshly written screenplay plans from.
+
+    Writing a screenplay replaces the film, not only its text. Everything
+    the previous screenplay produced -- its shots with their renders,
+    edits, seeds and recorded prompts, and every generated reference,
+    storyboard and clip -- belongs to that screenplay. A new plan must
+    start without them, so it cannot hand shot_001 the old shot_001's
+    description or finished clip. The folder, name, tracks, adjustment
+    layer and view state stay: they belong to the project, not the script.
+    """
+    cleared = dict(state) if isinstance(state, dict) else {}
+    cleared["shots"] = []
+    cleared["order"] = []
+    cleared["selected"] = None
+    cleared["playhead"] = 0.0
+    cleared["assets"] = {}
+    return cleared
 
 
 def _write_record_plans_a_film(written):
