@@ -21,6 +21,22 @@ import threading
 import shutil
 import sys
 
+try:
+    from .film_auteur_camera import (
+        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
+        CAMERA_ANGLE_TAIL as _CAMERA_ANGLE_TAIL,
+        camera_angle as _camera_angle,
+        reframe_camera,
+    )
+except ImportError:                 # loaded outside the package (tests, standalone tools)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from film_auteur_camera import (
+        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
+        CAMERA_ANGLE_TAIL as _CAMERA_ANGLE_TAIL,
+        camera_angle as _camera_angle,
+        reframe_camera,
+    )
+
 
 _SCREENPLAY_RUN = threading.local()
 
@@ -3349,37 +3365,10 @@ _CAMERA_SIZE_PATTERNS = (
     ("wide", r"(?:wide|long|establishing)[\s-]+(?:angle\s+)?shot|\bwide\b"),
     ("medium", r"medium[\s-]+(?:shot|two[\s-]?shot)|\bmid[\s-]+shot\b|\bmedium\b"),
 )
-_CAMERA_ANGLE_PATTERNS = (
-    ("reverse angle",
-     r"reverse[\s-]+angle|from\s+the\s+opposite\s+side|the\s+opposite\s+angle"),
-    ("low angle", r"low[\s-]+angle|worm'?s[\s-]*eye|from\s+below|looking\s+up\b"),
-    ("high angle", r"high[\s-]+angle|top[\s-]+down|overhead|from\s+above|looking\s+down\b"),
-    ("over-the-shoulder", r"over[\s-]+the[\s-]+shoulder|\bO\.?T\.?S\.?\b"),
-    ("dutch angle", r"dutch[\s-]+(?:angle|tilt)|canted\s+(?:framing|angle|horizon)"),
-    ("eye-level", r"eye[\s-]*level|at\s+eye\s+height|straight[\s-]+on|dead[\s-]+on"),
-)
 _CAMERA_SIZE_TEXT = {
     "extreme wide": "extreme wide shot", "wide": "wide shot", "full": "full shot",
     "medium wide": "medium wide shot", "medium": "medium shot",
     "medium close": "medium close-up", "close": "close-up", "extreme close": "extreme close-up",
-}
-# Inline wording replaces an existing phrase; the tail wording is appended to a camera line
-# that never named an angle, so both read as normal camera language.
-_CAMERA_ANGLE_TEXT = {"eye-level": "eye-level", "low angle": "low-angle", "high angle": "high-angle",
-                      "over-the-shoulder": "over-the-shoulder", "dutch angle": "Dutch-angle",
-                      "reverse angle": "reverse angle"}
-_CAMERA_ANGLE_TAIL = {"eye-level": "at eye level", "low angle": "from a low angle",
-                      "high angle": "from a high angle", "over-the-shoulder": "over-the-shoulder",
-                      "dutch angle": "at a Dutch angle", "reverse angle": "from a reverse angle"}
-# Neutral reframes only: they change the angle without crossing to the other side of the
-# action line, so screen direction never mirrors across the cut.
-_CAMERA_ANGLE_ALTERNATES = {
-    "eye-level": ("low angle", "high angle", "over-the-shoulder"),
-    "low angle": ("eye-level", "high angle", "over-the-shoulder"),
-    "high angle": ("eye-level", "low angle", "over-the-shoulder"),
-    "over-the-shoulder": ("low angle", "eye-level", "high angle"),
-    "dutch angle": ("eye-level", "low angle", "high angle"),
-    "reverse angle": ("eye-level", "low angle", "high angle"),
 }
 #: After this many shots that never changed their angle, the next shot crosses to the other side
 #: of the action line. A scene that only steps its size keeps reading from one axis, which is what
@@ -3405,15 +3394,6 @@ def _camera_size(camera):
     return "medium", None
 
 
-def _camera_angle(camera):
-    """(canonical camera angle, match) for a camera phrase; eye-level when none is named."""
-    for name, pattern in _CAMERA_ANGLE_PATTERNS:
-        found = re.search(pattern, camera, re.IGNORECASE)
-        if found:
-            return name, found
-    return "eye-level", None
-
-
 def _camera_fits_action(shot, size):
     """False when the shot's own action text rules this framing out."""
     action = str(shot.get("action") or shot.get("desc") or "").lower()
@@ -3435,48 +3415,11 @@ def _camera_step(size, direction):
     return _CAMERA_SIZES[_CAMERA_SIZES.index(size) - direction], -direction
 
 
-def _match_case(replacement, original):
-    return replacement[:1].upper() + replacement[1:] if original[:1].isupper() else replacement
-
-
 def _reframe_camera(camera, size_match, angle_match, new_size, new_angle):
     """Rewrite only the size and/or angle wording; motion, amplitude and speed stay intact."""
-    text = camera.strip()
-    edits, tails = [], []
-    if new_size:
-        if size_match is not None:
-            edits.append((size_match.span(), _match_case(_CAMERA_SIZE_TEXT[new_size], size_match.group())))
-        else:
-            tails.append(_CAMERA_SIZE_TEXT[new_size])
-    if new_angle:
-        if angle_match is not None:
-            start, end = angle_match.span()
-            # "at eye level" is one prepositional phrase: swapping only the
-            # words "eye level" would leave "at reverse angle" behind, so the
-            # preposition goes with the angle and the full phrase comes back.
-            lead = re.search(r"\b(?:at|from)\s+$", text[:start], re.IGNORECASE)
-            if lead is not None:
-                start, source = lead.start(), lead.group()
-                replacement = _CAMERA_ANGLE_TAIL[new_angle]
-            elif re.match(r"(?:at|from)\s+", angle_match.group(), re.IGNORECASE):
-                source = angle_match.group()
-                replacement = _CAMERA_ANGLE_TAIL[new_angle]
-            else:
-                source = angle_match.group()
-                replacement = _CAMERA_ANGLE_TEXT[new_angle]
-            edits.append(((start, end), _match_case(replacement, source)))
-        else:
-            tails.append(_CAMERA_ANGLE_TAIL[new_angle])
-    if not edits and not tails:
-        return camera
-    for (start, end), replacement in sorted(edits, key=lambda edit: edit[0][0], reverse=True):
-        text = text[:start] + replacement + text[end:]
-    body = text.rstrip(" .,;:")
-    if not body:
-        return camera
-    if tails:
-        body = f"{body}, {', '.join(tails)}"
-    return body + "."
+    return reframe_camera(
+        camera, size_match, angle_match, new_size, new_angle, _CAMERA_SIZE_TEXT,
+    )
 
 
 def _vary_camera(shots, warnings=None):

@@ -24,8 +24,26 @@ the same shot id.
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 import time
+
+try:
+    from .film_auteur_camera import (
+        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
+        FALLBACK_CAMERA as _FALLBACK_CAMERA,
+        camera_angle as _camera_angle,
+        reframe_camera_angle as _reframe_camera_angle,
+    )
+except ImportError:                 # loaded outside the package (tests, standalone tools)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from film_auteur_camera import (
+        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
+        FALLBACK_CAMERA as _FALLBACK_CAMERA,
+        camera_angle as _camera_angle,
+        reframe_camera_angle as _reframe_camera_angle,
+    )
 
 FPS_VALUES = [8, 12, 16, 24, 25, 30, 48, 50, 60]
 
@@ -333,6 +351,56 @@ def split_shot_camera(text):
     return camera, action
 
 
+# ---------------------------------------------------- camera angles across a cut
+# The angle language lives in film_auteur_camera, the one table the plan, the
+# writer and the editor all read, so a phrase can never mean one angle in the
+# plan and another in the shot list. This pass is the Studio's own rule: two
+# neighbouring shots in one scene that share an angle share a camera position,
+# and the second frame lands where the first one stood, so the cut reads as a
+# jump cut however far the framing was pushed in or pulled back. The repeat
+# moves to another angle on the same side of the action line, so the camera
+# stands somewhere else and screen direction never mirrors.
+def vary_shot_camera_angles(shots):
+    """Keep two neighbouring shots in one scene from sharing a camera angle.
+
+    A cut that keeps the camera's angle keeps the camera's position: the
+    second frame lands where the first one stood, so the cut reads as a jump
+    cut, however far the framing was pushed in or pulled back. Within one
+    scene, a shot that repeats its neighbour's angle moves to another angle
+    on the same side of the action line, so the camera stands somewhere else
+    and screen direction never mirrors. The rewrite happens in place, before
+    the timeline, the storyboards and the shot prompts read the shot, so all
+    three describe the same camera. Returns the same shot list.
+    """
+    runs, last = [], object()
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        section = shot.get("section")
+        if not runs or section != last:
+            runs.append([])
+            last = section
+        runs[-1].append(shot)
+    for run in runs:
+        previous, turn = None, 0
+        for shot in run:
+            camera = " ".join(str(shot.get("camera") or "").split())
+            if not camera:
+                # A shot that writes no camera has no framing to repeat.
+                previous = None
+                continue
+            angle, match = _camera_angle(camera)
+            if previous is not None and angle == previous:
+                choices = _CAMERA_ANGLE_ALTERNATES.get(angle) or ("eye-level",)
+                shot["camera"] = _reframe_camera_angle(
+                    camera, match, choices[turn % len(choices)],
+                )
+                turn += 1
+                angle = _camera_angle(shot["camera"])[0]
+            previous = angle
+    return shots
+
+
 #: The shot line states both arrangements in one sentence, so a plan read back
 #: from the prompt recovers them as fields the Shot List can edit.
 _SPATIAL_LINE = re.compile(
@@ -390,11 +458,17 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
     total_count = 0
     for section in sections:
         headers = sorted({int(number) for number in _SHOT_HEADER.findall(section)})
-        count = max(headers) if headers else 1
-        if len(sections) == 1:
-            count = max(count, beat_count)
-            if lengths:
-                count = max(count, len(lengths))
+        # The headers are the shots, whatever numbers they carry: a section
+        # split out of a longer film keeps the film's numbering, and reading
+        # the gaps as shots would plan empty rows that render the whole
+        # section once more, camera line and all.
+        count = len(headers)
+        if not headers:
+            count = 1
+            if len(sections) == 1:
+                count = max(count, beat_count)
+                if lengths:
+                    count = max(count, len(lengths))
         planned_sections.append((section, count))
         total_count += count
     per_shot_total = (total / total_count) if total is not None and total_count else None
@@ -411,10 +485,18 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
         else:
             durations = [default_seconds] * count
         texts = dict(shot_lines(section))
+        numbers = sorted(texts)
         for local in range(count):
             index += 1
-            line = texts.get(local + 1, "")
+            number = numbers[local] if local < len(numbers) else local + 1
+            line = texts.get(number, "")
             camera, action = split_shot_camera(line)
+            if line and not camera:
+                # A line that names no camera still renders with one: the
+                # plan's neutral fallback, so a cut between two camera-less
+                # lines is not a cut between two identical framings. The
+                # variation pass moves the second shot off it.
+                camera = _FALLBACK_CAMERA
             # The heading names the place the shot plays in. It is kept on the
             # shot itself so shot-to-shot decisions never have to read it back
             # out of prose: continuity compares two shots' places, not their

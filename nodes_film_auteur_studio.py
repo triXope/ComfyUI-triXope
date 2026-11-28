@@ -88,6 +88,7 @@ from .film_auteur_studio_plan import (
     split_sections,
     split_shot_camera,
     trim_beats_to_duration,
+    vary_shot_camera_angles,
 )
 
 #: Last project published per node id. The editor keeps its own copy in
@@ -1162,14 +1163,14 @@ class FilmAuteurStudio(io.ComfyNode):
         if write_result is not None:
             # A project the writer just filled is not empty any more: the new
             # screenplay plans its timeline on this same run.
-            shots = plan_shots(prompt_value, shot_lengths, length_seconds,
-                               story_beats=beats_value, total_seconds=total_seconds)
+            shots = _plan_shots(prompt_value, shot_lengths, length_seconds,
+                                story_beats=beats_value, total_seconds=total_seconds)
             fresh = False
         elif fresh:
             shots = []
         else:
-            shots = plan_shots(prompt_value, shot_lengths, length_seconds,
-                               story_beats=beats_value, total_seconds=total_seconds)
+            shots = _plan_shots(prompt_value, shot_lengths, length_seconds,
+                                story_beats=beats_value, total_seconds=total_seconds)
         # A successful write replaces the film, not only its text: the
         # previous screenplay's shots, renders, edits and generated assets
         # belong to the screenplay that produced them, so the new plan starts
@@ -5270,6 +5271,7 @@ def _storyboard_shot_prompts(shots, sections, values):
             else str(values.get("prompt") or "")
         )
         line = _shot_prompt(section_text, counts[section_no])
+        line = _varied_shot_prompt(line, shot)
         edited = _edited_shot_line(shot, counts[section_no])
         if edited:
             line = _replace_shot_line(line, edited)
@@ -6289,6 +6291,86 @@ def _replace_shot_line(text, line):
     return text[:marker.start()] + str(line) + text[end:]
 
 
+def _varied_shot_prompt(prompt, shot):
+    """Write the plan's own camera into this shot's line, when it moved.
+
+    The line in the screenplay still carries the camera the writer gave the
+    shot; the plan's camera is that same phrase unless the cut settled it
+    somewhere else. Leaving the old phrase in place would feed H3 the camera
+    the shot no longer renders from, so only the camera phrase is replaced:
+    the heading, the action, the continuity clause and the spatial sentence
+    stay exactly as the prompt has them.
+    """
+    planned = " ".join(str((shot or {}).get("camera") or "").split())
+    if not planned.strip(" .,;:"):
+        return prompt
+    lines = str(prompt or "").split("\n")
+    for index, line in enumerate(lines):
+        marker = _STORYBOARD_SHOT_MARKER_RE.match(line)
+        if marker is None:
+            continue
+        rest = line[marker.end():]
+        current, _action = split_shot_camera(rest)
+        if not current:
+            # The line names no camera, so the plan's fallback is inserted
+            # instead of swapped: left out, the line would reach H3 with no
+            # framing at all and two such cuts could match. The heading and
+            # the action keep their own wording around it.
+            heading, _line = split_scene_heading(" ".join(rest.split()))
+            opening = 0
+            if heading:
+                found = re.search(
+                    r"\s+".join(re.escape(word) for word in heading.split()),
+                    rest, re.IGNORECASE,
+                )
+                if found is None:
+                    return prompt
+                opening = found.end()
+            tail = rest[opening:].lstrip(" .,;:\u2013\u2014").strip()
+            if not tail:
+                return prompt
+            if re.match(r"(?i)^as\s+", tail):
+                tail = tail[3:].lstrip()
+            prefix = rest[:opening].rstrip(" .,;:\u2013\u2014")
+            body = planned.rstrip(" .,;:")
+            head = line[:marker.end()]
+            if prefix:
+                lines[index] = "%s%s. %s as %s" % (head, prefix, body, tail)
+            else:
+                lines[index] = "%s %s as %s" % (head.rstrip(), body, tail)
+            return "\n".join(lines)
+        if (" ".join(current.split()).strip(" .,;:").casefold()
+                == planned.strip(" .,;:").casefold()):
+            return prompt
+        # The heading opens the line and may itself carry a camera word
+        # ("EXT. WIDE STREET - NIGHT"), so the camera is looked for after it.
+        start = 0
+        heading, _line = split_scene_heading(" ".join(rest.split()))
+        if heading:
+            found = re.search(
+                r"\s+".join(re.escape(word) for word in heading.split()),
+                rest, re.IGNORECASE,
+            )
+            if found is not None:
+                start = found.end()
+        found = re.search(
+            r"\s+".join(re.escape(word) for word in current.split()),
+            rest[start:], re.IGNORECASE,
+        )
+        if found is None:
+            return prompt
+        opening, closing = start + found.start(), start + found.end()
+        # Only the punctuation that joined the camera to the action comes
+        # off; a camera sentence keeps the full stop the action follows.
+        replacement = planned.rstrip(" .,;:")
+        if rest[:closing].endswith("."):
+            replacement += "."
+        lines[index] = (line[:marker.end()] + rest[:opening]
+                        + replacement + rest[closing:])
+        return "\n".join(lines)
+    return prompt
+
+
 def _replace_spatial_continuity(prompt, start_state, end_state):
     """Rewrite a shot line's spatial sentence from the authoritative arrangement."""
     from .nodes_writing import _spatial_clause
@@ -7239,6 +7321,22 @@ def _storyboard_duplicate_panel(cells, panel_texts, values, settings):
     return None
 
 
+def _plan_shots(prompt, shot_lengths=None, length_seconds=5.0,
+                story_beats="", total_seconds=None):
+    """Plan the timeline's shots, then settle their cameras for the cut.
+
+    The writer gives each shot its own camera, so two neighbours in one scene
+    can land on one camera position and render as a jump cut. The backstop
+    runs here, before the timeline, the storyboards and the shot prompts read
+    the plan, so the editor shows the camera each shot really renders from.
+    """
+    shots = plan_shots(
+        prompt, shot_lengths, length_seconds,
+        story_beats=story_beats, total_seconds=total_seconds,
+    )
+    return vary_shot_camera_angles(shots)
+
+
 def _shot_prompt(text, local_index):
     text = str(text or "")
     try:
@@ -7258,6 +7356,14 @@ def _shot_prompt(text, local_index):
          if int(header.group(1)) == int(local_index)),
         None,
     )
+    if selected is None:
+        # A section split out of a longer film keeps the film's numbering, so
+        # the header number need not match the shot's place in the section:
+        # take the line at the shot's position before giving up on the split,
+        # or every shot in the section would render from every other one.
+        position = int(local_index) - 1
+        if 0 <= position < len(headers):
+            selected = position
     if selected is None:
         return prompt
     end = headers[selected + 1].start() if selected + 1 < len(headers) else len(text)
@@ -9723,6 +9829,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         # time is locked to the first shot in a continuous place, so a heading
         # whose hour flips between cuts cannot relight the same set.
         shot_prompt = _shot_prompt(section_text, counts[section_no])
+        shot_prompt = _varied_shot_prompt(shot_prompt, shot)
         locked_time = scene_times.get(shot.get("id"), "")
         if locked_time:
             shot_prompt = _lock_shot_heading_time(shot_prompt, locked_time)
