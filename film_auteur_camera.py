@@ -60,6 +60,10 @@ CAMERA_ANGLE_ALTERNATES = {
     "dutch angle": ("eye-level", "low angle", "high angle"),
     "reverse angle": ("eye-level", "low angle", "high angle"),
 }
+#: The camera a shot line that names none is planned with. A neutral eye-level
+#: wide is the least presumptuous framing, and the variation pass moves the
+#: next shot off it, so two camera-less lines never share a setup.
+FALLBACK_CAMERA = "a wide shot"
 
 
 def camera_angle(camera):
@@ -136,6 +140,7 @@ def camera_angle_table():
         ],
         "text": dict(CAMERA_ANGLE_TEXT),
         "tail": dict(CAMERA_ANGLE_TAIL),
+        "fallback": FALLBACK_CAMERA,
         "alternates": {
             name: list(values) for name, values in CAMERA_ANGLE_ALTERNATES.items()
         },
