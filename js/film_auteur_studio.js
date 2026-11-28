@@ -1683,7 +1683,13 @@ function applyPublishedProjectState(node, project) {
     : null;
   next.playhead = round3(clamp(Number(next.playhead) || 0, 0, Number(next.duration) || 0));
   state.selected = next.selected || null;
-  state.zoom = clamp(Number(next.zoom) || state.zoom || DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM);
+  // Zoom is view state, like the folds and the open view above: a publish comes
+  // from a run queued earlier and carries the zoom the editor had when it was
+  // queued, so taking it would snap the timeline back under the user every time
+  // a shot finishes. The editor's own zoom stands, and the project copy is kept
+  // in step so the next save stores the view on screen.
+  state.zoom = clamp(Number(state.zoom) || Number(next.zoom) || DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM);
+  next.zoom = round3(state.zoom);
   if (statusOnly) {
     // Rebase the baseline on the published state without adding a step. Existing
     // snapshots stay undoable, and a pending redo branch stays available.
