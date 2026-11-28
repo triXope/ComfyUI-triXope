@@ -854,16 +854,41 @@ function planShots(node, { fromProject = true } = {}) {
   const beatHeaders = [...beatText.matchAll(/\[\s*shot\s+(\d+)\s*\]/gi)].map((match) => Number(match[1]));
   const beatCount = beatHeaders.length ? Math.max(...beatHeaders) : 0;
   // Count first: a wired story_length is split across every planned shot.
-  const counts = sections.map((section) => {
+  const planWarnings = [];
+  const counts = sections.map((section, sectionIndex) => {
     const headers = [...section.matchAll(/\[\s*shot\s+(\d+)\s*\]/gi)];
     // The headers are the shots, whatever numbers they carry: a section split
     // out of a longer film keeps the film's numbering, and reading the gaps as
     // shots would plan empty rows that split the whole section.
-    if (headers.length) return headers.length;
-    let count = 1;
-    if (sections.length === 1) {
-      count = Math.max(count, beatCount);
-      if (lengths) count = Math.max(count, lengths.length);
+    const lineCount = new Set(headers.map((match) => Number(match[1]))).size;
+    let count = lineCount;
+    const reasons = [];
+    if (!headers.length) {
+      count = 1;
+      if (sections.length === 1) {
+        if (beatCount > count) {
+          count = beatCount;
+          reasons.push("story beats");
+        }
+        if (lengths && lengths.length > count) {
+          count = lengths.length;
+          reasons.push("shot lengths");
+        }
+      }
+    }
+    if (count > 1 && count > lineCount) {
+      // A row with no line of its own would render the whole section again.
+      // Keep only the rows that have their own line and report the mismatch;
+      // never plan a duplicate of the section.
+      const requested = count;
+      count = Math.max(1, lineCount);
+      const source = reasons.join(" and ") || "the shot list";
+      const lines = lineCount
+        ? `${lineCount} [Shot N] line${lineCount === 1 ? "" : "s"}`
+        : "no [Shot N] lines";
+      planWarnings.push(
+        `section ${sectionIndex + 1} asks for ${requested} shots from ${source} but has ${lines}; planning ${count} so no row repeats the whole section`,
+      );
     }
     return count;
   });
@@ -915,6 +940,12 @@ function planShots(node, { fromProject = true } = {}) {
     }
   }
   varyShotCameras(shots);
+  if (planWarnings.length) {
+    for (const message of planWarnings) {
+      console.warn(`[FilmAuteurStudio] plan: ${message}`);
+    }
+    shots.planWarnings = planWarnings;
+  }
   return shots;
 }
 
@@ -1673,15 +1704,20 @@ function applyPublishedProjectState(node, project) {
   state.missingSegments = Array.isArray(next.missing_segments)
     ? next.missing_segments
     : [];
-  // The published playhead and selection describe the timeline it was published
-  // with, and the merge can have made that timeline shorter or dropped a shot.
-  // Clamp both to the timeline that actually landed.
+  // The published selection describes the timeline it was published with, and
+  // the merge can have dropped that shot; keep it only when it survived.
   const shotIds = new Set(next.shots.map((shot) => shot?.id).filter(Boolean));
   const adjustmentIds = new Set(projectAdjustments(next).map((entry) => entry.id));
   next.selected = shotIds.has(next.selected) || adjustmentIds.has(next.selected)
     ? next.selected
     : null;
-  next.playhead = round3(clamp(Number(next.playhead) || 0, 0, Number(next.duration) || 0));
+  // The playhead is view state too, and the publish carries the one the run
+  // was queued with. Taking it would snap the editor back every time a shot
+  // finishes, so the live playhead stands and is only clamped to the timeline
+  // that landed. The nullish fallback keeps a playhead parked at zero from
+  // falling back to the queued value.
+  const livePlayhead = previous.playhead ?? next.playhead;
+  next.playhead = round3(clamp(Number(livePlayhead) || 0, 0, Number(next.duration) || 0));
   state.selected = next.selected || null;
   // Zoom is view state, like the folds and the open view above: a publish comes
   // from a run queued earlier and carries the zoom the editor had when it was
@@ -3291,6 +3327,60 @@ function findSceneHeading(line) {
   return null;
 }
 
+// The scene run: a cut inside one place at one locked hour keeps the camera's position, so the
+// section a prompt splits the scene into is not a new run. A new place, a named hour that differs,
+// and a deliberate clock jump each start one. film_auteur_studio_plan._scene_place and its
+// neighbours apply the same reading; tests/test_film_auteur_studio_camera_parity.py keeps them in
+// step.
+const SCENE_HOUR_SUFFIX = /[-\u2013\u2014]\s*(DAY|NIGHT|DAWN|DUSK|MORNING|AFTERNOON|EVENING|MIDNIGHT|MAGIC HOUR)\s*$/i;
+const SCENE_TIME_WORD = "(?:MORNING|AFTERNOON|EVENING|NIGHT|DAY|DAWN|DUSK)";
+const SCENE_TIME_JUMP_PHRASE = `(?:(?:THE\\s+)?(?:NEXT|FOLLOWING)\\s+${SCENE_TIME_WORD}|(?:A\\s+)?(?:MOMENTS?\\s+)?LATER(?:\\s+THAT\\s+(?:SAME\\s+)?${SCENE_TIME_WORD})?)`;
+const SCENE_TIME_JUMP_SUFFIX = new RegExp(`[-\\u2013\\u2014]\\s*(?<jump>${SCENE_TIME_JUMP_PHRASE})\\s*$`, "i");
+const SCENE_TIME_SUFFIX = new RegExp(
+  `\\s*[-\\u2013\\u2014]\\s*(?:${SCENE_TIME_JUMP_PHRASE}|CONTINUOUS|LATER|MORNING|AFTERNOON|EVENING|NIGHT|DAY|DAWN|DUSK|MIDNIGHT|MAGIC HOUR)\\s*$`,
+  "i",
+);
+
+function sceneHeadingForShot(shot) {
+  if (!shot || typeof shot !== "object") return "";
+  for (const field of ["heading", "action", "description", "prompt"]) {
+    const text = String(shot[field] || "");
+    if (!SCENE_SLUG.test(text)) continue;
+    const heading = sceneHeadingAt(text, 0);
+    if (heading.trim()) return heading;
+  }
+  return "";
+}
+
+function sceneHourForShot(shot) {
+  const heading = sceneHeadingForShot(shot);
+  const found = SCENE_HOUR_SUFFIX.exec(heading);
+  if (found) return found[1].toUpperCase();
+  const jumped = SCENE_TIME_JUMP_SUFFIX.exec(heading);
+  if (jumped) {
+    const words = jumped.groups.jump.toUpperCase().split(/\s+/);
+    for (const word of ["MORNING", "AFTERNOON", "EVENING", "NIGHT", "DAY", "DAWN", "DUSK"]) {
+      if (words.includes(word)) return word;
+    }
+  }
+  return "";
+}
+
+function sceneTimeJump(shot) {
+  return SCENE_TIME_JUMP_SUFFIX.test(sceneHeadingForShot(shot));
+}
+
+function scenePlaceForShot(shot) {
+  let place = sceneHeadingForShot(shot);
+  while (place) {
+    const stripped = place.replace(SCENE_TIME_SUFFIX, "").trim();
+    if (stripped === place) break;
+    place = stripped;
+  }
+  return place.toUpperCase().split(/\s+/).filter(Boolean).join(" ");
+}
+
+
 function shotDescriptionBody(prompt) {
   const text = String(prompt || "");
   const lines = text.split(/\r?\n/);
@@ -3503,35 +3593,69 @@ function reframeCameraAngle(camera, match, angle) {
 
 function varyShotCameras(shots) {
   if (!Array.isArray(shots)) return shots;
-  const runs = [];
-  let last;
+  let runStarted = false;
+  let previousSection;
+  let place = "";
+  let locked = "";
+  let previous = null;
+  let turn = 0;
   for (const shot of shots) {
     if (!shot || typeof shot !== "object") continue;
-    if (!runs.length || shot.section !== last) {
-      runs.push([]);
-      last = shot.section;
+    const section = shot.section;
+    const boundary = runStarted && section !== previousSection;
+    const shotPlace = scenePlaceForShot(shot);
+    const ownHour = sceneHourForShot(shot);
+    const jumped = sceneTimeJump(shot);
+    // The hour this shot plays at if it continues the current place run. A
+    // named hour at the head of a new section is the writer's new scene, so it
+    // is not inherited from the previous section's lock.
+    let shotLocked;
+    if (shotPlace) {
+      if (jumped || (boundary && ownHour)) shotLocked = ownHour;
+      else if (shotPlace === place) shotLocked = locked || ownHour;
+      else shotLocked = ownHour;
+    } else {
+      shotLocked = jumped ? ownHour : (locked || ownHour);
     }
-    runs[runs.length - 1].push(shot);
-  }
-  for (const run of runs) {
-    let previous = null;
-    let turn = 0;
-    for (const shot of run) {
-      const camera = String(shot.camera || "").replace(/\s+/g, " ").trim();
-      if (!camera) {
-        // A shot that writes no camera has no framing to repeat.
-        previous = null;
-        continue;
+    let newRun = !runStarted;
+    if (boundary && !newRun) {
+      if (!shotPlace || !place || shotPlace !== place || jumped || shotLocked !== locked) {
+        newRun = true;
       }
-      let [angle, match] = cameraAngle(camera);
-      if (previous !== null && angle === previous) {
-        const choices = CAMERA_ANGLE_ALTERNATES[angle] || ["eye-level"];
-        shot.camera = reframeCameraAngle(camera, match, choices[turn % choices.length]);
-        turn += 1;
-        angle = cameraAngle(shot.camera)[0];
-      }
-      previous = angle;
     }
+    if (newRun) {
+      previous = null;
+      turn = 0;
+      // An unknown place starts a blank run: it cannot claim the set around
+      // it, so the next known place still starts its own run.
+      place = shotPlace;
+      locked = ownHour;
+      runStarted = true;
+    } else if (shotPlace) {
+      if (shotPlace !== place || jumped) {
+        place = shotPlace;
+        locked = ownHour;
+      } else if (!locked) {
+        locked = ownHour;
+      }
+    } else if (jumped) {
+      locked = ownHour;
+    }
+    previousSection = section;
+    const camera = String(shot.camera || "").replace(/\s+/g, " ").trim();
+    if (!camera) {
+      // A shot that writes no camera has no framing to repeat.
+      previous = null;
+      continue;
+    }
+    let [angle, match] = cameraAngle(camera);
+    if (previous !== null && angle === previous) {
+      const choices = CAMERA_ANGLE_ALTERNATES[angle] || ["eye-level"];
+      shot.camera = reframeCameraAngle(camera, match, choices[turn % choices.length]);
+      turn += 1;
+      angle = cameraAngle(shot.camera)[0];
+    }
+    previous = angle;
   }
   return shots;
 }
