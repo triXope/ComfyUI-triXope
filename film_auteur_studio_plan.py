@@ -29,6 +29,37 @@ import time
 
 FPS_VALUES = [8, 12, 16, 24, 25, 30, 48, 50, 60]
 
+
+def _timeline_number(value, fallback=0.0):
+    """A finite timeline number, or ``fallback`` for anything unreadable.
+
+    Timeline state travels through the workflow, the editor's JSON and the
+    project file, so a saved clip can carry a null, a numeric string or a value
+    an earlier layout wrote. Repairing one bad number here keeps it from
+    failing a whole run: the plan's own length takes its place.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    if number != number or number in (float("inf"), float("-inf")):
+        return fallback
+    return number
+
+
+def _timeline_int(value, fallback=0):
+    """``value`` as an int, or ``fallback`` when it is not a finite number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def _timeline_items(value):
+    """A list or tuple as a list; any other saved value is an empty list."""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 _SHOT_HEADER = re.compile(r"\[\s*shot\s+(\d+)\s*\]", re.IGNORECASE)
 _PIPE_SPLIT = re.compile(r"\s*\|\s*")
 # Where one shot's line ends: the next shot, or the H3 sections that follow the shot lines.
@@ -114,7 +145,7 @@ def _clause_heads_camera(clause):
 # not forget which shots are already rendered, how they are graded, or the text
 # the user rewrote for them.
 _KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx",
-                    "volume")
+                    "volume", "preview_prompt")
 
 #: The grade controls one clip or adjustment layer carries. Every one of them is
 #: zero at its neutral setting, so an untouched clip is passed through.
@@ -202,12 +233,16 @@ def adjustment_at(project, seconds):
     The layer sits above every video track, so its grade applies to whatever the
     tracks below composited to, never to one clip of them.
     """
+    moment = _timeline_number(seconds, None)
+    if moment is None:
+        return None
+    entries = project.get("adjustments") if isinstance(project, dict) else None
     best = None
-    for entry in (project or {}).get("adjustments") or []:
+    for entry in _timeline_items(entries):
         if not isinstance(entry, dict):
             continue
         span = normalize_adjustment(entry)
-        if seconds + 0.0005 < span["start"] or seconds >= span["end"] - 0.0005:
+        if moment + 0.0005 < span["start"] or moment >= span["end"] - 0.0005:
             continue
         if span["strength"] <= 0.001 or not has_color_fx(span["color_fx"]):
             continue
@@ -337,7 +372,9 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
     """
     sections = split_sections(prompt)
     lengths = shot_length_values(shot_lengths)
-    default_seconds = max(0.5, float(length_seconds or 5.0))
+    # The length widget is a number, but a saved workflow or a headless call
+    # can carry an empty or unreadable value; the plan still needs a length.
+    default_seconds = max(0.5, _timeline_number(length_seconds or 5.0, 5.0))
     beats_text = str(story_beats or "")
     beat_headers = sorted({int(number) for number in _SHOT_HEADER.findall(beats_text)})
     beat_count = max(beat_headers) if beat_headers else 0
@@ -418,7 +455,7 @@ def beats_for_shot(story_beats, shot_index, shot_count):
     try:
         index = int(shot_index)
         count = int(shot_count)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return ""
     if index < 1 or count < 1:
         return ""
@@ -432,8 +469,14 @@ def beats_for_shot(story_beats, shot_index, shot_count):
     for line in lines:
         header = re.match(r"^\[\s*shot\s+(\d+)\s*\]", line, flags=re.IGNORECASE)
         if header:
-            current = int(header.group(1))
-            numbered.setdefault(current, []).append(line)
+            number = int(header.group(1))
+            if number in numbered:
+                # A repeated header is a duplicate block: the first one wins,
+                # so a copy pasted into the sheet never speaks its beats twice.
+                current = None
+                continue
+            current = number
+            numbered[current] = [line]
         elif current is not None:
             # A block runs from its own header to the next one: the timed
             # beat lines under it belong to this shot.
@@ -590,49 +633,72 @@ def merge_project(state, shots, fps, name=""):
     selection and the project name come from the editor, which owns them.
     """
     state = state if isinstance(state, dict) else {}
+    saved_shots = _timeline_items(state.get("shots"))
     previous = {}
-    for shot in state.get("shots") or []:
+    for shot in saved_shots:
         if isinstance(shot, dict) and shot.get("id"):
             previous[shot["id"]] = shot
     # A plan can be empty while the project is not: a prompt socket with no saved
     # run yet, or a stale widget. An empty plan never deletes the timeline.
+    # Only a shot with an id can be merged or named in the timeline order; a
+    # stray entry in a saved plan is dropped instead of failing the layout.
+    shots = [
+        shot for shot in _timeline_items(shots)
+        if isinstance(shot, dict) and shot.get("id")
+    ]
     if not shots:
-        shots = [shot for shot in state.get("shots") or []
+        shots = [shot for shot in saved_shots
                  if isinstance(shot, dict) and shot.get("id")]
     ordered = []
-    by_id = {shot.get("id"): shot for shot in shots}
-    for shot_id in state.get("order") or []:
+    by_id = {
+        shot.get("id"): shot for shot in shots if isinstance(shot, dict)
+    }
+    for shot_id in _timeline_items(state.get("order")):
         shot = by_id.get(shot_id)
         if shot is not None and shot not in ordered:
             ordered.append(shot)
     for shot in shots:
-        if shot not in ordered:
+        if isinstance(shot, dict) and shot not in ordered:
             ordered.append(shot)
-    shots = ordered
-    try:
-        video_tracks = max(1, min(int(state.get("video_tracks") or 1), 8))
-    except (TypeError, ValueError):
-        video_tracks = 1
-    try:
-        audio_tracks = max(1, min(int(state.get("audio_tracks") or 1), 8))
-    except (TypeError, ValueError):
-        audio_tracks = 1
+    # An id names one clip on the timeline. A hand-edited or half-merged
+    # project can list the same id twice with different fields; keeping the
+    # first leaves one clip in the slot instead of rendering it twice.
+    unique = []
+    seen_ids = set()
+    for shot in ordered:
+        if shot.get("id") in seen_ids:
+            continue
+        seen_ids.add(shot.get("id"))
+        unique.append(shot)
+    shots = unique
+    video_tracks = max(1, min(_timeline_int(state.get("video_tracks"), 1), 8))
+    audio_tracks = max(1, min(_timeline_int(state.get("audio_tracks"), 1), 8))
     merged = []
     for shot in shots:
         entry = dict(shot)
-        old = previous.get(shot["id"]) or {}
+        old = previous.get(shot.get("id")) or {}
         for field in _KEPT_SHOT_FIELDS:
             if field in old:
                 entry[field] = old[field]
-        try:
-            entry["video_track"] = max(0, min(int(entry.get("video_track") or 0), video_tracks - 1))
-        except (TypeError, ValueError):
-            entry["video_track"] = 0
-        try:
-            entry["audio_track"] = max(0, min(int(entry.get("audio_track") or 0), audio_tracks - 1))
-        except (TypeError, ValueError):
-            entry["audio_track"] = 0
-        entry["start"] = entry.get("start") or 0.0
+        entry["video_track"] = max(
+            0, min(_timeline_int(entry.get("video_track"), 0), video_tracks - 1),
+        )
+        entry["audio_track"] = max(
+            0, min(_timeline_int(entry.get("audio_track"), 0), audio_tracks - 1),
+        )
+        # The timeline owns both layout numbers, so a clip saved with a null,
+        # a string or a zero length is repaired here once. An unreadable start
+        # becomes zero, and an unreadable or non-positive duration falls back
+        # to the planned length, because a clip must occupy time before
+        # anything can be laid out around it.
+        planned = _timeline_number(shot.get("duration"), 0.0)
+        duration = _timeline_number(entry.get("duration"), planned)
+        entry["duration"] = round(
+            max(0.5, duration if duration > 0 else planned), 3,
+        )
+        entry["start"] = round(
+            max(0.0, _timeline_number(entry.get("start"), 0.0)), 3,
+        )
         merged.append(entry)
     # Each video track lays out on its own, so V2 can overlap V1. Within a
     # track a clip keeps its place and touching clips never overlap.
@@ -641,16 +707,12 @@ def merge_project(state, shots, fps, name=""):
         by_track.setdefault(entry["video_track"], []).append(entry)
     total = 0.0
     for track in by_track.values():
-        track.sort(key=lambda item: float(item.get("start") or 0.0))
+        track.sort(key=lambda item: item["start"])
         cursor = 0.0
         for entry in track:
-            try:
-                kept_start = float(entry.get("start") or 0.0)
-            except (TypeError, ValueError):
-                kept_start = 0.0
-            start = max(cursor, kept_start)
+            start = max(cursor, entry["start"])
             entry["start"] = round(start, 3)
-            cursor = start + float(entry["duration"])
+            cursor = start + entry["duration"]
             entry["end"] = round(cursor, 3)
             total = max(total, cursor)
     total = round(total, 3)
@@ -698,7 +760,7 @@ def merge_project(state, shots, fps, name=""):
         "tab": str(state.get("tab") or "models"),
         "card_open": dict(state.get("card_open"))
         if isinstance(state.get("card_open"), dict) else {},
-        "fps": int(fps),
+        "fps": _timeline_int(fps, 24),
         "video_tracks": video_tracks,
         "audio_tracks": audio_tracks,
         # The adjustment layer sits above every video track and grades whatever
@@ -717,9 +779,13 @@ def merge_project(state, shots, fps, name=""):
 
 def project_summary(project):
     """One log line describing a plan, used by the node's console output."""
-    shots = project.get("shots") or []
+    project = project if isinstance(project, dict) else {}
+    shots = project.get("shots")
+    count = len(shots) if isinstance(shots, (list, tuple)) else 0
     return "%d shot(s), %.2fs at %d fps" % (
-        len(shots), float(project.get("duration") or 0.0), int(project.get("fps") or 24),
+        count,
+        _timeline_number(project.get("duration"), 0.0),
+        _timeline_int(project.get("fps"), 24),
     )
 
 

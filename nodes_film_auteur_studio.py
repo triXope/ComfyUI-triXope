@@ -512,12 +512,33 @@ def _setting_choices_json():
     return json.dumps(_writer_lists().get("settings") or [])
 
 
+def _ui_action(raw):
+    """Split ``ui_action`` into its action word and its target.
+
+    The editor queues one action per run. ``shot:<id>``, ``regenerate:<id>``,
+    ``asset:<key>:<name>``, ``voice:<name>`` and ``reset:<scope>`` carry a
+    target; the aliases (``render_shot``, ``regenerate_asset``,
+    ``regenerate_voice``) take the same target in the same place. Reading the
+    word once here is what keeps an aliased action with a target from being
+    read as an action of its own, which no branch handles and which used to
+    fall through to a whole-film render.
+    """
+    text = str(raw or "").strip()
+    word, _separator, target = text.partition(":")
+    return word.strip().lower(), unquote(target).strip()
+
+
 def _coerce_shot_lengths(value):
-    """Accept the writer's list, a single number, or nothing."""
+    """Accept the writer's list, a single number, a text list, or nothing."""
     if value is None:
         return None
     if isinstance(value, (int, float)):
         return [int(value)]
+    if isinstance(value, str):
+        # A saved project can carry the writer's array as text ("5, 4"): read
+        # the numbers it names instead of taking its characters one by one,
+        # which would plan a 12-second shot as two shots of 1 and 2 seconds.
+        value = [part for part in re.split(r"[,;\s]+", value.strip()) if part]
     lengths = []
     for item in list(value):
         try:
@@ -1026,7 +1047,7 @@ class FilmAuteurStudio(io.ComfyNode):
         prompt_text = str(kwargs.get("prompt_text") or "")
         story_beats_text = str(kwargs.get("story_beats_text") or "")
         raw_action = str(ui_action or "inspect").strip()
-        action = (raw_action.split(":", 1)[0] if ":" in raw_action else raw_action).lower()
+        action, action_target = _ui_action(raw_action)
         # One project-file read per run, shared by the write-record and asset
         # repairs: whichever needs the file parses it, and neither reads twice.
         payloads = {}
@@ -1240,8 +1261,7 @@ class FilmAuteurStudio(io.ComfyNode):
             # would return and the first click would look like it did nothing.
             # Nothing is published here either; the reset publishes its own
             # emptied set below, once the files are gone.
-            raw_ui = str(ui_action or "").strip().lower()
-            resetting = raw_ui == "reset" or raw_ui.startswith("reset:")
+            resetting = action == "reset"
             # A write just replaced the film: nothing from an earlier project
             # snapshot or project file may put the previous screenplay's
             # references, storyboards or finished clips back into it.
@@ -1312,37 +1332,32 @@ class FilmAuteurStudio(io.ComfyNode):
                 else "%s -> %.2f MP" % (latent_upscale_setting, float(kwargs.get("scale_to_megapixels") or 1.4)),
             )
         )
-        raw_action = str(ui_action or "inspect").strip()
         voice_target = ""
         shot_target = ""
         asset_target = ""
         reset_scope = ""
-        if raw_action.startswith("voice:"):
-            action = "voice"
-            voice_target = unquote(raw_action[6:]).strip()
-        elif raw_action.startswith("shot:"):
-            action = "shot"
-            shot_target = unquote(raw_action[5:]).strip()
-        elif raw_action.startswith("regenerate:"):
-            action = "regenerate"
-            shot_target = unquote(raw_action[11:]).strip()
-        elif raw_action.startswith("asset:"):
-            action = "asset"
-            asset_target = unquote(raw_action[6:]).strip()
-        elif raw_action.startswith("reset:"):
-            action = "reset"
-            reset_scope = unquote(raw_action[6:]).strip().lower()
-        else:
-            action = raw_action.lower()
+        if action in ("voice", "regenerate_voice"):
+            voice_target = action_target
+        elif action in ("shot", "render_shot"):
+            shot_target = action_target
+        elif action == "regenerate":
+            shot_target = action_target
+        elif action in ("asset", "regenerate_asset"):
+            asset_target = action_target
+        elif action == "reset":
+            reset_scope = action_target.lower()
         generate_references = action in ("references", "generate_references")
         generate_storyboards = action in ("storyboards", "generate_storyboards")
         # Nothing to render yet. Asset actions still run below, so a new project
         # can generate references and storyboards before its first plan.
-        if fresh and action in ("inspect", "render", "export", "shot", "regenerate"):
+        if fresh and action in (
+            "inspect", "render", "export", "shot", "render_shot", "regenerate",
+        ):
             print("[FilmAuteurStudio] %s has no shots yet; press Re-plan (or write "
                   "the film's prompt) to plan it" % (project.get("name") or "this project"))
             return io.NodeOutput(json.dumps([]), None)
-        if (node_id and action in ("inspect", "render", "shot", "regenerate")
+        if (node_id
+                and action in ("inspect", "render", "shot", "render_shot", "regenerate")
                 and all(value is not None for value in (model, clip, video_vae, audio_vae))
                 and not (generate_references or generate_storyboards)):
             if not _ensure_mode_assets(
@@ -1567,6 +1582,13 @@ class FilmAuteurStudio(io.ComfyNode):
             print("[FilmAuteurStudio] export finished: %s" % export_asset["file"])
             return io.NodeOutput(
                 json.dumps([]), _project_audio(project.get("shots") or [], fps),
+            )
+        if action not in ("inspect", "render"):
+            # Everything else this node can do has its own branch above.
+            # Falling through here would spend a whole-film render on a command
+            # this version does not know, so name the action that arrived.
+            raise ValueError(
+                "[FilmAuteurStudio] unknown action: %r" % raw_action
             )
         segments = ""
         if node_id and all(value is not None for value in (model, clip, video_vae, audio_vae)):
@@ -2912,8 +2934,13 @@ def _concat_shot_audio(shots, overlap_frames=0, fps=24):
     for shot, chunk in zip(shots, chunks):
         if chunk is None:
             # Keep a missing shot's silence in place so later audio does not slide
-            # forward under the wrong part of the timeline.
-            samples = max(0, round(float(shot.get("duration") or 0.0) * sample_rate))
+            # forward under the wrong part of the timeline. A saved length that
+            # is unreadable or negative occupies no time instead of failing.
+            try:
+                seconds = float(shot.get("duration") or 0.0)
+            except (TypeError, ValueError):
+                seconds = 0.0
+            samples = max(0, round(max(0.0, seconds) * sample_rate))
             chunk = np.zeros((channels, samples), dtype=np.float32)
         elif chunk.shape[0] < channels:
             padding = np.repeat(chunk[-1:], channels - chunk.shape[0], axis=0)
@@ -3912,18 +3939,52 @@ def _column_runs(active, merge_gap):
     return merged
 
 
+def _sheet_panel_grid(centres, columns, panels, tolerance):
+    """How many lines sit on an even ``panels`` grid, and whether it is whole.
+
+    A sheet of ``panels`` panels has a divider at every ``columns * index /
+    panels``; a layout missing one of them is not that layout, however many
+    lines it does have. The returned count is how many candidate lines lie on
+    the grid, so the layout that explains the most of what was drawn wins.
+    """
+    if panels < 2:
+        return 0, False
+    limit = tolerance * float(columns)
+    explained = 0
+    covered = [False] * (panels - 1)
+    for centre in centres:
+        nearest = min(
+            range(1, panels),
+            key=lambda index: abs(centre - columns * index / float(panels)),
+        )
+        if abs(centre - columns * nearest / float(panels)) <= limit:
+            explained += 1
+            covered[nearest - 1] = True
+    return explained, all(covered)
+
+
 #: How wide a window of columns finds the backdrop a bar sits on, as a fraction
 #: of the frame width. Wider than a few bars together, narrower than a panel.
 _SHEET_BAR_WINDOW = 0.13
 #: A bar is a thin line: anything wider than this fraction of the width is part
-#: of a view, not a divider.
-_SHEET_BAR_WIDTH_MAX = 0.025
+#: of a view, not a divider. A separator may be drawn as two or three lines
+#: close together, which read as one band; an off-grid band is still rejected
+#: when the panel count is measured.
+_SHEET_BAR_WIDTH_MAX = 0.04
 #: How far a bar has to stand above the other columns, as a fraction of the
 #: strongest line in the frame, to count as a divider.
 _SHEET_BAR_CONTRAST = 0.35
 #: The strongest line must stand at least this far from the backdrop before the
 #: frame is measured at all; below it the frame is flat, or only grain.
 _SHEET_BAR_MIN_CONTRAST = 0.06
+#: Real dividers cut the sheet into equal panels, so a line off that even
+#: grid is decoration: a separator drawn as two or three lines, a panel
+#: frame, or the edge of a figure that reaches both the top and bottom of
+#: the sheet. A line may sit this far from its grid position, as a fraction
+#: of the frame width.
+_SHEET_DIVIDER_TOLERANCE = 0.04
+#: The most panels a turnaround can hold; past it the still is not a sheet.
+_SHEET_PANELS_MAX = 8
 
 
 def _local_median(values, window):
@@ -3980,15 +4041,22 @@ def _sheet_bar_runs(profile):
 def _sheet_panel_count(images):
     """How many panels a generated character sheet actually contains.
 
-    The sheet is divided by full-height vertical bars, so the count is the bars
-    plus one. That is the only part of the layout the model draws the same way
+    The sheet is divided by full-height vertical bars, but the count is not the
+    bars plus one: a separator is often drawn as two or three lines, a panel
+    can carry a frame, and the edge of a figure that reaches the top and the
+    bottom of the sheet reads as a line too. Those extra lines once made a
+    correct four-panel sheet count as six or ten, which rendered it again for
+    nothing. Real dividers cut the sheet into equal panels, so only a whole,
+    evenly spaced set of them is a layout, and decoration off that grid is
+    ignored. Bars are also the part of the layout the model draws the same way
     every time: bodies are shaded however the render likes, and a body used to
     be measured by how much its columns varied from top to bottom, which read a
     flat garment as an empty column (one panel counted twice) and a shaded bar
     as a body (two panels counted once). Bars do not care how a figure is lit.
 
-    Returns the count, or None when no bar can be measured, so an unmeasurable
-    still is kept instead of being rendered again.
+    Returns the count, or None when no whole even layout accounts for at least
+    half the lines drawn, so an unmeasurable still is kept instead of being
+    rendered again.
     """
     import numpy as np
     # A real still is 7392x3168; a strided view is all this needs, so the
@@ -4017,7 +4085,24 @@ def _sheet_panel_count(images):
     bars = _sheet_bar_runs(profile)
     if not bars:
         return None
-    return len(bars) + 1
+    columns = int(profile.shape[1])
+    centres = [(first + last) / 2.0 for first, last in bars]
+    best = None
+    for panels in range(2, _SHEET_PANELS_MAX + 1):
+        explained, whole = _sheet_panel_grid(
+            centres, columns, panels, _SHEET_DIVIDER_TOLERANCE,
+        )
+        # A whole layout that explains the most lines wins. A sheet whose
+        # dividers do not divide evenly has no whole layout at all, so it is
+        # left alone: rendering it again could not make its panels even.
+        if whole and (best is None or explained > best[0]):
+            best = (explained, panels)
+    # A layout that leaves most of the drawn lines unexplained is not this
+    # sheet's layout, however well the few it does explain line up: without
+    # this, any single line near the middle read as a two-panel sheet.
+    if best is None or best[0] * 2 < len(centres):
+        return None
+    return best[1]
 
 
 def _h3_image_digest(*, cached, force, prompt, settings_signature, project_path,
@@ -7343,10 +7428,29 @@ _SHOT_SPOKEN_LINE_RE = re.compile(
 )
 
 
+def _same_utterance(left_speaker, left_line, right_speaker, right_line):
+    """Whether two quotes are the same words from the same (or unknown) voice."""
+    def words(value):
+        return " ".join(str(value or "").split()).casefold().strip(" .!?\u2026")
+
+    if words(left_line) != words(right_line):
+        return False
+    left = " ".join(str(left_speaker or "").split()).casefold()
+    right = " ".join(str(right_speaker or "").split()).casefold()
+    return not left or not right or left == right
+
+
 def _shot_spoken_lines(prompt, beats=""):
-    """The (speaker, delivery, line) triples a shot's text speaks."""
+    """The (speaker, delivery, line) triples a shot's text speaks.
+
+    The beat sheet and the shot's action prose often quote the same line -- the
+    beats with its delivery, the action without -- so a copy from one source is
+    married to the other instead of being spoken a second time. Repeats inside
+    one source are kept: those are the shot's own words.
+    """
     spoken = []
     for source in (str(beats or ""), str(prompt or "")):
+        first_in_source = len(spoken)
         for match in _SHOT_SPEECH_RE.finditer(source):
             window = _SHOT_SLUG_RE.sub(
                 " ", source[max(0, match.start() - 90):match.start()]
@@ -7364,8 +7468,18 @@ def _shot_spoken_lines(prompt, beats=""):
             delivery = " ".join((match.group("delivery") or "").split())
             line = " ".join(match.group("line").split())
             entry = (speaker, delivery, line)
-            if entry not in spoken:
+            copy = next(
+                (index for index, (kept_speaker, _delivery, kept_line)
+                 in enumerate(spoken[:first_in_source])
+                 if _same_utterance(kept_speaker, kept_line, speaker, line)),
+                None,
+            )
+            if copy is None:
                 spoken.append(entry)
+                continue
+            # The beat sheet usually carries the delivery the action line omits.
+            kept_speaker, kept_delivery, kept_line = spoken[copy]
+            spoken[copy] = (kept_speaker or speaker, kept_delivery or delivery, kept_line)
     return spoken
 
 
@@ -8948,17 +9062,26 @@ _MIN_SHOT_SECONDS = 0.5
 def _edge_seconds(shot, name):
     """One trim or extension tally in seconds, tolerant of stale project files."""
     try:
-        return max(0.0, round(float(shot.get(name) or 0.0), 3))
+        value = float(shot.get(name) or 0.0)
     except (TypeError, ValueError):
         return 0.0
+    # A project file can carry Infinity or NaN (JSON reads both), and neither
+    # names seconds of trim or material to generate.
+    if value != value or value in (float("inf"), float("-inf")):
+        return 0.0
+    return max(0.0, round(value, 3))
 
 
 def _shot_media_duration(shot):
     """How long the segment file itself is, before trims and pending material."""
     try:
-        return max(0.0, float(shot.get("source_duration") or shot.get("duration") or 0.0))
+        value = float(shot.get("source_duration") or shot.get("duration") or 0.0)
     except (TypeError, ValueError):
         return 0.0
+    # A non-finite length has no frame on disk to decode or splice against.
+    if value != value or value in (float("inf"), float("-inf")):
+        return 0.0
+    return max(0.0, value)
 
 
 def _shot_edge_plan(shot):
@@ -9861,6 +9984,11 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 _publish_project(node_id, project)
                 try:
                     for side in ("head", "tail"):
+                        # The head side replaces the file before the tail side
+                        # reads it, so the tail's join, its edge window and its
+                        # keyframe are planned from the clip as it is now, not
+                        # from the length it had before this run.
+                        plan = _shot_edge_plan(shot)
                         pending = plan["extend_%s" % side]
                         if pending <= 0.001:
                             continue
@@ -10356,7 +10484,7 @@ def _project_track_counts(project):
     def count(value):
         try:
             return max(1, min(int(value or 1), 8))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 1
     return count(project.get("video_tracks")), count(project.get("audio_tracks"))
 
@@ -10364,7 +10492,7 @@ def _project_track_counts(project):
 def _shot_track(shot, key, count):
     try:
         return max(0, min(int(shot.get(key) or 0), count - 1))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
