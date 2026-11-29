@@ -517,7 +517,8 @@ def _ui_action(raw):
     """Split ``ui_action`` into its action word and its target.
 
     The editor queues one action per run. ``shot:<id>``, ``regenerate:<id>``,
-    ``asset:<key>:<name>``, ``voice:<name>`` and ``reset:<scope>`` carry a
+    ``upscale:<id>``, ``dlss:<id>``, ``asset:<key>:<name>``, ``voice:<name>``
+    and ``reset:<scope>`` carry a
     target; the aliases (``render_shot``, ``regenerate_asset``,
     ``regenerate_voice``) take the same target in the same place. Reading the
     word once here is what keeps an aliased action with a target from being
@@ -1343,6 +1344,8 @@ class FilmAuteurStudio(io.ComfyNode):
             shot_target = action_target
         elif action == "regenerate":
             shot_target = action_target
+        elif action in ("upscale", "dlss"):
+            shot_target = action_target
         elif action in ("asset", "regenerate_asset"):
             asset_target = action_target
         elif action == "reset":
@@ -1353,6 +1356,7 @@ class FilmAuteurStudio(io.ComfyNode):
         # can generate references and storyboards before its first plan.
         if fresh and action in (
             "inspect", "render", "export", "shot", "render_shot", "regenerate",
+            "upscale", "dlss",
         ):
             print("[FilmAuteurStudio] %s has no shots yet; press Re-plan (or write "
                   "the film's prompt) to plan it" % (project.get("name") or "this project"))
@@ -1535,6 +1539,27 @@ class FilmAuteurStudio(io.ComfyNode):
                 )
             print("[FilmAuteurStudio] voice generation finished; shot render skipped")
             return io.NodeOutput(json.dumps([]), None)
+        if node_id and action in ("upscale", "dlss"):
+            render_settings = dict(kwargs)
+            render_settings["fps"] = fps
+            try:
+                _postprocess_shot(
+                    node_id=node_id, project=project, shot_id=shot_target,
+                    settings=render_settings, kind=action,
+                )
+            finally:
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            print("[FilmAuteurStudio] %s finished: %s" % (action, shot_target))
+            return io.NodeOutput(
+                json.dumps([]), _project_audio(project.get("shots") or [], fps),
+            )
         if node_id and action in ("shot", "render_shot", "regenerate"):
             render_settings = dict(kwargs)
             render_settings["fps"] = fps
@@ -3746,6 +3771,29 @@ def _dlss5_unavailable(runtime_dir=""):
     except Exception as error:  # the runtime itself is a separate download
         return str(error) or "the DLSS 5 runtime was not found"
     return ""
+
+
+def _shot_polish_applied(settings):
+    """Which finishing passes a fresh shot render actually applied.
+
+    The Timeline's Upscale and DLSS5 buttons are offered by these flags, so a
+    pass that was switched off or could not run here must not mark itself as
+    already applied. Upscale Mode falls back exactly as ``_upscale_images``
+    does when its model is missing.
+    """
+    settings = settings if isinstance(settings, dict) else {}
+    mode = str(settings.get("upscale_mode") or "Latent").strip().lower()
+    if mode not in ("off", "latent", "pixel", "both"):
+        mode = "latent"
+    latent_model = str(settings.get("latent_upscale_model") or "None")
+    has_latent_model = latent_model.strip().casefold() not in ("", "none")
+    if mode in ("latent", "both") and not has_latent_model:
+        mode = "pixel" if mode == "both" else "off"
+    upscaled = mode in ("pixel", "latent", "both")
+    dlss5 = bool(settings.get("enable_dlss5")) and not _dlss5_unavailable(
+        settings.get("runtime_dir"),
+    )
+    return upscaled, dlss5
 
 
 def _note_dlss5_unavailable(reason):
@@ -8652,6 +8700,28 @@ def _prompt_section_name(line):
     return match.group(1).casefold() if match else None
 
 
+def _is_palette_definition(definition):
+    """Whether a definition is the film's actual color-palette picture.
+
+    The generated swatch chart is the only definition with this fixed name.
+    A prop or location that merely contains "palette" in its name (a painter's
+    palette, a palette warehouse) is an ordinary reference and must be cited
+    like any other source.
+    """
+    definition = definition if isinstance(definition, dict) else {}
+    return (
+        definition.get("kind") == "picture"
+        and _normalise_reference_name(definition.get("name"))
+        == "color palette reference"
+    )
+
+
+def _definition_named_in_body(definition, body):
+    """Whether the shot prose names this definition's subject."""
+    name = _normalise_reference_name((definition or {}).get("name"))
+    return bool(name) and (" " + name + " ") in body
+
+
 def _clean_prompt_references(prompt, selected_definitions):
     """Remove definitions and retention lines for references that were not loaded."""
     selected_subjects = {
@@ -8731,8 +8801,13 @@ def _select_prompt_reference_plan(assets, prompt, keys, source, allow=None):
     """Return selected assets, rewritten prompt, and the selected definitions.
 
     ``allow`` is a set of subject numbers a definition has to be in to be
-    attached, or ``None`` to attach every cited definition. A keyframe uses
+    attached, or ``None`` to leave the selection unrestricted. A keyframe uses
     it to keep a multi-location scene to the one set it shows.
+
+    A shot with body labels selects only the definitions those labels cite. A
+    shot without labels matches its prose against the definition names instead
+    of attaching the whole film's definitions; the palette always stays because
+    the shared style block grades every shot with it.
     """
     source = str(source or "").casefold()
     if source == "picture":
@@ -8748,26 +8823,49 @@ def _select_prompt_reference_plan(assets, prompt, keys, source, allow=None):
         (definition["kind"], definition["number"]): definition
         for definition in _prompt_subject_definitions(text)
     }
-    cited = []
-    for match in pattern.finditer(text):
-        number = int(match.group(1))
-        if number not in cited:
-            cited.append(number)
     used_subjects, body_sources = _prompt_body_citations(text)
     has_body_citations = bool(used_subjects or body_sources)
+    source_definitions = [
+        definition for definition in definitions.values()
+        if definition["kind"] == source
+    ]
+    if has_body_citations:
+        candidates = [
+            definition for definition in source_definitions
+            if definition["subject"] in used_subjects
+            or (source, definition["number"]) in body_sources
+        ]
+    else:
+        # The definition block is written for the whole film, so a shot line
+        # with no labels used to look like a citation of every definition in
+        # it. Match the shot's own prose against the definition names instead:
+        # a neighborhood shot must not load the foyer and family room made for
+        # another scene. The palette is the exception, because the shared style
+        # block grades every shot with it.
+        body = " " + _normalise_reference_name(_prompt_reference_body(text)) + " "
+        candidates = [
+            definition for definition in source_definitions
+            if _definition_named_in_body(definition, body)
+        ]
+        palettes = [
+            definition for definition in source_definitions
+            if _is_palette_definition(definition)
+        ]
+        candidates += [
+            definition for definition in palettes if definition not in candidates
+        ]
+        if not candidates and len(source_definitions) == 1:
+            candidates = source_definitions
+    if allow is not None:
+        candidates = [
+            definition for definition in candidates
+            if definition["subject"] in allow
+        ]
     selected = []
     selected_definitions = []
     remap = {}
-    for number in cited:
-        definition = definitions.get((source, number))
-        if definition is None:
-            continue
-        if allow is not None and definition["subject"] not in allow:
-            continue
-        if (has_body_citations
-                and definition["subject"] not in used_subjects
-                and (source, number) not in body_sources):
-            continue
+    for definition in candidates:
+        number = definition["number"]
         asset = _resolve_prompt_subject(assets, keys, definition["name"])
         if asset is None:
             continue
@@ -8822,11 +8920,12 @@ def _select_prompt_references(assets, prompt, keys, source):
     Source numbers are not positions in the character/prop list.  A citation is
     resolved to the definition name first, then that name is matched to a
     generated asset.  When the prompt has body subject/source citations, only
-    definitions referenced there are selected; a definitions-only prompt keeps
-    its cited definitions.  Citations without a definition, or definitions
-    without a matching asset, load nothing rather than falling back to list
-    order.  Definitions and retention lines for unselected sources are removed
-    before the prompt is sent to H3.
+    definitions referenced there are selected.  A shot with no body labels is
+    matched by the names in its own prose, so the film-wide definition block
+    cannot attach an unrelated place.  Citations without a definition, or
+    definitions without a matching asset, load nothing rather than falling back
+    to list order.  Definitions and retention lines for unselected sources are
+    removed before the prompt is sent to H3.
     """
     selected, text, selected_definitions = _select_prompt_reference_plan(
         assets, prompt, keys, source,
@@ -10216,6 +10315,109 @@ def _render_single_shot(*, node_id, project, values, assets, shot_id, model,
     )
 
 
+def _postprocess_shot(*, node_id, project, shot_id, settings, kind):
+    """Run one finishing pass over a clip that is already rendered.
+
+    Upscale reprocesses the saved frames with the pixel upscale pass at denoise
+    0; DLSS5 runs the neural pass alone. Neither samples H3 again or touches the
+    clip's sound, duration, trim or timeline place. The shot carries the pass's
+    flag so the Timeline can stop offering that button.
+    """
+    settings = settings if isinstance(settings, dict) else {}
+    shot_id = str(shot_id or "").strip()
+    target = next(
+        (shot for shot in (project.get("shots") or [])
+         if isinstance(shot, dict) and shot.get("id") == shot_id),
+        None,
+    )
+    if target is None:
+        raise RuntimeError("there is no shot named %s" % (shot_id or "(empty)"))
+    if not target.get("segment") or not _asset_exists({"file": target.get("segment")}):
+        raise RuntimeError("shot %s has no rendered clip to finish" % shot_id)
+    # Only a confirmed applied pass is a no-op. A legacy clip has no flag at
+    # all, and a malformed value is not confirmation, so both still run.
+    if kind == "upscale" and target.get("upscaled") is True:
+        return
+    if kind == "dlss" and target.get("dlss5") is True:
+        return
+    if kind not in ("upscale", "dlss"):
+        raise ValueError("unknown finishing pass %r" % (kind,))
+
+    frames = _load_video_frames({"file": target.get("segment")}, sample=False)
+    if frames is None or int(frames.shape[0]) < 1:
+        raise RuntimeError("shot %s decoded to no frames" % shot_id)
+
+    # Keep the clip's own sound: the WAV is the project's copy, and the MP4 is
+    # what the monitor and the export hear.
+    audio = None
+    audio_path = _asset_path({"file": target.get("audio_file")})
+    if not audio_path:
+        audio_path = _asset_path({"file": target.get("segment")})
+    if audio_path and os.path.isfile(audio_path):
+        try:
+            audio = _load_audio_file(audio_path)
+        except Exception as error:
+            print("[FilmAuteurStudio] shot %s keeps its saved audio; the finishing "
+                  "pass could not read it: %s" % (shot_id, error))
+
+    try:
+        if kind == "dlss":
+            reason = _dlss5_unavailable(settings.get("runtime_dir"))
+            if reason:
+                raise RuntimeError("DLSS5 is unavailable: %s" % reason)
+            frames = _dlss5_enhance_images(frames, settings)
+            applied = {"dlss5": True}
+        else:
+            upscale_settings = dict(settings)
+            # This button means the pixel upscale even when the shot renderer's
+            # Upscale Mode is Off or Latent; denoise 0 keeps the pass to the
+            # resizer and the chosen pixel model, with no new H3 sampling.
+            upscale_settings["upscale_mode"] = "Pixel"
+            source_megapixels = (
+                float(frames.shape[1]) * float(frames.shape[2]) / 1000000.0
+            )
+            frames = _upscale_images(
+                frames, None, None, None, upscale_settings,
+                scale_megapixels=max(
+                    float(settings.get("scale_to_megapixels", 1.4) or 1.4),
+                    source_megapixels,
+                ),
+                dlss_mode=DLSS_UPSCALING_LABELS[0],
+                denoise=0.0,
+                enable_dlss5=False,
+                enable_face_detailer=False,
+                enable_colorfx=False,
+                label="shot %s upscale" % shot_id,
+                apply_upscale_mode=True,
+            )
+            applied = {"upscaled": True}
+        asset = _save_video_asset(
+            node_id, frames, "segments", int(target.get("index") or 1), shot_id,
+            fps=int(settings.get("fps") or project.get("fps") or 24),
+            crf=int(settings.get("segment_crf", 16) or 16),
+            project_path=project.get("project_path") or "",
+            audio=audio,
+        )
+    except Exception as error:
+        target["error"] = str(error)
+        raise
+
+    target.update({
+        "status": "rendered",
+        "segment": asset["file"],
+        "segment_url": asset["video_url"],
+        "thumb": asset["url"],
+        "thumb_image": asset.get("thumb") or "",
+        "frame": asset["url"],
+        "error": None,
+    })
+    target.update(applied)
+    print(
+        "[FilmAuteurStudio] shot %s %s finished at %dx%d"
+        % (shot_id, kind, int(frames.shape[2]), int(frames.shape[1]))
+    )
+
+
 #: Appended to a shot that has its own storyboard and a clip before it. A
 #: fresh pass gets the storyboard as its first frame, an extension gets the
 #: clip's own edge frame, so the note names the keyframe instead of assuming
@@ -10230,10 +10432,12 @@ SHOT_KEYFRAME_AUTHORITY = (
 )
 
 
-#: The UI actions whose run ends in a shot render. Each builds every shot's
-#: prompt itself inside ``_render_shots``, so the planned-prompt pass must not
-#: run for them as well or the same text is composed twice in one run.
-_SHOT_RENDER_ACTIONS = ("inspect", "render", "shot", "render_shot", "regenerate")
+#: The UI actions that own a shot's media themselves: a render inside
+#: ``_render_shots`` or a finishing pass over an existing clip. The shared
+#: planned-prompt pass must not run for them as well.
+_SHOT_RENDER_ACTIONS = (
+    "inspect", "render", "shot", "render_shot", "regenerate", "upscale", "dlss",
+)
 
 #: The UI actions that generate references or storyboards. Their run records
 #: the planned prompts in its own finally block, after the new assets exist, so
@@ -10992,6 +11196,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             shot["frame"] = asset["url"]
             shot["hash"] = full_digest
             shot["error"] = None
+            shot["upscaled"], shot["dlss5"] = _shot_polish_applied(settings)
             # This is the duration the segment was rendered for. The trim and
             # extension tallies describe edits on top of it; a fresh render
             # replaces all of them, so the whole clip is new material again.
@@ -14607,6 +14812,7 @@ def _state_for_new_screenplay(state):
     cleared["selected"] = None
     cleared["playhead"] = 0.0
     cleared["assets"] = {}
+    cleared["deleted_shots"] = []
     return cleared
 
 

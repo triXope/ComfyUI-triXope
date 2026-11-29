@@ -633,6 +633,12 @@ const CSS = `
 .h3t-shot-reseed{font-size:9.5px;white-space:nowrap}
 .h3t-shot-rerender:hover,.h3t-shot-reseed:hover{border-color:#6f8fd8;color:#dce8fa}
 .h3t-shot-rerender:disabled,.h3t-shot-reseed:disabled{opacity:.45;cursor:default}
+.h3t-shot-delete{border-color:#5a3338;background:#2a1c1f;color:#e6b8bd}
+.h3t-shot-delete:hover:not(:disabled){border-color:#b05a66;color:#ffd7dc}
+.h3t-shot-upscale{border-color:#355b48;background:#1b2b23;color:#b9e8ce}
+.h3t-shot-upscale:hover:not(:disabled){border-color:#4f9a6e;color:#e1fff0}
+.h3t-shot-dlss{border-color:#3d4f78;background:#1c2434;color:#c3d4f4}
+.h3t-shot-dlss:hover:not(:disabled){border-color:#6f8fd8;color:#e8f0ff}
 .h3t-shot-apply{flex:1 1 auto;height:24px;border-radius:4px;border:1px solid #6b5a2f;background:#2d2a1f;color:#e8dcbc;cursor:pointer;font:600 9.5px/1 system-ui,sans-serif;padding:0 4px;white-space:nowrap}
 .h3t-shot-apply:hover:not(:disabled){border-color:#c9a24a;color:#fff2d0}
 .h3t-shot-apply:disabled{opacity:.45;cursor:default}
@@ -1178,7 +1184,8 @@ function layOutTracks(shots) {
 // that takes the newly planned length instead (see mergeProject's freshLengths).
 const MERGED_SHOT_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe",
-  "hash", "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
+  "hash", "upscaled", "dlss5",
+  "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
   "audio_attempt", "seed",
   "source_duration", "base_duration", "duration", "trim_in", "trim_out",
   "extend_head", "extend_tail", "error", "start", "video_track", "audio_track",
@@ -1218,11 +1225,19 @@ function mergeProject(state, shots, fps, freshLengths = false) {
   for (const shot of state?.shots || []) {
     if (shot && shot.id) previous.set(shot.id, shot);
   }
+  // A deleted clip stays off the timeline through an ordinary merge (a publish,
+  // a reload or a queue), and only Re-plan takes it out of this set: Re-plan is
+  // the one path that restores the shot as the plan's fresh placeholder.
+  const deleted = new Set(
+    freshLengths ? [] : (Array.isArray(state?.deleted_shots) ? state.deleted_shots : [])
+      .map((id) => String(id || "").trim()).filter(Boolean),
+  );
   // A plan can be empty while the project is not: a prompt socket whose writer
   // has not run, or a load that plans before the prompt is restored. The saved
   // shots are the timeline then; planning nothing never deletes them.
   const saved = Array.isArray(state?.shots) ? state.shots.filter((shot) => shot && shot.id) : [];
-  const planned = Array.isArray(shots) && shots.length ? shots : saved;
+  const planned = (Array.isArray(shots) && shots.length ? shots : saved)
+    .filter((shot) => shot && !deleted.has(shot.id));
   const byId = new Map(planned.map((shot) => [shot.id, shot]));
   const ordered = [];
   // Re-plan is the plan's own order: every clip goes back to the shot number
@@ -1294,6 +1309,11 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     selected,
     updated: Date.now() / 1000,
   });
+  if (freshLengths) {
+    delete project.deleted_shots;
+  } else if (deleted.size) {
+    project.deleted_shots = [...deleted];
+  }
   // The locked write record (screenplay, shot list, beats, lengths and the
   // writer's character, prop and location lists) belongs to the project, not to
   // the plan: re-planning rebuilds the timeline from it, so a merge must never
@@ -1351,7 +1371,8 @@ const PUBLISHED_PROJECT_FIELDS = new Set([
   "settings_open", "view", "tab", "card_open",
 ]);
 const PUBLISHED_SHOT_FIELDS = new Set([
-  "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "error",
+  "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash",
+  "upscaled", "dlss5", "error",
   "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt",
   "source_duration", "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
   "end", "conditioning_prompt", "preview_prompt",
@@ -1403,7 +1424,7 @@ const PLAN_TIMING_FIELDS = [
 // publish and the editor agree on the shot it was made for.
 const CLIP_SHOT_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
-  "keyframe", "hash", "error", "audio_file", "audio_url", "audio_samples",
+  "keyframe", "hash", "upscaled", "dlss5", "error", "audio_file", "audio_url", "audio_samples",
   "audio_sample_rate", "audio_attempt", "source_duration", "base_duration", "start", "end",
   "conditioning_prompt",
 ];
@@ -1642,6 +1663,21 @@ function applyPublishedProjectState(node, project) {
   }
   const next = { ...project, shots };
   delete next.script_regenerated;
+  // A deleted clip stays deleted when an older publish still carries it. A
+  // regenerated screenplay is a new film, so its tombstones do not carry over.
+  const deleted = new Set(
+    (Array.isArray(previous.deleted_shots) ? previous.deleted_shots : [])
+      .map((id) => String(id || "").trim()).filter(Boolean),
+  );
+  if (regenerated) {
+    delete next.deleted_shots;
+  } else if (deleted.size) {
+    next.deleted_shots = [...deleted];
+    // Filter the list the editor-ownership branch below will rebuild from,
+    // not only the copy already assigned to next.
+    shots = shots.filter((shot) => !deleted.has(shot?.id));
+    next.shots = shots;
+  }
   if (regenerated) {
     // The old cards and the export link describe the film being replaced;
     // the references publish that follows fills the cards from the new
@@ -1683,6 +1719,16 @@ function applyPublishedProjectState(node, project) {
     next.missing_segments = mergeMissingSegments(
       previous.missing_segments, project.missing_segments, next.shots,
     );
+  }
+  if (!regenerated && deleted.size) {
+    // The ownership branch above rebuilds the order for the editor's plan; a
+    // publish that carries a new plan still has to drop the deleted ids.
+    next.order = next.shots.map((shot) => shot.id).filter(Boolean);
+    next.duration = round3(next.shots.reduce(
+      (end, shot) => Math.max(end, Number(shot.end) || 0), 0,
+    ));
+    next.missing_segments = (Array.isArray(next.missing_segments)
+      ? next.missing_segments : []).filter((id) => !deleted.has(id));
   }
   // Only a project that already knew about the adjustment layer (or one that
   // publishes spans of its own) gets the key: an older project must not grow a
@@ -2877,8 +2923,9 @@ function requestReplan(node) {
     title: "Re-plan the film?",
     body: "The timeline resets to the processed script: every shot returns to its planned"
       + " order and length, clips sit end to end and empty gaps close. Rendered clips,"
-      + " trims, colour, audio and edited descriptions stay with their shots, and"
-      + " shots the processed script no longer lists leave the timeline. This"
+      + " trims, colour, audio and edited descriptions stay with their shots,"
+      + " deleted clips return as their original placeholders, and shots the"
+      + " processed script no longer lists leave the timeline. This"
       + " cannot be undone.",
     confirmLabel: "Re-plan",
     onConfirm: () => {
@@ -2925,10 +2972,11 @@ async function queueNodeAction(node, action, target = "") {
   const state = node._h3t;
   if (!state || state.busy) return;
   if ((action === "voice" || action === "shot" || action === "asset"
-      || action === "regenerate") && !target) return;
+      || action === "regenerate" || action === "upscale" || action === "dlss")
+      && !target) return;
   // A project that was just created has no timeline to render until its own
   // script plans it, and queueing would plan the previous film's placeholders.
-  if (["render", "export", "shot", "regenerate"].includes(action)
+  if (["render", "export", "shot", "regenerate", "upscale", "dlss"].includes(action)
       && state.project?.fresh && !(state.project?.shots || []).length) {
     if (state.renderStatus) {
       state.renderStatus.textContent = "This project has no shots yet. Press Re-plan to plan the film.";
@@ -2937,7 +2985,7 @@ async function queueNodeAction(node, action, target = "") {
   }
   state.busy = true;
   const renderAll = action === "render";
-  const singleShot = action === "shot" || action === "regenerate";
+  const singleShot = ["shot", "regenerate", "upscale", "dlss"].includes(action);
   const singleAsset = action === "asset";
   // A reset wipes one asset set; the tab names the set.
   const resetting = action === "reset";
@@ -2950,7 +2998,7 @@ async function queueNodeAction(node, action, target = "") {
       || (action === "voice" || singleAsset
         ? state.generateStatus?.[state.tab === "storyboards" ? "storyboards" : "references"]
         : usesRenderStatus ? state.renderStatus : null);
-  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-bin-regen")]
+  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-shot-upscale, .h3t-shot-dlss, .h3t-shot-delete, .h3t-bin-regen")]
     .map((button) => ({ button, disabled: button.disabled }));
   for (const entry of buttons) entry.button.disabled = true;
   const label = resetting ? resetScope
@@ -3936,6 +3984,22 @@ function appendFxControls(section, values, onField, onCommit) {
 // The panel beside the monitor: a video clip's opacity and Color FX, its audio
 // volume, or the adjustment layer that grades every track below it. It closes
 // when nothing on the timeline is selected.
+const FINISH_APPLIED = "applied";
+const FINISH_PENDING = "pending";
+const FINISH_UNKNOWN = "unknown";
+
+// The renderer records each finishing pass as a boolean on the shot. A clip
+// from before that bookkeeping has neither flag: that is unknown history, not
+// proof the pass never ran, so the inspector must not call it unfinished.
+function shotFinishPassState(shot) {
+  const state = (value) => {
+    if (value === true) return FINISH_APPLIED;
+    if (value === false) return FINISH_PENDING;
+    return FINISH_UNKNOWN;
+  };
+  return { upscale: state(shot?.upscaled), dlss: state(shot?.dlss5) };
+}
+
 function renderInspector(node) {
   const state = node._h3t;
   const host = state?.inspector;
@@ -4035,6 +4099,15 @@ function renderInspector(node) {
       void queueNodeAction(node, "shot", shot.id);
     });
     clipActions.appendChild(apply);
+    const removeClip = el("button", "h3t-shot-delete", "Delete");
+    removeClip.type = "button";
+    removeClip.title = `Remove ${shot.label} from the Timeline and Shot List`;
+    removeClip.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      deleteShot(node, shot.id);
+    });
+    clipActions.appendChild(removeClip);
     clip.appendChild(clipActions);
     clip.appendChild(el(
       "div", "h3t-inspector-hint",
@@ -4043,6 +4116,62 @@ function renderInspector(node) {
         : "Regenerate rebuilds the entire clip. To add seconds, drag a clip's edge, then press Extend.",
     ));
     host.appendChild(clip);
+
+    // Only a finished clip can take these passes, and each button disappears
+    // once its pass has been applied to this shot. A missing legacy flag is
+    // shown as unknown: the pass may already have run, so it must not be
+    // presented as definitely unfinished.
+    const finishState = shotFinishPassState(shot);
+    if (shot.segment && (finishState.upscale !== FINISH_APPLIED
+        || finishState.dlss !== FINISH_APPLIED)) {
+      const finish = el("div", "h3t-inspector-section");
+      finish.appendChild(el("b", "", "Finishing"));
+      const finishActions = el("div", "h3t-inspector-actions");
+      if (finishState.upscale !== FINISH_APPLIED) {
+        const unknown = finishState.upscale === FINISH_UNKNOWN;
+        const upscale = el(
+          "button", "h3t-shot-upscale", unknown ? "Upscale (unknown)" : "Upscale",
+        );
+        upscale.type = "button";
+        upscale.dataset.finishState = finishState.upscale;
+        upscale.title = unknown
+          ? `This legacy clip predates finishing-pass tracking, so it is unknown whether ${shot.label} was already upscaled. Upscale reprocesses the saved clip and marks the pass applied.`
+          : `Upscale ${shot.label} from its finished clip without regenerating it`;
+        upscale.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void queueNodeAction(node, "upscale", shot.id);
+        });
+        finishActions.appendChild(upscale);
+      }
+      if (finishState.dlss !== FINISH_APPLIED) {
+        const unknown = finishState.dlss === FINISH_UNKNOWN;
+        const dlss = el(
+          "button", "h3t-shot-dlss", unknown ? "DLSS5 (unknown)" : "DLSS5",
+        );
+        dlss.type = "button";
+        dlss.dataset.finishState = finishState.dlss;
+        dlss.title = unknown
+          ? `This legacy clip predates finishing-pass tracking, so it is unknown whether ${shot.label} already had DLSS5. DLSS5 reprocesses the saved clip and marks the pass applied.`
+          : `Apply DLSS5 to ${shot.label} without regenerating it`;
+        dlss.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void queueNodeAction(node, "dlss", shot.id);
+        });
+        finishActions.appendChild(dlss);
+      }
+      finish.appendChild(finishActions);
+      const unknownHistory = finishState.upscale === FINISH_UNKNOWN
+        || finishState.dlss === FINISH_UNKNOWN;
+      finish.appendChild(el(
+        "div", "h3t-inspector-hint",
+        unknownHistory
+          ? "This clip predates finishing-pass tracking. A pass marked (unknown) may already have run; running it again reprocesses the saved clip, and its audio and timeline place stay the same."
+          : "Finishing passes reprocess the clip that is already rendered; its audio and timeline place stay the same.",
+      ));
+      host.appendChild(finish);
+    }
   }
 
   if (shot) {
@@ -4280,6 +4409,16 @@ function renderShotsPane(node) {
       renderShotsPane(node);
     });
     buttons.appendChild(edit);
+    const remove = el("button", "h3t-shot-rerender h3t-shot-delete", "✕");
+    remove.type = "button";
+    remove.title = `Remove ${shot.label} from the Shot List and Timeline`;
+    remove.setAttribute("aria-label", `Delete ${shot.label}`);
+    remove.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      deleteShot(node, shot.id);
+    });
+    buttons.appendChild(remove);
     controls.appendChild(buttons);
     row.appendChild(select);
     row.appendChild(controls);
@@ -5909,6 +6048,36 @@ function adjustmentSpanAt(node, x, y) {
     const right = xForTime(node, entry.end);
     return x >= left && x <= Math.max(left + 3, right);
   }) || null;
+}
+
+function deleteShot(node, id) {
+  const state = node._h3t;
+  const project = state?.project;
+  const shotId = String(id || "").trim();
+  const shots = Array.isArray(project?.shots) ? project.shots : [];
+  const target = shots.find((shot) => shot.id === shotId);
+  if (!target) return;
+  stopPlayback(node, false);
+  project.shots = shots.filter((shot) => shot.id !== shotId);
+  project.order = (Array.isArray(project.order) ? project.order : [])
+    .filter((entry) => entry !== shotId);
+  project.deleted_shots = [...new Set([
+    ...(Array.isArray(project.deleted_shots) ? project.deleted_shots : []),
+    shotId,
+  ])];
+  if (state.selected === shotId) state.selected = null;
+  project.selected = state.selected;
+  if (Array.isArray(state.missingSegments)) {
+    state.missingSegments = state.missingSegments.filter((entry) => entry !== shotId);
+  }
+  project.duration = round3(project.shots.reduce(
+    (end, shot) => Math.max(end, Number(shot.end) || 0), 0,
+  ));
+  project.playhead = round3(clamp(
+    Number(project.playhead) || 0, 0, project.duration,
+  ));
+  writeProject(node);
+  renderAll(node);
 }
 
 function selectShot(node, id, seek) {
@@ -8625,6 +8794,7 @@ export {
   changeTrackCount,
   cancelQueue,
   queueNodeAction,
+  requestReplan,
   requestResetGenerated,
   queuedPromptIdsForNode,
   historySignature,
@@ -8638,6 +8808,7 @@ export {
   createProjectFromForm,
   closeBin,
   closeGapInShots,
+  deleteShot,
   laneGapClick,
   buildControl,
   buildReferenceNotice,
@@ -8711,6 +8882,8 @@ export {
   shotAtTime,
   shotEdgeNote,
   shotColorFx,
+  shotFinishPassState,
+  renderInspector,
   shotOpacity,
   shotVolume,
   projectAdjustments,

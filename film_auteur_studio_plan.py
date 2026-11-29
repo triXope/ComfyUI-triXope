@@ -186,7 +186,7 @@ def _clause_heads_camera(clause):
 # Fields the timeline owns for a shot. Re-planning keeps them so a re-queue does
 # not forget which shots are already rendered, how they are graded, or the text
 # the user rewrote for them.
-_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx",
+_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx",
                     "volume", "preview_prompt")
 
 #: The grade controls one clip or adjustment layer carries. Every one of them is
@@ -957,6 +957,16 @@ def merge_project(state, shots, fps, name=""):
     if not shots:
         shots = [shot for shot in saved_shots
                  if isinstance(shot, dict) and shot.get("id")]
+    # A clip deleted in the editor stays deleted when the server re-plans or
+    # merges the project. The editor sends no tombstones when Re-plan rebuilds
+    # the timeline, which is the one path that brings the shot back as its
+    # planned placeholder.
+    deleted = {
+        str(shot_id).strip() for shot_id in _timeline_items(state.get("deleted_shots"))
+        if str(shot_id).strip()
+    }
+    if deleted:
+        shots = [shot for shot in shots if shot.get("id") not in deleted]
     ordered = []
     by_id = {
         shot.get("id"): shot for shot in shots if isinstance(shot, dict)
@@ -1050,7 +1060,7 @@ def merge_project(state, shots, fps, name=""):
         assets = {}
     project_path = state.get("project_path")
     project_path = str(project_path).strip() if project_path else ""
-    return {
+    project = {
         "version": 1,
         "name": str(state.get("name") or name or "Untitled film"),
         "project_path": project_path,
@@ -1083,6 +1093,9 @@ def merge_project(state, shots, fps, name=""):
         "selected": selected,
         "updated": round(time.time(), 3),
     }
+    if deleted:
+        project["deleted_shots"] = sorted(deleted)
+    return project
 
 
 def project_summary(project):
