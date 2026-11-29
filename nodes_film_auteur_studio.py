@@ -8829,6 +8829,17 @@ def _select_prompt_reference_plan(assets, prompt, keys, source, allow=None):
         definition for definition in definitions.values()
         if definition["kind"] == source
     ]
+    # A one-shot prompt names its place in the scene heading. That heading is
+    # authoritative even if the body cites another location in passing, so a
+    # street shot cannot attach the foyer and family room just because they
+    # appear in the film-wide definitions or in a cited sentence.
+    place_key = ""
+    if source == "video":
+        body_text = _prompt_reference_body(text)
+        if len(_STORYBOARD_SHEET_SHOT_RE.findall(body_text)) == 1:
+            slug = _SHOT_SLUG_RE.search(body_text)
+            if slug:
+                place_key = _normalise_reference_name(slug.group(0))
     if has_body_citations:
         candidates = [
             definition for definition in source_definitions
@@ -8856,6 +8867,13 @@ def _select_prompt_reference_plan(assets, prompt, keys, source, allow=None):
         ]
         if not candidates and len(source_definitions) == 1:
             candidates = source_definitions
+    if place_key:
+        place_candidates = [
+            definition for definition in source_definitions
+            if _definition_named_in_body(definition, " " + place_key + " ")
+        ]
+        if place_candidates:
+            candidates = place_candidates
     if allow is not None:
         candidates = [
             definition for definition in candidates

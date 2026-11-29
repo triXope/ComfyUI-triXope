@@ -1305,6 +1305,13 @@ _DEFINITION_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _DEF_SUBJECT_RE = re.compile(r"^\s*<Subject\s+(\d+)>", re.IGNORECASE)
+_SCENE_PLACE_RE = re.compile(
+    r"\b(?:INT\.?\s*/\s*EXT\.?|EXT\.?\s*/\s*INT\.?|INT\.?|EXT\.?|I/E\.?|EST\.?)\s+"
+    r"(?P<place>[^.\n]{1,80}?)\s*[-\u2013\u2014]\s*"
+    r"(?:MOMENTS LATER|MAGIC HOUR|CONTINUOUS|AFTERNOON|NIGHTFALL|DAYBREAK|MIDDAY|"
+    r"MORNING|EVENING|SUNSET|SUNRISE|LATER|NIGHT|DAWN|DUSK|DAY)\b",
+    re.IGNORECASE,
+)
 
 _TEXT_ONLY_SOURCE_RE = re.compile(
     r"<(?P<kind>Picture|Video|Audio)\s+(?P<number>\d+)>", re.IGNORECASE)
@@ -1520,29 +1527,87 @@ def _input_present(value):
     return True
 
 
-def _filter_definitions(block, used_subjects, shot_total):
+def _reference_name_key(value):
+    """Case/punctuation-insensitive key for a definition or scene place."""
+    text = str(value or "").casefold().strip()
+    text = re.sub(r"^the\s+", "", text)
+    text = re.sub(r"\s+environment$", "", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+def _scene_place_key(text):
+    """The place named in the shot's scene heading, or "" when it has none."""
+    match = _SCENE_PLACE_RE.search(str(text or ""))
+    return _reference_name_key(match.group("place")) if match else ""
+
+
+def _filter_definitions(block, used_subjects, shot_total, shot_text=""):
     """Keep only the definitions this shot or its beats actually cite.
 
     Defining the whole cast in every shot invites off-screen identities into the frame and
     spends vision tokens on them. Renumbering stays safe because <Picture N> is fixed by
     registry position while <Subject N> is prompt-local. The palette definition always
     survives: the shared style block refers to it in every shot.
+
+    A location is kept only when it is the shot's own scene place (or, for a prompt with no
+    scene heading, named in the shot line). A definition block that lists every location must
+    not make a street shot cite the foyer and family room as well.
     """
-    if shot_total <= 1:
-        return block
-    if not used_subjects:
-        print("[H3FilmEngine] this shot cites no <Subject N>; only the palette definition is kept")
     lines = block.splitlines()
     header, body = "", []
     if lines and not _DEF_SUBJECT_RE.match(lines[0]):
         header, lines = lines[0], lines[1:]
+    place = _scene_place_key(shot_text)
+    shot_key = _reference_name_key(shot_text)
+
+    def named_in(name, haystack):
+        return bool(name) and (" " + name + " ") in (" " + haystack + " ")
+
+    entries = []
     for line in lines:
-        match = _DEF_SUBJECT_RE.match(line)
-        if (match and int(match.group(1)) not in used_subjects
-                and "environment in <video" not in line.lower()
-                and "color palette" not in line.lower()):
+        subject = _DEF_SUBJECT_RE.match(line)
+        if subject is None:
+            entries.append((line, None, None))
             continue
-        body.append(line)
+        entries.append((
+            line, int(subject.group(1)), _DEFINITION_LINE_RE.match(line.strip()),
+        ))
+    # A video definition is a place. Match the shot's scene heading first; a
+    # generic heading with no matching definition falls back to the shot text.
+    place_names = {
+        _reference_name_key(definition.group("name"))
+        for _line, _subject, definition in entries
+        if definition is not None
+        and definition.group("kind").casefold() == "video"
+        and named_in(_reference_name_key(definition.group("name")), place)
+    }
+    for line, subject, definition in entries:
+        if subject is None:
+            body.append(line)
+            continue
+        if "color palette" in line.casefold():
+            body.append(line)
+            continue
+        if definition is None:
+            if subject in used_subjects:
+                body.append(line)
+            continue
+        name = _reference_name_key(definition.group("name"))
+        if not name:
+            continue
+        if definition.group("kind").casefold() == "video" and place:
+            # The shot's scene heading is authoritative for its place. A body
+            # citation to another location is a passing mention, not a second
+            # set the shot plays in, so it does not survive here.
+            if place_names:
+                keep = name in place_names
+            else:
+                keep = named_in(name, shot_key) or subject in used_subjects
+        else:
+            keep = subject in used_subjects or named_in(name, shot_key)
+        if keep:
+            body.append(line)
     return "\n".join(([header] if header else []) + body).strip()
 
 
@@ -1656,7 +1721,9 @@ def _prompt_for_shot(prompt, shot_number, extra_text=""):
         next_end = section_headers[index + 1].start() if index + 1 < len(section_headers) else len(text)
         if name == "subject_definitions":
             filtered = _filter_definitions(
-                text[header.start():next_end].strip(), used_subjects, len(shot_headers))
+                text[header.start():next_end].strip(), used_subjects,
+                len(shot_headers), selected_shot,
+            )
             shared_parts.append(filtered)
             retention = _retention_section(filtered)
             if retention:
