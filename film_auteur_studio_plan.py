@@ -444,6 +444,175 @@ def _scene_place(shot):
     return " ".join(place.upper().split())
 
 
+# ------------------------------------------------ explicit camera positions across a cut
+# The angle pass tracks the angle and the distance, not where the camera
+# physically stands. A phrase such as "from the doorway" is therefore left
+# alone when the second shot changes only its angle, and two shots can still
+# cut from the same spot. This pass reads the explicit set position and moves
+# only the second shot's position when its neighbour stood there already.
+_CAMERA_ANGLE_PATTERNS = getattr(
+    _film_auteur_camera, "CAMERA_ANGLE_PATTERNS", (),
+)
+_CAMERA_POSITION_RE = re.compile(
+    r"\b(?P<prep>"
+    r"in\s+front\s+of|next\s+to|across\s+from|"
+    r"from\s+behind|from\s+inside|from\s+outside|"
+    r"beside|behind|near|along|outside|inside|through|"
+    r"over|under|against|across|by|in|on|at|from"
+    r")\s+(?P<object>[A-Za-z0-9'’\-]+(?:\s+[A-Za-z0-9'’\-]+){0,7})",
+    re.IGNORECASE,
+)
+# A phrase after these words is camera language, not a place in the set.
+_CAMERA_POSITION_NONPLACE = re.compile(
+    r"\b(?:angle|shot|camera|frame|framing|view|level|height)\b",
+    re.IGNORECASE,
+)
+# A side phrase names the side of the action line the camera already stands on.
+# Moving along that same side keeps screen direction; swapping its side word
+# would mirror it.
+_CAMERA_POSITION_SIDE = re.compile(
+    r"\b(?:opposite|far|other|near)\s+side\b",
+    re.IGNORECASE,
+)
+
+
+def _camera_position(camera):
+    """The explicit set position named by a camera phrase, or ``None``."""
+    text = " ".join(str(camera or "").split())
+    for match in _CAMERA_POSITION_RE.finditer(text):
+        prep = " ".join(match.group("prep").split()).casefold()
+        object_text = match.group("object").strip()
+        if not object_text:
+            continue
+        phrase = match.group(0)
+        if any(
+            re.search(pattern, phrase, re.IGNORECASE)
+            for _name, pattern in _CAMERA_ANGLE_PATTERNS
+        ):
+            continue
+        if _CAMERA_POSITION_NONPLACE.search(object_text):
+            continue
+        key = " ".join(
+            ("%s %s" % (prep, object_text)).casefold().replace("’", "'").split()
+        )
+        return {
+            "prep": prep,
+            "object": object_text,
+            "text": phrase,
+            "key": key,
+            "start": match.start(),
+            "end": match.end(),
+        }
+    return None
+
+
+def _alternate_camera_position(position):
+    """A different position that keeps the same side of the action line.
+
+    A cut must move the camera, but crossing behind/in front, changing
+    shoulders or naming the opposite side mirrors screen direction. The
+    alternate therefore keeps the writer's anchor and only moves along its
+    axis: a side phrase moves farther along that side, and every other phrase
+    steps farther back from the same anchor.
+    """
+    object_text = position["object"]
+    if position["prep"] == "from" and _CAMERA_POSITION_SIDE.search(object_text):
+        return "from farther along %s" % object_text
+    return "from farther back %s" % position["text"]
+
+
+def _replace_camera_position(camera, position, replacement):
+    """Replace only the position phrase, keeping the rest of the camera."""
+    if position["text"][:1].isupper():
+        replacement = replacement[:1].upper() + replacement[1:]
+    text = (
+        camera[:position["start"]] + replacement + camera[position["end"]:]
+    )
+    return " ".join(text.split())
+
+
+#: Set-relative positions for a shot whose line names no explicit one. They
+#: never claim a feature the prompt did not establish, and every phrase starts
+#: with a preposition _camera_position reads. None says "opposite side": the
+#: camera-angle table reads that wording as a reverse angle, not a position.
+_GENERIC_CAMERA_POSITIONS = (
+    "from the other side of the action",
+    "from the far side of the set",
+    "from the near side of the set",
+    "from beyond the action",
+    "from the other end of the set",
+    "from a corner of the set",
+    "from the far side of the action",
+    "from the near side of the action",
+    "from the other end of the action",
+    "from the near end of the set",
+)
+_CAMERA_POSITION_PLACEHOLDERS = frozenset({
+    "n/a", "na", "none", "null", "unknown", "-", "empty",
+})
+
+
+def _clean_camera_position(value):
+    """One position phrase with its surrounding punctuation removed."""
+    return " ".join(str(value or "").split()).strip(" .,;:")
+
+
+def _append_camera_position(camera, position):
+    """Append one set position to a camera phrase, unless it is already there."""
+    camera = " ".join(str(camera or "").split()).strip(" .,;:")
+    position = _clean_camera_position(position)
+    if not camera or not position:
+        return camera
+    if position.casefold() in camera.casefold():
+        return camera
+    return "%s, %s" % (camera.rstrip(" .,;:"), position.lstrip(" ,;"))
+
+
+def _next_generic_camera_position(used):
+    """The next set-relative fallback not used in this place run."""
+    for phrase in _GENERIC_CAMERA_POSITIONS:
+        position = _camera_position(phrase)
+        if position is not None and position["key"] not in used:
+            return phrase, position["key"]
+    # A very long run can outlast the wording. Repeat the first phrase rather
+    # than invent a feature; every shot still states a physical vantage.
+    phrase = _GENERIC_CAMERA_POSITIONS[0]
+    position = _camera_position(phrase)
+    return phrase, position["key"] if position is not None else ""
+
+
+def _settle_shot_camera_position(shot, used):
+    """Give one non-empty planned camera a named or set-relative position.
+
+    An explicit position in the camera phrase (a legacy shot line) or in the
+    shot's own ``camera_position`` field wins. A camera with neither gets the
+    next generic set-relative phrase for its place run. The field is kept in
+    step with the camera text so the Shot List and the render prompt cannot
+    describe two different vantages.
+    """
+    camera = " ".join(str(shot.get("camera") or "").split()).strip(" .,;:")
+    shot["camera"] = camera
+    if not camera:
+        shot["camera_position"] = ""
+        return
+    position = _camera_position(camera)
+    field = _clean_camera_position(shot.get("camera_position"))
+    if position is None and field and field.casefold() not in _CAMERA_POSITION_PLACEHOLDERS:
+        if _camera_position(field) is not None:
+            camera = _append_camera_position(camera, field)
+            shot["camera"] = camera
+            position = _camera_position(camera)
+    if position is not None:
+        shot["camera_position"] = position["text"]
+        used.add(position["key"])
+        return
+    fallback, key = _next_generic_camera_position(used)
+    shot["camera"] = _append_camera_position(camera, fallback)
+    shot["camera_position"] = fallback
+    if key:
+        used.add(key)
+
+
 # ---------------------------------------------------- camera angles across a cut
 # The angle language lives in film_auteur_camera, the one table the plan, the
 # writer and the editor all read, so a phrase can never mean one angle in the
@@ -470,9 +639,15 @@ def vary_shot_camera_angles(shots):
     every angle is used, the next rung on the size ladder gives the run a
     framing it has not used, so a long run of one written camera keeps
     finding a new shot instead of cycling back to the first one, and screen
-    direction never mirrors. The rewrite happens in place, before the
-    timeline, the storyboards and the shot prompts read the shot, so all
-    three describe the same camera. Returns the same shot list.
+    direction never mirrors. Two neighbouring shots that name the same
+    explicit set position, such as ``from the doorway``, cannot keep it even
+    when their angles differ: the second position moves farther back along
+    the same anchor, never across the action line, so screen direction stays
+    put. The rewrite happens in place, before the timeline, the
+    storyboards and the shot prompts read the shot, so all three describe the
+    same camera. A shot whose camera names no explicit position receives a
+    generic set-relative one, rotated within the same place run. Returns the
+    same shot list.
     """
     run_started = False
     previous_section = object()
@@ -480,6 +655,7 @@ def vary_shot_camera_angles(shots):
     locked = ""
     used_at = {}
     used_angles = set()
+    used_positions = set()
     direction = 1
     for position, shot in enumerate(shots or []):
         if not isinstance(shot, dict):
@@ -506,9 +682,14 @@ def vary_shot_camera_angles(shots):
             if (not shot_place or not place or shot_place != place
                     or jumped or shot_locked != locked):
                 new_run = True
+        # A heading change starts a new place run even when both scenes stay
+        # in one prompt section. The angle pass keeps its own section rule;
+        # only the generic position rotation restarts here.
+        place_changed = bool(shot_place) and run_started and shot_place != place
         if new_run:
             used_at = {}
             used_angles = set()
+            used_positions = set()
             direction = 1
             # An unknown place starts a blank run: it cannot claim the set
             # around it, so the next known place still starts its own run.
@@ -522,10 +703,13 @@ def vary_shot_camera_angles(shots):
                 locked = own_hour
         elif jumped:
             locked = own_hour
+        if place_changed and not new_run:
+            used_positions = set()
         previous_section = section
         camera = " ".join(str(shot.get("camera") or "").split())
         if not camera:
             # A shot that writes no camera has no framing to repeat.
+            shot["camera_position"] = ""
             continue
         size, size_match = _camera_size(camera)
         angle, angle_match = _camera_angle(camera)
@@ -568,6 +752,7 @@ def vary_shot_camera_angles(shots):
                 direction = next_direction
         used_angles.add(angle)
         used_at[(size, angle)] = position
+        _settle_shot_camera_position(shot, used_positions)
     # A cut always changes the camera angle, even where one place run ends
     # and the next begins: the passes above protect a run's own angles, so
     # only the boundary cut can leave two neighbours on one camera position.
@@ -594,6 +779,42 @@ def vary_shot_camera_angles(shots):
             )
             angle = best
         previous_angle = angle
+    # The angle passes can leave the same explicit set position in place when
+    # the writer named one and the next shot changed only its angle. Compare
+    # the neighbouring camera phrases and move only the second position, so a
+    # hard cut cannot read as a camera that stayed by the same door.
+    previous_position = None
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            previous_position = None
+            continue
+        camera = " ".join(str(shot.get("camera") or "").split())
+        if not camera:
+            previous_position = None
+            continue
+        position = _camera_position(camera)
+        if (
+            previous_position is not None
+            and position is not None
+            and position["key"] == previous_position
+        ):
+            shot["camera"] = _replace_camera_position(
+                camera, position, _alternate_camera_position(position),
+            )
+            position = _camera_position(shot["camera"])
+        previous_position = position["key"] if position is not None else None
+    # A reframe above may have changed a repeated position. Keep the separate
+    # field describing exactly what the camera now says.
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        camera = " ".join(str(shot.get("camera") or "").split()).strip(" .,;:")
+        if not camera:
+            shot["camera_position"] = ""
+            continue
+        position = _camera_position(camera)
+        if position is not None:
+            shot["camera_position"] = position["text"]
     return shots
 
 
@@ -700,12 +921,20 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
     per_shot_total = (total / total_count) if total is not None and total_count else None
     shots = []
     index = 0
+    length_index = 0
     for section_index, (section, count) in enumerate(planned_sections):
-        if len(sections) == 1 and lengths:
-            # One section: the screenwriter's array is authoritative, exactly as
-            # the sampler treats it.
-            durations = [float(seconds) for seconds in lengths]
+        if lengths:
+            # The array describes the whole film in shot order, including a
+            # prompt split into pipe sections. Consume it across the sections
+            # instead of giving every section the first length again. Missing
+            # entries take the per-shot default rather than collapsing every
+            # clip to one length.
+            durations = [
+                float(seconds)
+                for seconds in lengths[length_index:length_index + count]
+            ]
             durations += [default_seconds] * (count - len(durations))
+            length_index += count
         elif per_shot_total is not None:
             durations = [per_shot_total] * count
         else:
@@ -737,6 +966,7 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
                 "label": "Shot %d" % index,
                 "prompt": section.strip(),
                 "camera": camera,
+                "camera_position": "",
                 "action": action,
                 "start_state": start_state,
                 "end_state": end_state,

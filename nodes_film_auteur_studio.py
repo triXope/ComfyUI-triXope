@@ -6517,8 +6517,11 @@ def _edited_shot_line(shot, local_number):
     description = str(shot.get("description") or "").strip()
     # The Shot List's description line opens with the shot type, so a rewritten
     # description can carry its own camera phrase. Only one without a camera
-    # takes the shot's planned camera, or the shot would be named twice.
-    camera = "" if split_shot_camera(description)[0] else str(shot.get("camera") or "")
+    # takes the shot's planned camera and separate set position, or the shot
+    # would be named twice.
+    has_camera = bool(split_shot_camera(description)[0])
+    camera = "" if has_camera else str(shot.get("camera") or "")
+    camera_position = "" if has_camera else str(shot.get("camera_position") or "")
     line = _shot_prompt_line(
         local_number,
         camera,
@@ -6526,6 +6529,7 @@ def _edited_shot_line(shot, local_number):
         _continuity_clause(shot),
         str(shot.get("heading") or ""),
         _spatial_clause(shot),
+        camera_position,
     )
     # The formatter lowercases a sentence's first letter for H3's phrasing;
     # this text is the user's own, so put its own capital back.
@@ -10450,6 +10454,31 @@ SHOT_KEYFRAME_AUTHORITY = (
 )
 
 
+#: Appended to a normal shot pass that carries the previous shot's tail. The
+#: tail is a video reference, not a keyframe and not a window to continue. Only
+#: the camera is new; cast, action state and light stay continuous.
+SHOT_TAIL_REFERENCE_AUTHORITY = (
+    "\nThe attached prior-shot footage is a continuity reference only: keep "
+    "its cast, wardrobe, set, light, grade, time of day, and the subject's "
+    "position and action state at the cut. Do not continue its camera "
+    "movement, camera position, height, angle, lens, framing, composition or "
+    "timing, and do not begin on its last frame. This is an independent new "
+    "shot after a hard cut, not a continuation of that take's camera, with its "
+    "own setup: %s. The camera must stand at a new physical position in the "
+    "set and use a new angle, not just a new size, tilt, zoom or lens. If the "
+    "planned setup repeats a previous position such as \"from the doorway\", "
+    "move the camera to another position in the set while keeping that new "
+    "angle. Begin on this shot's first frame."
+)
+
+
+def _tail_reference_authority(shot):
+    """The hard-cut authority note for a normal shot carrying a tail."""
+    camera = " ".join(str((shot or {}).get("camera") or "").split())
+    camera = camera.strip(" .,;:")
+    return SHOT_TAIL_REFERENCE_AUTHORITY % (camera or "the shot's own framing")
+
+
 #: The UI actions that own a shot's media themselves: a render inside
 #: ``_render_shots`` or a finishing pass over an existing clip. The shared
 #: planned-prompt pass must not run for them as well.
@@ -10712,8 +10741,19 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         framing_note = ""
         if context_source is not None and keyframe is not None:
             framing_note = SHOT_KEYFRAME_AUTHORITY
+        # The carried tail is only a reference for a normal shot, never a
+        # frame to continue. This note belongs to the fresh pass below and is
+        # kept out of the extension prompt, whose own continuation cue owns
+        # that pass.
+        tail_note = ""
+        if (context_source is not None
+                and bool(settings.get("enforce_cuts", True))):
+            tail_note = _tail_reference_authority(shot)
         prompt_before_soundscape = shot_prompt
         shot_prompt = _shot_soundscape_prompt(
+            prompt_before_soundscape + framing_note + tail_note, shot_beats,
+        )
+        extension_prompt = _shot_soundscape_prompt(
             prompt_before_soundscape + framing_note, shot_beats,
         )
         if preview:
@@ -10965,7 +11005,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                             )
                         _extend_shot_media(
                             node_id=node_id, shot=shot, side=side, seconds=pending,
-                            prompt=shot_prompt, mode=extension_mode, refs=refs,
+                            prompt=extension_prompt, mode=extension_mode, refs=refs,
                             ref_videos=ref_videos, ref_audios=ref_audios,
                             keyframe=boundary, seed=shot_seed,
                             cross_shot_video_reference=edge_reference,

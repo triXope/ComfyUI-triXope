@@ -902,15 +902,20 @@ function planShots(node, { fromProject = true } = {}) {
   const perShotLength = storyLength && totalCount ? storyLength / totalCount : null;
   const shots = [];
   let index = 0;
+  let lengthIndex = 0;
   sections.forEach((section, sectionIndex) => {
     const count = counts[sectionIndex];
-    // Only lengths the plan really has may replace a clip's saved length on an
-    // explicit Re-plan; the per-shot default never does.
+    // The writer's lengths describe the whole film in shot order, including
+    // a prompt split into pipe sections. Consume them across the sections
+    // instead of giving every section the first length again. Missing entries
+    // use the per-shot default; only lengths the plan really has may replace
+    // a clip's saved length on an explicit Re-plan.
     let explicit = true;
     let durations;
-    if (sections.length === 1 && lengths) {
-      durations = lengths.slice();
+    if (lengths) {
+      durations = lengths.slice(lengthIndex, lengthIndex + count);
       while (durations.length < count) durations.push(defaultSeconds);
+      lengthIndex += count;
     } else if (perShotLength !== null) {
       durations = new Array(count).fill(perShotLength);
     } else {
@@ -925,6 +930,7 @@ function planShots(node, { fromProject = true } = {}) {
         section: sectionIndex + 1,
         label: `Shot ${index}`,
         prompt: section.trim(),
+        camera_position: "",
         duration: round3(Math.max(0.5, Number(durations[local]) || defaultSeconds)),
         lengthsExplicit: explicit,
         status: "placeholder",
@@ -1656,6 +1662,10 @@ function applyPublishedProjectState(node, project) {
   // the film it replaced survives.
   const regenerated = Boolean(project.script_regenerated);
   let { shots, editorOwnsPlan } = mergePublishedShots(previous, project);
+  // A writer run can replace the plan without the transient marker (for
+  // example a project processed from an existing screenplay). A changed write
+  // record still says this publish is a new film, not a render update.
+  const screenplayChanged = regenerated || !editorOwnsPlan;
   if (regenerated) {
     shots = (Array.isArray(project.shots) ? project.shots : [])
       .map((shot) => ({ ...shot }));
@@ -1783,11 +1793,11 @@ function applyPublishedProjectState(node, project) {
   } else {
     resetHistory(node);
   }
-  if (regenerated) {
+  if (screenplayChanged) {
     // A generated screenplay replaces the film and its shot lengths. Fit the
     // whole new timeline, matching the Fit button, instead of keeping the old
     // film's zoom over a completely different duration.
-    fitZoom(node);
+    fitTimelineAfterLayout(node);
   }
   return statusOnly;
 }
@@ -3720,6 +3730,128 @@ function reframeCameraAngle(camera, match, angle) {
   return reframeCamera(camera, null, match, null, angle, {});
 }
 
+// The angle pass tracks the angle and the distance, not where the camera
+// physically stands. A phrase such as "from the doorway" is therefore left
+// alone when the second shot changes only its angle. This pass reads the
+// explicit set position and moves only the second shot's position when its
+// neighbour stood there already, along the same side of the action line.
+const CAMERA_POSITION_RE = /\b(away\s+from|in\s+front\s+of|next\s+to|across\s+from|from\s+behind|from\s+inside|from\s+outside|beside|behind|near|along|outside|inside|through|over|under|against|across|by|in|on|at|from)\s+([A-Za-z0-9'’\-]+(?:\s+[A-Za-z0-9'’\-]+){0,7})/gi;
+// A phrase after these words is camera language, not a place in the set.
+const CAMERA_POSITION_NONPLACE = /\b(?:angle|shot|camera|frame|framing|view|level|height)\b/i;
+// A side phrase names the side of the action line the camera already stands on.
+// Moving along that same side keeps screen direction; swapping its side word
+// would mirror it.
+const CAMERA_POSITION_SIDE = /\b(?:opposite|far|other|near)\s+side\b/i;
+
+function cameraPosition(camera) {
+  const text = String(camera || "").replace(/\s+/g, " ").trim();
+  const pattern = new RegExp(CAMERA_POSITION_RE.source, CAMERA_POSITION_RE.flags);
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const prep = match[1].replace(/\s+/g, " ").toLowerCase();
+    const object = match[2].trim();
+    if (!object) continue;
+    const phrase = match[0];
+    if (CAMERA_ANGLE_PATTERNS.some(([, angle]) => angle.test(phrase))) continue;
+    if (CAMERA_POSITION_NONPLACE.test(object)) continue;
+    return {
+      prep,
+      object,
+      text: phrase,
+      key: `${prep} ${object}`.toLowerCase().replace(/’/g, "'").replace(/\s+/g, " ").trim(),
+      start: match.index,
+      end: match.index + phrase.length,
+    };
+  }
+  return null;
+}
+
+function alternateCameraPosition(position) {
+  const { prep, object, text } = position;
+  if (prep === "from" && CAMERA_POSITION_SIDE.test(object)) {
+    return `from farther along ${object}`;
+  }
+  return `from farther back ${text}`;
+}
+
+function replaceCameraPosition(camera, position, replacement) {
+  const text = String(camera || "");
+  const edited = text.slice(0, position.start)
+    + cameraCase(replacement, position.text)
+    + text.slice(position.end);
+  return edited.replace(/\s+/g, " ").trim();
+}
+
+// Set-relative positions for a shot whose line names no explicit one. They
+// never claim a feature the prompt did not establish, and every phrase starts
+// with a preposition cameraPosition reads. None says "opposite side": the
+// camera-angle table reads that wording as a reverse angle, not a position.
+const GENERIC_CAMERA_POSITIONS = [
+  "from the other side of the action",
+  "from the far side of the set",
+  "from the near side of the set",
+  "from beyond the action",
+  "from the other end of the set",
+  "from a corner of the set",
+  "from the far side of the action",
+  "from the near side of the action",
+  "from the other end of the action",
+  "from the near end of the set",
+];
+const CAMERA_POSITION_PLACEHOLDERS = new Set([
+  "n/a", "na", "none", "null", "unknown", "-", "empty",
+]);
+
+function cleanCameraPosition(value) {
+  return String(value || "").replace(/\s+/g, " ").trim().replace(/[ .,;:]+$/, "");
+}
+
+function appendCameraPosition(camera, position) {
+  const text = cleanCameraPosition(camera);
+  const phrase = cleanCameraPosition(position);
+  if (!text || !phrase) return text;
+  if (text.toLowerCase().includes(phrase.toLowerCase())) return text;
+  return `${text}, ${phrase.replace(/^[ ,;]+/, "")}`;
+}
+
+function nextGenericCameraPosition(used) {
+  for (const phrase of GENERIC_CAMERA_POSITIONS) {
+    const position = cameraPosition(phrase);
+    if (position && !used.has(position.key)) return { phrase, key: position.key };
+  }
+  // A very long run can outlast the wording. Repeat the first phrase rather
+  // than invent a feature; every shot still states a physical vantage.
+  const phrase = GENERIC_CAMERA_POSITIONS[0];
+  const position = cameraPosition(phrase);
+  return { phrase, key: position ? position.key : "" };
+}
+
+function settleShotCameraPosition(shot, used) {
+  let camera = cleanCameraPosition(shot.camera);
+  shot.camera = camera;
+  if (!camera) {
+    shot.camera_position = "";
+    return;
+  }
+  let position = cameraPosition(camera);
+  const field = cleanCameraPosition(shot.camera_position);
+  if (!position && field && !CAMERA_POSITION_PLACEHOLDERS.has(field.toLowerCase())
+      && cameraPosition(field)) {
+    camera = appendCameraPosition(camera, field);
+    shot.camera = camera;
+    position = cameraPosition(camera);
+  }
+  if (position) {
+    shot.camera_position = position.text;
+    used.add(position.key);
+    return;
+  }
+  const { phrase, key } = nextGenericCameraPosition(used);
+  shot.camera = appendCameraPosition(camera, phrase);
+  shot.camera_position = phrase;
+  if (key) used.add(key);
+}
+
 function varyShotCameras(shots) {
   if (!Array.isArray(shots)) return shots;
   let runStarted = false;
@@ -3728,6 +3860,7 @@ function varyShotCameras(shots) {
   let locked = "";
   const usedAt = new Map();
   const usedAngles = new Set();
+  const usedPositions = new Set();
   let direction = 1;
   for (const [position, shot] of shots.entries()) {
     if (!shot || typeof shot !== "object") continue;
@@ -3753,9 +3886,14 @@ function varyShotCameras(shots) {
         newRun = true;
       }
     }
+    // A heading change starts a new place run even when both scenes stay in
+    // one prompt section. The angle pass keeps its own section rule; only the
+    // generic position rotation restarts here.
+    const placeChanged = Boolean(shotPlace) && runStarted && shotPlace !== place;
     if (newRun) {
       usedAt.clear();
       usedAngles.clear();
+      usedPositions.clear();
       direction = 1;
       // An unknown place starts a blank run: it cannot claim the set around
       // it, so the next known place still starts its own run.
@@ -3772,10 +3910,12 @@ function varyShotCameras(shots) {
     } else if (jumped) {
       locked = ownHour;
     }
+    if (placeChanged && !newRun) usedPositions.clear();
     previousSection = section;
     const camera = String(shot.camera || "").replace(/\s+/g, " ").trim();
     if (!camera) {
       // A shot that writes no camera has no framing to repeat.
+      shot.camera_position = "";
       continue;
     }
     let [size, sizeMatch] = cameraSize(camera);
@@ -3817,6 +3957,7 @@ function varyShotCameras(shots) {
     }
     usedAngles.add(angle);
     usedAt.set(`${size}|${angle}`, position);
+    settleShotCameraPosition(shot, usedPositions);
   }
   // A cut always changes the camera angle, even where one place run ends and
   // the next begins. A step in distance alone is not a new position, so this
@@ -3840,6 +3981,41 @@ function varyShotCameras(shots) {
       angle = cameraAngle(shot.camera)[0];
     }
     previousAngle = angle;
+  }
+  // The angle passes can leave the same explicit set position in place when
+  // the writer named one and the next shot changed only its angle. Compare
+  // the neighbouring camera phrases and move only the second position, so a
+  // hard cut cannot read as a camera that stayed by the same door.
+  let previousPosition = null;
+  for (const shot of shots) {
+    if (!shot || typeof shot !== "object") {
+      previousPosition = null;
+      continue;
+    }
+    const camera = String(shot.camera || "").replace(/\s+/g, " ").trim();
+    if (!camera) {
+      previousPosition = null;
+      continue;
+    }
+    let position = cameraPosition(camera);
+    if (previousPosition !== null && position && position.key === previousPosition) {
+      const replacement = alternateCameraPosition(position);
+      shot.camera = replaceCameraPosition(camera, position, replacement);
+      position = cameraPosition(shot.camera);
+    }
+    previousPosition = position ? position.key : null;
+  }
+  // A reframe above may have changed a repeated position. Keep the separate
+  // field describing exactly what the camera now says.
+  for (const shot of shots) {
+    if (!shot || typeof shot !== "object") continue;
+    const camera = cleanCameraPosition(shot.camera);
+    if (!camera) {
+      shot.camera_position = "";
+      continue;
+    }
+    const position = cameraPosition(camera);
+    if (position) shot.camera_position = position.text;
   }
   return shots;
 }
@@ -5654,6 +5830,12 @@ function drawTimeline(node) {
       }
     }
   }
+  // A publish can land while the node is hidden. The fit queued for layout
+  // gets its chance here as soon as the timeline has a real width.
+  if (state.fitOnRender) {
+    state.fitOnRender = false;
+    fitTimelineAfterLayout(node);
+  }
 }
 
 function updateHeader(node) {
@@ -5994,6 +6176,10 @@ function renderAll(node) {
   renderReferences(node);
   syncWritePane(node);
   drawTimeline(node);
+  if (state.fitOnRender) {
+    state.fitOnRender = false;
+    fitTimelineAfterLayout(node);
+  }
 }
 
 function scheduleDraw(node) {
@@ -6775,6 +6961,22 @@ function fitZoom(node) {
   writeProject(node);
   updateHeader(node);
   scheduleDraw(node);
+}
+
+// A publish can arrive while the timeline is hidden or before it has been
+// laid out, when clientWidth is still zero. Fitting against the fallback width
+// then leaves the clips short of the real lane. Wait for renderAll's layout in
+// that case; otherwise fit now, exactly as the Fit button does.
+function fitTimelineAfterLayout(node) {
+  const state = node?._h3t;
+  if (!state?.project) return;
+  const width = Number(state.scroller?.clientWidth)
+    || Number(state.canvas?.clientWidth) || 0;
+  if (width > 0) {
+    fitZoom(node);
+    return;
+  }
+  state.fitOnRender = true;
 }
 
 function schedulePlan(node) {

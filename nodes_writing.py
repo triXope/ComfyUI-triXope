@@ -2278,12 +2278,12 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 11b. One Staging Per Action (CRITICAL): every action beat, gesture and piece of business is staged in exactly ONE shot in the whole sequence. Never restate in a later shot a movement, gesture or event an earlier shot already shows, and never reuse an action sentence. A shot that continues an action shows what changes, its consequence or a reaction, not the action again; if a shot would only repeat earlier business, merge it with the shot that already stages it or give it different business. Never stage an action beat before its own source block either: a shot may use only the action inside its claimed `source_blocks` range.
 12. Fixed vs Variable Mapping: begin `continuity` with `FIXED:` (the assets, postures, positions and lighting that must remain consistent, including those carried over from the 3 preceding shots) followed by `VARIABLE:` (what changes in this shot, including what the 3 following shots will expect). Write each half as shot-local state a camera can see (posture, position in frame, wardrobe state, prop in hand, light direction, screen direction) in about 25 words; never restate an asset's face, hair, body or build, because appearance lives in the subject definitions.
 12b. Spatial Start and End State (CRITICAL): every shot records where its people and props actually are at the first frame, in `start_state`, and where they are at the last frame, in `end_state`. Both are full spatial sentences in about 25 words: every listed character and prop, in relation to the set, to the furniture and to each other, named in the frame ("frame-left", "at the hearth", "two steps behind MIRA"), plus what each character is doing there ("standing, horn raised", "seated, hands in lap"). A shot's `start_state` is the previous shot's `end_state` whenever the shot continues the same scene: do not move anyone across the cut unless the action says so. A shot that crosses to a new place sets its own start and end states there. `action` still describes what happens between those two states; `start_state` and `end_state` are the arrangement, not a second retelling of the action. Give every state the set's own anchors ("the hearth", "the crate", "two steps behind MIRA") and use a frame direction only for how this shot's camera sees that arrangement: a frame direction belongs to one camera, so it never stands as the only placement in a state, and the next shot's camera is free to see the same blocking from its own side.
-13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Name where the camera physically stands in the set's own terms as well -- beside a named feature, at a doorway, along a wall, at a stated height and on a stated side -- because a cut is a new setup: a shot that cuts moves the camera to a different place in the set (another side, height or axis, or a 30-45 degree arc around the action) and never keeps the previous shot's position at a new size. The camera position and the framing are two separate changes; state both. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
+13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Name where the camera physically stands in the set's own terms in `camera_position` -- beside a named feature, at a doorway, along a wall, at a stated height and on a stated side -- because a cut is a new setup: a shot that cuts moves the camera to a different place in the set (another side, height or axis, or a 30-45 degree arc around the action) and never keeps the previous shot's position at a new size. `camera` carries the operation, shot size and angle only, never the set position. The camera position and the framing are two separate changes; state both in their own fields. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
 14. Dynamic Shot Duration: set `duration_seconds` to an integer of at least @@MIN@@ seconds, proportional to the visual action and spoken dialogue. There is no maximum duration; do not truncate a shot or dialogue to fit a time cap. Target roughly 60 seconds per formatted screenplay page (about 55 screenplay lines), with dialogue paced at a natural speaking rate and holds/actions allowed time as needed.
 
 # Output Format (STRICT)
 Output EXACTLY ONE single-line JSON object per shot, in screenplay order, and nothing else:
-{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<this shot's own new observable action beat, with verbatim dialogue and quoted on-screen text; never business another shot already stages>", "continuity": "FIXED: <...> VARIABLE: <...>", "start_state": "<where every character and prop is at the first frame, in relation to the set, the props and each other>", "end_state": "<where every character and prop is at the last frame, in relation to the set, the props and each other>"}
+{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "camera_position": "<where the camera physically stands in the set's own terms, or empty string>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<this shot's own new observable action beat, with verbatim dialogue and quoted on-screen text; never business another shot already stages>", "continuity": "FIXED: <...> VARIABLE: <...>", "start_state": "<where every character and prop is at the first frame, in relation to the set, the props and each other>", "end_state": "<where every character and prop is at the last frame, in relation to the set, the props and each other>"}
 - One object per line, valid JSON, no trailing commas, no markdown code fences, no commentary.
 - Source blocks are numbered and tagged ACTION, DIALOGUE, SCENE_HEADING, CHARACTER, PARENTHETICAL, TRANSITION or SHOT_HEADER. Scene headings, character cues and parentheticals provide context; do not create a shot for each such line. Every ACTION block and DIALOGUE block must be covered by one or more shots, with exact spoken dialogue preserved verbatim. Usually use one visual beat per short action paragraph; split only when a paragraph contains distinct sequential visual beats. A shot may cover several consecutive dialogue blocks in the same continuous exchange; dialogue lines do not dictate camera cuts. Use `source_blocks` to list every covered local block ID.
 - Complete the whole current screenplay page before moving to the next page. Never omit or truncate script content.
@@ -3498,16 +3498,39 @@ def _spatial_clause(shot, max_words=90):
     return "Spatial continuity: %s." % "; ".join(parts)
 
 
-def _shot_prompt_line(number, camera, action, continuity="", heading="", spatial=""):
+def _camera_with_position(camera, camera_position):
+    """Join a separate set position to the camera phrase without duplicating a legacy one.
+
+    The breakdown now writes the physical set position in its own field. A shot
+    written before that field existed keeps its camera exactly as written; when
+    the field is present, the position is appended once. A camera that already
+    contains the same position (a legacy breakdown or a model that repeated it)
+    is left alone.
+    """
+    camera = str(camera or "").strip()
+    position = _collapse(camera_position).strip(" .,;:")
+    if not position or not camera or position.casefold() in {
+        "n/a", "na", "none", "null", "unknown", "-", "empty",
+    }:
+        return camera
+    if position.casefold() in camera.casefold():
+        return camera
+    return "%s, %s" % (camera.rstrip(" .,;:"), position.lstrip(" ,;"))
+
+
+def _shot_prompt_line(number, camera, action, continuity="", heading="", spatial="", camera_position=""):
     """'[Shot N] <scene heading> <camera phrase> as <action>' — one shot-list line in H3 phrasing.
 
     The scene heading comes first so every shot line names the location and time of day it plays in
-    before the action; a shot with no heading keeps the bare camera and action.
+    before the action; a shot with no heading keeps the bare camera and action. The camera phrase
+    takes the breakdown's separate ``camera_position`` when it has one; a legacy shot without the
+    field keeps the camera exactly as written.
     """
     head = _collapse(heading).strip(" .")
     prefix = f"[Shot {number}] " + (f"{head.upper()}. " if head else "")
     body = _lower_first(_collapse(action).strip(" ."))
     cam = _collapse(camera).strip(" .")
+    cam = _camera_with_position(cam, camera_position)
     if not cam:
         line = f"{prefix}{body}."
     else:
@@ -4277,7 +4300,8 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
                 if isinstance(asset, dict) and _akey(asset) in asset_keys:
                     used.setdefault(_akey(asset), asset)
         found = {}
-        for text in (shot.get("action") or "", shot.get("camera") or ""):
+        for text in (shot.get("action") or "", shot.get("camera") or "",
+                     shot.get("camera_position") or ""):
             _scan_mentions(text, rx, lookup, found)
         for key, asset in found.items():
             used.setdefault(key, asset)
@@ -4311,7 +4335,8 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
         # place and time of day, and the storyboard reads that name to pick the location picture.
         shot_lines.append(_shot_prompt_line(
             number, L(_collapse(shot.get("camera") or "")), L(action), L(_continuity_clause(shot)),
-            _collapse(shot.get("heading") or ""), L(_spatial_clause(shot))))
+            _collapse(shot.get("heading") or ""), L(_spatial_clause(shot)),
+            L(_collapse(shot.get("camera_position") or ""))))
 
     style_text = _collapse(style)
     if palette:
@@ -5476,12 +5501,55 @@ class ScreenplayFormatterNode:
         except (TypeError, ValueError, OverflowError):
             return max(MIN_SHOT_SECONDS, 8)
 
+    def _raw_action_shot_duration(self, shot):
+        """The action pacing before H3's minimum hides small differences."""
+        words = len(str(shot.get("action", "")).split())
+        return round(words / 2.5) + 3
+
+    def _action_shot_duration(self, shot):
+        return self._clamp_duration(self._raw_action_shot_duration(shot))
+
     def _shot_duration(self, shot):
         d = shot.get("duration")
         if d:
             return self._clamp_duration(d)
-        words = len(str(shot.get("action", "")).split())
-        return self._clamp_duration(round(words / 2.5) + 3)
+        return self._action_shot_duration(shot)
+
+    def _vary_flat_shot_durations(self, shots):
+        """Pace a flat model duration set from each shot's own action text.
+
+        The breakdown prompt asks for a duration proportional to the action,
+        but a model can return the same value for every shot. The writer and
+        both planners then preserve that explicit array, so the whole timeline
+        comes out one length. Keep a varied model result; when every value is
+        equal, replace it with the action pacing already used for shots that
+        carry no duration.
+        """
+        if len(shots) < 2:
+            return
+        written = [
+            max(MIN_H3_SHOT_SECONDS, self._shot_duration(shot))
+            for shot in shots
+        ]
+        if len(set(written)) > 1:
+            return
+        raw = [max(1, self._raw_action_shot_duration(shot)) for shot in shots]
+        paced = [max(MIN_H3_SHOT_SECONDS, duration) for duration in raw]
+        if len(set(paced)) < 2:
+            # H3's minimum hides short beats of different lengths: two words
+            # and five words both clamp to it. Lift the shortest action to the
+            # minimum and keep every difference above it, so a run of short
+            # shots still has pacing.
+            floor = min(raw)
+            base = max(MIN_H3_SHOT_SECONDS, floor)
+            paced = [base + (duration - floor) for duration in raw]
+        if len(set(paced)) < 2:
+            # Every beat is the same length. Alternate around that length
+            # rather than hand the timeline one repeated clip length.
+            base = paced[0]
+            paced = [base + (index % 2) for index in range(len(shots))]
+        for shot, duration in zip(shots, paced):
+            shot["duration"] = duration
 
     def _as_name_list(self, value):
         if value is None:
@@ -5696,6 +5764,7 @@ class ScreenplayFormatterNode:
                     "source_text": source_content,
                     "characters": assets("characters", KIND_CHARACTER), "props": assets("props", KIND_PROP),
                     "locations": locations, "camera": str(obj.get("camera", "")).strip(),
+                    "camera_position": str(obj.get("camera_position") or "").strip(),
                     "duration": obj.get("duration_seconds"),
                     "action": str(obj.get("action", "")).strip() or source_content,
                     "continuity": str(obj.get("continuity", "")).strip(), "_from_llm": True,
@@ -5752,6 +5821,7 @@ class ScreenplayFormatterNode:
                     "characters": [], "props": [], "locations": [current_location] if current_location else [],
                     "camera": _continuation_camera(page_shots[insert_at - 1].get("camera")
                                                    if insert_at else ""),
+                    "camera_position": "",
                     "duration": MIN_SHOT_SECONDS,
                     "action": text,
                     "continuity": "FIXED: preserve the current scene state. VARIABLE: show this action beat or dialogue exchange.",
@@ -5779,6 +5849,7 @@ class ScreenplayFormatterNode:
             line = shot.get("source_line")
             shot["heading"] = next(
                 (text for start, text in reversed(headings) if line is not None and start <= int(line)), "")
+        self._vary_flat_shot_durations(shots)
         return shots
 
     def _shot_brief(self, s, words=60):
@@ -5840,7 +5911,7 @@ class ScreenplayFormatterNode:
                 action = f"{desc} {dialogue}".strip()
             shots.append({
                 "shot": len(shots) + 1, "characters": chars, "props": props, "locations": locs,
-                "camera": self._camera_sentence(desc),
+                "camera": self._camera_sentence(desc), "camera_position": "",
                 "duration": None, "action": action, "desc": desc, "dialogue": dialogue, "continuity": "",
                 "heading": state["heading"], "_from_llm": False,
             })
@@ -5915,8 +5986,9 @@ class ScreenplayFormatterNode:
                 camera = self._camera_sentence("")
             shots.append({
                 "shot": index, "characters": [actor] if actor else [], "props": [], "locations": [],
-                "camera": camera, "duration": seconds, "action": action, "desc": desc,
-                "dialogue": dialogue, "continuity": "", "_from_llm": False,
+                "camera": camera, "camera_position": "", "duration": seconds,
+                "action": action, "desc": desc, "dialogue": dialogue, "continuity": "",
+                "_from_llm": False,
             })
         return shots
 
@@ -6047,6 +6119,10 @@ class ScreenplayFormatterNode:
                 if repeated:
                     print("  ├─ Dropped %d heuristic shot(s) that only repeated an "
                           "earlier action." % len(repeated))
+            # The LLM breakdown paces its own flat result, but the heuristic
+            # fallback starts every shot at the minimum. Pace either path here,
+            # before the returned lengths are read.
+            self._vary_flat_shot_durations(shots)
             lengths = [max(MIN_H3_SHOT_SECONDS, self._shot_duration(s)) for s in shots]
         if not shots:
             return "", "", []
