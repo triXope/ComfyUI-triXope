@@ -6136,10 +6136,16 @@ def _storyboard_scene_times(shots):
     hour starts a fresh run, so a deliberate night-to-day cut can open a scene
     even at the same set. An hour flip inside one section is still an accident
     between continuous shots and stays locked.
+
+    A place's hour is also remembered across the whole film, so returning to a
+    set later keeps the hour the film already established there when the
+    returning heading names none. A heading that names an hour is the writer
+    changing the light on purpose, and starts the return at that hour.
     """
     times = {}
     place = ""
     locked = ""
+    remembered = {}
     previous_section = None
     fresh_section = False
     for shot in shots or ():
@@ -6174,11 +6180,17 @@ def _storyboard_scene_times(shots):
         else:
             if key != place or reset:
                 place = key
-                locked = own
+                # A return to a set whose hour is already known keeps it when
+                # this heading names none; a jump with no hour still clears
+                # the run, exactly as a jump inside one continuous scene does.
+                remembered_hour = remembered.get(key, "") if not jumped else ""
+                locked = own or remembered_hour
                 if own:
                     fresh_section = False
             elif not locked:
-                locked = own
+                locked = own or remembered.get(key, "")
+            if locked:
+                remembered[key] = locked
             times[shot.get("id")] = locked or own
         previous_section = section
     return times
@@ -7416,38 +7428,57 @@ def _plan_shots(prompt, shot_lengths=None, length_seconds=5.0,
 
 
 def _shot_prompt(text, local_index):
+    """One section's prompt carrying only the line at this shot's position.
+
+    The writer numbers every shot in the film, so a section after the first
+    opens on a header like [Shot 12] while it is that section's first (local)
+    shot. Selecting by the local count would take an earlier shot's line
+    whenever that count matches a global number, and with no match it invented
+    a [Shot N] header the section does not contain, dropping the action
+    entirely. The section's own line order is what picks the shot; the selected
+    line's header number is then handed to the Film Auteur splitter, which
+    selects by number. A repeated header number falls back to the local slice,
+    because the splitter can only find its first occurrence.
+    """
     text = str(text or "")
     try:
+        index = int(local_index)
+    except (TypeError, ValueError):
+        return text
+    if index < 1:
+        return text
+    headers = list(_STORYBOARD_SHEET_SHOT_RE.finditer(text))
+    if not headers:
+        return text
+    numbers = [
+        int("".join(char for char in header.group() if char.isdigit()))
+        for header in headers
+    ]
+    selected = index - 1 if index <= len(headers) else None
+    if selected is None:
+        selected = next(
+            (position for position, number in enumerate(numbers)
+             if number == index),
+            None,
+        )
+    if selected is None:
+        return text
+    target = numbers[selected]
+    try:
         from .nodes_film import _prompt_for_shot
-        prompt = _prompt_for_shot(text, local_index, "")
+        prompt = _prompt_for_shot(text, target, "")
     except Exception:
         prompt = text
-    if prompt != text:
+    if prompt != text and numbers.count(target) == 1:
         return prompt
-    # Film Auteur's splitter needs the integrated_multimodal_description block.
-    # A plain [Shot N] prompt is isolated here so one keyframe renders per shot.
-    headers = list(re.finditer(r"\[\s*shot\s+(\d+)\s*\]", text, re.IGNORECASE))
     if len(headers) <= 1:
-        return prompt
-    selected = next(
-        (index for index, header in enumerate(headers)
-         if int(header.group(1)) == int(local_index)),
-        None,
-    )
-    if selected is None:
-        # A section split out of a longer film keeps the film's numbering, so
-        # the header number need not match the shot's place in the section:
-        # take the line at the shot's position before giving up on the split,
-        # or every shot in the section would render from every other one.
-        position = int(local_index) - 1
-        if 0 <= position < len(headers):
-            selected = position
-    if selected is None:
-        return prompt
+        return text
+    # Film Auteur's splitter needs the integrated_multimodal_description block.
+    # A plain [Shot N] prompt is isolated here so one shot renders per pass.
     end = headers[selected + 1].start() if selected + 1 < len(headers) else len(text)
     preamble = text[:headers[0].start()].strip()
     shot = text[headers[selected].start():end].strip()
-    return "\n\n".join(part for part in (preamble, shot) if part)
+    return (chr(10) * 2).join(part for part in (preamble, shot) if part)
 
 
 #: A spoken line in a shot's beat sheet, as the screenwriter records it:
@@ -7624,6 +7655,30 @@ def _same_utterance(left_speaker, left_line, right_speaker, right_line):
     return not left or not right or left == right
 
 
+def _shot_speech_entries(source):
+    """(start, end, speaker, delivery, line) for every spoken clause in a text."""
+    text = str(source or "")
+    entries = []
+    for match in _SHOT_SPEECH_RE.finditer(text):
+        window = _SHOT_SLUG_RE.sub(
+            " ", text[max(0, match.start() - 90):match.start()]
+        )
+        names = [
+            name.strip() for name in _SHOT_SPEAKER_RE.findall(window)
+            if name.strip()
+            and name.strip().casefold() not in _SHOT_SPEAKER_STOPWORDS
+        ]
+        speaker = names[-1] if names else ""
+        if not speaker:
+            pronouns = _SHOT_PRONOUN_RE.findall(window)
+            if pronouns:
+                speaker = pronouns[-1].title()
+        delivery = " ".join((match.group("delivery") or "").split())
+        line = " ".join(match.group("line").split())
+        entries.append((match.start(), match.end(), speaker, delivery, line))
+    return entries
+
+
 def _shot_spoken_lines(prompt, beats=""):
     """The (speaker, delivery, line) triples a shot's text speaks.
 
@@ -7635,22 +7690,7 @@ def _shot_spoken_lines(prompt, beats=""):
     spoken = []
     for source in (str(beats or ""), str(prompt or "")):
         first_in_source = len(spoken)
-        for match in _SHOT_SPEECH_RE.finditer(source):
-            window = _SHOT_SLUG_RE.sub(
-                " ", source[max(0, match.start() - 90):match.start()]
-            )
-            names = [
-                name.strip() for name in _SHOT_SPEAKER_RE.findall(window)
-                if name.strip()
-                and name.strip().casefold() not in _SHOT_SPEAKER_STOPWORDS
-            ]
-            speaker = names[-1] if names else ""
-            if not speaker:
-                pronouns = _SHOT_PRONOUN_RE.findall(window)
-                if pronouns:
-                    speaker = pronouns[-1].title()
-            delivery = " ".join((match.group("delivery") or "").split())
-            line = " ".join(match.group("line").split())
+        for _start, _end, speaker, delivery, line in _shot_speech_entries(source):
             entry = (speaker, delivery, line)
             copy = next(
                 (index for index, (kept_speaker, _delivery, kept_line)
@@ -7665,6 +7705,286 @@ def _shot_spoken_lines(prompt, beats=""):
             kept_speaker, kept_delivery, kept_line = spoken[copy]
             spoken[copy] = (kept_speaker or speaker, kept_delivery or delivery, kept_line)
     return spoken
+
+
+def _speech_line_key(line):
+    """The words of one spoken line, quote-free, for comparing deliveries."""
+    return " ".join(str(line or "").split()).casefold().strip(" .!?")
+
+
+def _strip_spoken_clause(text, start, end, speaker=""):
+    """Remove one spoken clause and its attribution, keeping the rest of the beat."""
+    head = text[:start]
+    if speaker:
+        found = head.rfind(speaker, max(0, start - 80))
+        if found >= 0 and not head[found + len(speaker):].strip(" ."):
+            start = found
+    else:
+        opening = head.rfind("<Subject ")
+        if opening >= 0:
+            closing = head.find(">", opening)
+            if closing >= 0 and not head[closing + 1:].strip(" ."):
+                start = opening
+    head = text[:start]
+    boundary = re.search(
+        r"(?:[.;,]\s+|\s+(?:and|then)\s+)$", head, re.IGNORECASE,
+    )
+    if boundary is not None:
+        start = boundary.start()
+    before = text[:start].rstrip(" ,;:")
+    after = text[end:].lstrip(" ,;:")
+    after = re.sub(r"^(?:and|then)\s+", "", after, flags=re.IGNORECASE)
+    if not before:
+        return after
+    return (before + " " + after).strip() if after else before
+
+
+_PROMPT_SPEAKER_BEFORE_RE = re.compile(
+    r"(?P<subject><Subject\b[^>]*>|[A-Z][A-Za-z'.\-]*"
+    r"(?:\s+[A-Z][A-Za-z'.\-]*)?)\s+$"
+)
+
+
+def _strip_prompt_spoken_clause(text, start, end, speaker=""):
+    """Remove a spoken attribution and quote, keeping the subject and action.
+
+    Prompt prose often reads ``a wide shot as MIRA says: "line" and checks
+    the mirror.``. Removing only the quote leaves ``MIRA says`` behind. When
+    there is remaining action, fold the speaker back into it; otherwise drop
+    the whole clause and a trailing connector such as ``as`` or ``while``.
+    """
+    text = str(text or "")
+    head = text[:start]
+    tail = text[end:].lstrip(" ,;:")
+    tail = re.sub(r"^(?:and|then)\s+", "", tail, flags=re.IGNORECASE)
+    before = head.rstrip(" ,;:")
+    match = _PROMPT_SPEAKER_BEFORE_RE.search(head)
+    if match is None:
+        return (before + (" " + tail if tail else "")).strip()
+    subject = match.group("subject")
+    before = head[:match.start()].rstrip(" ,;:")
+    if tail:
+        # Keep the actor for a bare verb phrase; a new subject or article in
+        # the tail already stands on its own.
+        standalone = re.match(
+            r"(?i)^(?:the|a|an|his|her|their|its|this|that|these|those|"
+            r"he|she|they|it|we|i)\b|^[A-Z]",
+            tail,
+        )
+        kept = tail if standalone else (subject + " " + tail)
+        return (before + (" " + kept if before else "")).strip()
+    before = re.sub(r"(?i)\s+(?:as|while|and|then)$", "", before)
+    return before.strip(" ,;:")
+
+
+def _tidy_beat_markers(text):
+    """Drop timestamps whose beat body was removed, keeping the shot label."""
+    from .nodes_writing import _BEAT_MARKER_RE
+
+    value = str(text or "")
+    markers = list(_BEAT_MARKER_RE.finditer(value))
+    if not markers:
+        return value
+    prefix = value[:markers[0].start()]
+    pieces = []
+    for position, marker in enumerate(markers):
+        stop = markers[position + 1].start() if position + 1 < len(markers) else len(value)
+        body = value[marker.end():stop].strip(" ,;:")
+        if (body and not _BEAT_MARKER_RE.match(body)
+                and not _SHOT_PUNCTUATION_ONLY.match(body)):
+            pieces.append("%s %s" % (marker.group(), body))
+    return (prefix + " ".join(pieces)).strip()
+
+
+def _spoken_before_shot(story_beats, shots, shot_id, prompt=""):
+    """The lines the shots before ``shot_id`` already deliver.
+
+    A single-shot pass starts its ledger from the film's own earlier shots, not
+    from an empty one: re-rendering a later shot must not let it speak a line
+    the film has already delivered. A line can live only in the shot prompt's
+    action prose, so the earlier shot's prompt is read as well as its beats.
+    """
+    heard = []
+    shots = list(shots or ())
+    sections = split_sections(str(prompt or "")) if prompt else []
+    counts = {}
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        if shot.get("id") == shot_id:
+            break
+        section_no = int(shot.get("section") or 1)
+        counts[section_no] = counts.get(section_no, 0) + 1
+        beats = trim_beats_to_duration(
+            beats_for_shot(story_beats, shot.get("index"), len(shots)),
+            float(shot.get("duration") or 5.0),
+        )
+        shot_prompt = ""
+        if 0 < section_no <= len(sections):
+            shot_prompt = _shot_prompt(sections[section_no - 1], counts[section_no])
+        for _speaker, _delivery, line in _shot_spoken_lines(shot_prompt, beats):
+            key = _speech_line_key(line)
+            if key:
+                heard.append(key)
+    return heard
+
+
+def _screenplay_repeated_lines(screenplay):
+    """Occurrence counts for spoken lines the locked screenplay repeats.
+
+    The rendered shot prompt comes from the shot list, and that list strips
+    dialogue into the beat sheet, so the prompt cannot prove a later repeat
+    was written on purpose. The writer's screenplay can: a line that appears
+    more than once there is a repeat the film is meant to speak, and its count
+    caps how many times the film may deliver it. The screenwriter's own block
+    parser reads character cues, parentheticals and multi-line speeches exactly
+    as the shot breakdown reads them.
+    """
+    text = str(screenplay or "").strip()
+    if not text:
+        return {}
+    try:
+        from .nodes_writing import ScreenplayFormatterNode
+        blocks = ScreenplayFormatterNode._screenplay_source_blocks(text)
+    except Exception as error:
+        print("[FilmAuteurStudio] cannot read screenplay repeats: %s" % error)
+        return {}
+    counts = {}
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "DIALOGUE":
+            continue
+        key = _speech_line_key(block.get("text"))
+        if key:
+            counts[key] = counts.get(key, 0) + 1
+    return {key: count for key, count in counts.items() if count > 1}
+
+
+def _dedupe_shot_speech(beats, prompt, heard, screenplay_repeats=None,
+                        prompt_out=None):
+    """Keep a later shot from speaking a line an earlier shot already delivers.
+
+    H3 speaks every line its soundscape names, and a beat sheet is the shot's
+    dialogue script. A model that restates a line in a later shot would
+    therefore deliver it twice. ``heard`` is one normalized key per delivery
+    already spoken, in film order, so its duplicates measure how often a line
+    has been used.     A line is kept when the locked screenplay itself repeats it or when this
+    shot's own prompt quotes it -- the writer explicitly repeating it there.
+    Otherwise it is delivered once: a duplicate within one shot consumes the
+    same screenplay allowance as a duplicate in a later shot, so without a
+    locked repeat the second copy is dropped. A screenplay-authorized repeat
+    is capped at the number of times the screenplay actually writes the line.
+
+    ``screenplay_repeats`` is either the screenplay text, a mapping of line
+    keys to occurrence counts, or a set of repeated keys; the render pass
+    precomputes it once per film. A set cannot carry a count, so it allows the
+    two deliveries that "repeated" implies. A line can also live only in the
+    shot prompt's action prose, so prompt quotes beyond the allowance are
+    removed too; when ``prompt_out`` is a list, the cleaned prompt is appended
+    to it. Returns the cleaned beat sheet and the updated heard lines, with one
+    entry per delivery.
+    """
+    text = str(beats or "")
+    prompt_text = str(prompt or "")
+    heard = list(heard or ())
+    delivered_counts = {}
+    for key in heard:
+        delivered_counts[key] = delivered_counts.get(key, 0) + 1
+    delivered = set(delivered_counts)
+    if isinstance(screenplay_repeats, str):
+        screenplay_allowed = _screenplay_repeated_lines(screenplay_repeats)
+    elif isinstance(screenplay_repeats, dict):
+        screenplay_allowed = {}
+        for key, count in screenplay_repeats.items():
+            normalized = _speech_line_key(key)
+            try:
+                allowed = int(count)
+            except (TypeError, ValueError):
+                continue
+            if normalized and allowed > 0:
+                screenplay_allowed[normalized] = allowed
+    else:
+        screenplay_allowed = {
+            _speech_line_key(key): 2
+            for key in (screenplay_repeats or ())
+            if _speech_line_key(key)
+        }
+    explicit = set(screenplay_allowed)
+    explicit.update({
+        _speech_line_key(line)
+        for _speaker, _delivery, line in _shot_spoken_lines(prompt, "")
+    })
+    try:
+        from .nodes_writing import _QUOTED_SPAN_RE
+        for match in _QUOTED_SPAN_RE.finditer(str(prompt or "")):
+            explicit.add(_speech_line_key(match.group().strip('"\u201c\u201d')))
+    except ImportError:
+        pass
+    remaining = {}
+    seen_in_shot = set()
+    dropped = []
+    for start, end, speaker, _delivery, line in _shot_speech_entries(text):
+        key = _speech_line_key(line)
+        if not key:
+            continue
+        if key in screenplay_allowed:
+            left = remaining.get(key)
+            if left is None:
+                left = max(
+                    0, screenplay_allowed[key] - delivered_counts.get(key, 0),
+                )
+            if left <= 0:
+                dropped.append((start, end, speaker))
+            else:
+                remaining[key] = left - 1
+        elif key in explicit:
+            pass
+        elif key in delivered or key in seen_in_shot:
+            dropped.append((start, end, speaker))
+        seen_in_shot.add(key)
+    for start, end, speaker in reversed(dropped):
+        text = _strip_spoken_clause(text, start, end, speaker)
+    text = _tidy_beat_markers(text)
+    beat_entries = _shot_speech_entries(text)
+    beat_counts = {}
+    for _start, _end, _speaker, _delivery, line in beat_entries:
+        key = _speech_line_key(line)
+        if key:
+            beat_counts[key] = beat_counts.get(key, 0) + 1
+    cleaned_prompt = prompt_text
+    if screenplay_allowed and prompt_text:
+        prompt_dropped = []
+        prompt_kept = {}
+        for start, end, speaker, _delivery, line in _shot_speech_entries(prompt_text):
+            key = _speech_line_key(line)
+            if not key or key not in screenplay_allowed:
+                continue
+            # A prompt copy of a beat already kept is the same delivery; the
+            # beat ledger has already counted it.
+            if any(
+                _same_utterance(kept_speaker, kept_line, speaker, line)
+                for _start, _end, kept_speaker, _delivery, kept_line in beat_entries
+            ):
+                continue
+            used = (delivered_counts.get(key, 0) + beat_counts.get(key, 0)
+                    + prompt_kept.get(key, 0))
+            if screenplay_allowed[key] - used <= 0:
+                prompt_dropped.append((start, end, speaker))
+            else:
+                prompt_kept[key] = prompt_kept.get(key, 0) + 1
+        for start, end, speaker in reversed(prompt_dropped):
+            cleaned_prompt = _strip_prompt_spoken_clause(
+                cleaned_prompt, start, end, speaker,
+            )
+    # The beat sheet is the delivery ledger and the prompt may repeat its line:
+    # keep repeats in the beats and let a matching prompt copy stand for the
+    # same delivery, so every kept beat adds exactly one entry to ``heard``.
+    for _speaker, _delivery, line in _shot_spoken_lines(cleaned_prompt, text):
+        key = _speech_line_key(line)
+        if key:
+            heard.append(key)
+    if prompt_out is not None:
+        prompt_out.append(cleaned_prompt)
+    return text, heard
 
 
 _SHOT_ACTION_MARKER = re.compile(r"\[\s*shot\s+\d+\s*\]", re.IGNORECASE)
@@ -9976,6 +10296,13 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     shots = project.get("shots") or []
     if not shots:
         return "[]"
+    # The shot list strips dialogue into the beats, so a rendered shot prompt
+    # cannot show that a later repeat was written on purpose. Read the locked
+    # screenplay instead and let the speech guard know which lines it repeats.
+    write_record = project.get("write") if isinstance(project, dict) else None
+    screenplay = (str(write_record.get("script") or "")
+                  if isinstance(write_record, dict) else "")
+    screenplay_repeats = _screenplay_repeated_lines(screenplay)
     # Time of day is a property of a continuous place, not of each shot: the
     # first shot there sets it and every later cut keeps it. The arrangement
     # each shot inherits is worked out over the whole film for the same reason.
@@ -10017,6 +10344,15 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     sections = split_sections(values.get("prompt") or "")
     counts = {}
     segments = []
+    # A full run carries every delivered line through the film; a single-shot
+    # pass seeds the lines its own earlier shots already deliver.
+    spoken_heard = (
+        _spoken_before_shot(
+            values.get("story_beats"), shots, only_shot,
+            values.get("prompt") or "",
+        )
+        if only_shot else []
+    )
     for shot_position, shot in enumerate(shots):
         if not ignore_stop and _interrupted():
             print("[FilmAuteurStudio] shot render interrupted; keeping finished clips")
@@ -10087,6 +10423,16 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             beats_for_shot(values.get("story_beats"), shot.get("index"), len(shots)),
             shot_seconds,
         )
+        # A line belongs to one shot in the whole film, unless the locked
+        # screenplay repeats it or this shot's own prompt quotes it as an
+        # intentional repeat.
+        cleaned_prompts = []
+        shot_beats, spoken_heard = _dedupe_shot_speech(
+            shot_beats, shot_prompt, spoken_heard, screenplay_repeats,
+            cleaned_prompts,
+        )
+        if cleaned_prompts:
+            shot_prompt = cleaned_prompts[0]
         keyframe, key_hash = None, "none"
         if use_keyframes and preview:
             # A planned prompt only needs to know whether a storyboard exists,
@@ -10195,10 +10541,9 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             and base_seconds > 0.001 and shot_seconds - base_seconds > 0.02
         )
         if base_is_shorter:
-            digest_beats = trim_beats_to_duration(
-                beats_for_shot(values.get("story_beats"), shot.get("index"), len(shots)),
-                base_seconds,
-            )
+            # The guard-cleaned sheet, trimmed to the length already on disk,
+            # so an extension's digest can never reintroduce a removed line.
+            digest_beats = trim_beats_to_duration(shot_beats, base_seconds)
             digest_prompt = _shot_soundscape_prompt(
                 prompt_before_soundscape, digest_beats)
         # A pass that replaces a clip renders the whole slot from the full

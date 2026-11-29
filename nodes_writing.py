@@ -2274,8 +2274,8 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 8. Zero Meta-References (CRITICAL): never refer to other shots by number and never write "as seen in Shot 1". In `continuity`, `start_state` and `end_state`, explicitly state every active character's posture, spatial coordinates and the lighting condition so each shot is unambiguous; keep that persistent state there, not in `action`, which describes only what this shot changes.
 9. One Shot = One Continuous Take: describe no timestamps, cuts or dissolves inside a shot; a cut starts a new shot.
 10. On-Screen Text Rule: any text readable on screen (signs, labels, banners, UI) must be enclosed in standard English double quotes inside `action` and enumerated exactly.
-11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
-11b. One Staging Per Action (CRITICAL): every action beat, gesture and piece of business is staged in exactly ONE shot in the whole sequence. Never restate in a later shot a movement, gesture or event an earlier shot already shows, and never reuse an action sentence. A shot that continues an action shows what changes, its consequence or a reaction, not the action again; if a shot would only repeat earlier business, merge it with the shot that already stages it or give it different business.
+11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it. Never quote a line before its own source block: a shot may use only the dialogue and action of the blocks its `source_blocks` range covers, never a later block's line.
+11b. One Staging Per Action (CRITICAL): every action beat, gesture and piece of business is staged in exactly ONE shot in the whole sequence. Never restate in a later shot a movement, gesture or event an earlier shot already shows, and never reuse an action sentence. A shot that continues an action shows what changes, its consequence or a reaction, not the action again; if a shot would only repeat earlier business, merge it with the shot that already stages it or give it different business. Never stage an action beat before its own source block either: a shot may use only the action inside its claimed `source_blocks` range.
 12. Fixed vs Variable Mapping: begin `continuity` with `FIXED:` (the assets, postures, positions and lighting that must remain consistent, including those carried over from the 3 preceding shots) followed by `VARIABLE:` (what changes in this shot, including what the 3 following shots will expect). Write each half as shot-local state a camera can see (posture, position in frame, wardrobe state, prop in hand, light direction, screen direction) in about 25 words; never restate an asset's face, hair, body or build, because appearance lives in the subject definitions.
 12b. Spatial Start and End State (CRITICAL): every shot records where its people and props actually are at the first frame, in `start_state`, and where they are at the last frame, in `end_state`. Both are full spatial sentences in about 25 words: every listed character and prop, in relation to the set, to the furniture and to each other, named in the frame ("frame-left", "at the hearth", "two steps behind MIRA"), plus what each character is doing there ("standing, horn raised", "seated, hands in lap"). A shot's `start_state` is the previous shot's `end_state` whenever the shot continues the same scene: do not move anyone across the cut unless the action says so. A shot that crosses to a new place sets its own start and end states there. `action` still describes what happens between those two states; `start_state` and `end_state` are the arrangement, not a second retelling of the action. Give every state the set's own anchors ("the hearth", "the crate", "two steps behind MIRA") and use a frame direction only for how this shot's camera sees that arrangement: a frame direction belongs to one camera, so it never stands as the only placement in a state, and the next shot's camera is free to see the same blocking from its own side.
 13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Name where the camera physically stands in the set's own terms as well -- beside a named feature, at a doorway, along a wall, at a stated height and on a stated side -- because a cut is a new setup: a shot that cuts moves the camera to a different place in the set (another side, height or axis, or a 30-45 degree arc around the action) and never keeps the previous shot's position at a new size. The camera position and the framing are two separate changes; state both. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
@@ -2667,17 +2667,26 @@ def _speech_key(text):
 
 
 def _quotes_line(text, line):
-    """True when `text` already states `line` verbatim, whatever quotes wrap it."""
+    """True when `line` is one whole quoted span in `text`."""
     key = _speech_key(line).strip(" .,;:!?")
-    return bool(key) and key in _speech_key(text)
+    if not key:
+        return False
+    return any(
+        _speech_key(match.group(0)).strip(" .,;:!?") == key
+        for match in _QUOTED_SPAN_RE.finditer(str(text or ""))
+    )
 
 
 def _drop_spoken_line(text, line):
-    """Remove the sentence that quotes `line`; the other sentences of the shot survive."""
-    if not _quotes_line(text, line):
+    """Remove the sentence that quotes `line`; the other sentences of the shot survive.
+
+    Only a whole quoted span equal to the line counts: a word that merely
+    occurs in the shot's prose is not a delivery of the line.
+    """
+    if not _quotes_line_exactly(text, line):
         return text
     kept = [sentence for sentence in _SENTENCE_SPLIT_RE.split(str(text or "").strip())
-            if sentence and not _quotes_line(sentence, line)]
+            if sentence and not _quotes_line_exactly(sentence, line)]
     return _collapse(" ".join(kept)).strip()
 
 
@@ -2987,6 +2996,14 @@ def _action_paraphrase_key(sentence):
         actor = _ACTION_UNKNOWN_ACTOR
     else:
         actor = _action_named_actor(spoken)
+        if not actor:
+            # A reordered restatement can put its pronoun after the object
+            # ("The cup, she raises."), where a sentence-opening check misses
+            # it. With no name in the sentence the actor stays unresolved, so
+            # the beat keeps the any-actor comparison and is staged once.
+            padded = " %s " % spoken.casefold()
+            if any(" %s " % word in padded for word in _ACTION_KEY_PRONOUNS):
+                actor = _ACTION_UNKNOWN_ACTOR
     actor_words = set()
     if actor and actor != _ACTION_UNKNOWN_ACTOR:
         actor_words = {part.casefold() for part in actor.split()}
@@ -3107,6 +3124,13 @@ def _unstaged_action(text, staged):
         # A pronoun resolved to the actor the ledger remembers is compared
         # as that actor's beat, so it cannot wildcard onto someone else.
         offered = _action_paraphrase_key(compared) if key else ""
+        # A pronoun that is not the sentence's first word is only known from
+        # the ledger's remembered actor, so resolve it for the comparison the
+        # same way a sentence-opening pronoun is resolved: it can match that
+        # actor's beat, never a different named actor's.
+        if (offered and offered[0] == _ACTION_UNKNOWN_ACTOR
+                and staged.subject):
+            offered = (staged.subject, offered[1])
         if (not key or key in staged.sentences
                 or staged.repeats_paraphrase(offered)):
             subject = _action_subject(original)
@@ -3164,7 +3188,7 @@ def _content_words(text):
     return {word for word in words if len(word) >= 3 and word not in _ORDER_STOPWORDS}
 
 
-def _shot_anchor_positions(shot, source_page):
+def _shot_anchor_positions(shot, source_page, block_types=("ACTION", "DIALOGUE")):
     """Page blocks a shot's own action visibly stages, in page order.
 
     Models often attribute a shot to the wrong `source_blocks` entry (an earlier
@@ -3176,7 +3200,7 @@ def _shot_anchor_positions(shot, source_page):
     shared_words = _content_words(action)
     matched = []
     for position, block in enumerate(source_page):
-        if block.get("type") not in {"ACTION", "DIALOGUE"}:
+        if block.get("type") not in block_types:
             continue
         block_text = block.get("text") or ""
         block_words = _content_words(block_text)
@@ -3186,9 +3210,133 @@ def _shot_anchor_positions(shot, source_page):
         action_words = " ".join(re.findall(r"[a-z0-9']+", action.casefold()))
         if ((source_words and " %s " % source_words in " %s " % action_words)
                 or len(shared_words & block_words) >= 3
-                or _quotes_line(action, block_text)):
+                or _quotes_line_exactly(action, block_text)):
             matched.append(position)
     return matched
+
+
+_QUOTE_ATTRIBUTION_END_RE = re.compile(
+    r"(?is)(?:^|(?:,?\s*(?:and|then)\s+)|,\s*)"
+    r"(?:[A-Z][A-Za-z0-9.'\-]*\s+){0,3}"
+    r"(?:says|saying)(?:\s+in\s+[^:\"]{1,40})?\s*:\s*$"
+)
+
+
+def _drop_quoted_line_clause(sentence, line):
+    """Remove one quoted line and its speaker cue, keeping the shot's action.
+
+    `_drop_spoken_line` removes the whole sentence a line sits in. Here that
+    would also erase an action the early shot does own when the model wrote
+    both in one sentence, so this removes just the matching quote and a
+    preceding `SPEAKER says:` cue.
+    """
+    spans = [match for match in _QUOTED_SPAN_RE.finditer(sentence)
+             if _quotes_line_exactly(match.group(0), line)]
+    for match in reversed(spans):
+        before = sentence[:match.start()]
+        after = sentence[match.end():]
+        before = _QUOTE_ATTRIBUTION_END_RE.sub("", before)
+        before = re.sub(r"(?is)\s+(?:and|then)\s*$", "", before)
+        before = before.rstrip(" ,;:-")
+        after = after.lstrip(" ,;:-")
+        sentence = _collapse(before + " " + after)
+        if sentence and sentence[-1] not in ".!?":
+            sentence += "."
+    return sentence
+
+
+def _contains_source_phrase(text, source):
+    """True when `text` contains the whole source phrase, punctuation aside."""
+    source_words = " ".join(
+        re.findall(r"[a-z0-9']+", str(source or "").casefold())
+    )
+    text_words = " ".join(
+        re.findall(r"[a-z0-9']+", str(text or "").casefold())
+    )
+    return bool(source_words) and " %s " % source_words in " %s " % text_words
+
+
+def _quotes_line_exactly(text, line):
+    """True when `line` is one whole quoted span in `text`."""
+    return _quotes_line(text, line)
+
+
+def _drop_anticipated_shot_content(shot, source_page):
+    """Remove dialogue and action a shot takes from blocks beyond its claim.
+
+    A breakdown model occasionally quotes a later line in an early shot, or
+    restates a later action paragraph, because it read the whole page instead
+    of the blocks it claimed. The shot's `_content_ids` (or `_block_ids`) are
+    the range it says it covers. A quoted DIALOGUE block after that range is
+    future dialogue: left in the early shot it would be delivered early and
+    counted as coverage, so the shot that should say it would lose the line.
+    A line is future dialogue only when it is a whole quoted span equal to the
+    line and the claimed range does not already contain that line; a repeat
+    authorized by the shot's own range is kept. It is never a word that happens
+    to occur in the shot's prose. When the
+    shot already stages an action inside its claimed range, a sentence that
+    contains a whole later ACTION block's source phrase is future business for
+    the same reason; three shared words are not enough. A sentence that also
+    contains a claimed block's phrase is kept, and a shot whose whole action
+    anchors only outside its claim is a misattributed claim, not an early shot:
+    its text stays and the ordering pass places it by that action.
+    """
+    field = "action" if "action" in shot else "desc"
+    action = str(shot.get(field) or "").strip()
+    claimed = [int(block_id) for block_id in
+               (shot.get("_content_ids") or shot.get("_block_ids") or [])]
+    if not action or not claimed:
+        return
+    last_claimed = max(claimed)
+    claimed_line_keys = {
+        _action_sentence_key(block.get("text") or "")
+        for block_id, block in enumerate(source_page, 1)
+        if block_id <= last_claimed and block.get("type") == "DIALOGUE"
+    }
+    future_lines = [
+        block.get("text") or ""
+        for block_id, block in enumerate(source_page, 1)
+        if (block_id > last_claimed and block.get("type") == "DIALOGUE"
+            and _action_sentence_key(block.get("text") or "")
+            not in claimed_line_keys)
+    ]
+    claimed_actions = [
+        block.get("text") or ""
+        for block_id, block in enumerate(source_page, 1)
+        if block_id <= last_claimed and block.get("type") == "ACTION"
+    ]
+    later_actions = [
+        block.get("text") or ""
+        for block_id, block in enumerate(source_page, 1)
+        if block_id > last_claimed and block.get("type") == "ACTION"
+    ]
+    whole_anchors = _shot_anchor_positions(shot, source_page, ("ACTION",))
+    first_anchor = min(whole_anchors) + 1 if whole_anchors else None
+    trim_actions = first_anchor is not None and first_anchor <= last_claimed
+    kept = []
+    for sentence in _action_sentences(action):
+        quoted = [
+            line for line in future_lines
+            if line and _quotes_line_exactly(sentence, line)
+        ]
+        if quoted:
+            for line in quoted:
+                sentence = _drop_quoted_line_clause(sentence, line)
+            if not sentence:
+                continue
+        if trim_actions:
+            later = any(
+                _contains_source_phrase(sentence, text) for text in later_actions
+            )
+            owned = any(
+                _contains_source_phrase(sentence, text) for text in claimed_actions
+            )
+            if later and not owned:
+                continue
+        kept.append(sentence)
+    trimmed = _collapse(" ".join(kept)).strip()
+    if trimmed != action:
+        shot[field] = trimmed
 
 
 def _shot_anchor_position(shot, source_page):
@@ -3206,6 +3354,10 @@ def _staged_block_ids(shot, source_page):
     the second block's own words. A claim matching no anchored block is still a
     misattribution and covers nothing.
     """
+    if not str(shot.get("action") or shot.get("desc") or "").strip():
+        # A shot with no action left stages nothing, so its claims cannot hide
+        # the blocks it would otherwise have covered.
+        return set()
     matched = _shot_anchor_positions(shot, source_page)
     if matched:
         anchored = {position + 1 for position in matched}
@@ -3249,6 +3401,9 @@ def _order_page_shots(page_shots, source_page):
 def _resolve_shot_coverage(page_shots, source_page, staged_actions=None, dropped=None):
     """Give every ACTION and DIALOGUE block exactly one shot, and drop repeated prose.
 
+    * A line or action sentence a shot takes from a block after its claimed range is
+      removed before ordering, so an early shot cannot deliver a later line or stage
+      a later beat before its own block.
     * A spoken line stays in the FIRST shot whose action already quotes it; later shots
       that quote the same line lose that clause, so the line is delivered exactly once.
     * A line no shot quotes is appended verbatim to the LAST shot that claims its block,
@@ -3260,13 +3415,21 @@ def _resolve_shot_coverage(page_shots, source_page, staged_actions=None, dropped
 
     Returns the kept shots in source order and the set of covered source-block IDs.
     """
+    # Do this before ordering: a quoted later line is an anchor in
+    # `_shot_anchor_positions`, and it must not drag the early shot down the
+    # page or let that shot claim the later block's delivery.
+    for shot in page_shots:
+        _drop_anticipated_shot_content(shot, source_page)
     ordered = _order_page_shots(page_shots, source_page)
 
     covered = set()
     for block_id, block in enumerate(source_page, 1):
         if block["type"] != "DIALOGUE":
             continue
-        quoters = [shot for shot in ordered if _quotes_line(shot.get("action"), block["text"])]
+        quoters = [
+            shot for shot in ordered
+            if _quotes_line_exactly(shot.get("action"), block["text"])
+        ]
         if quoters:
             covered.add(block_id)
             for duplicate in quoters[1:]:
@@ -5329,7 +5492,8 @@ class ScreenplayFormatterNode:
             return [str(v).strip() for v in value if str(v).strip()]
         return []
 
-    def _screenplay_source_blocks(self, script):
+    @staticmethod
+    def _screenplay_source_blocks(script):
         """Group screenplay lines into typed visual/action and dialogue blocks."""
         lines = script.splitlines()
         blocks = []
@@ -5560,7 +5724,8 @@ class ScreenplayFormatterNode:
                 if block_id in covered or block["type"] not in {"ACTION", "DIALOGUE"}:
                     continue
                 # A shot already staged this text even though it did not claim the block ID.
-                if any(_quotes_line(shot.get("action"), block["text"]) for shot in page_shots):
+                if any(_quotes_line_exactly(shot.get("action"), block["text"])
+                       for shot in page_shots):
                     continue
                 text = _synthesized_dialogue(block) if block["type"] == "DIALOGUE" else block["text"]
                 # Only the part of the block no shot has staged yet: the model may

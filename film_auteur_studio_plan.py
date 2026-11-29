@@ -568,6 +568,32 @@ def vary_shot_camera_angles(shots):
                 direction = next_direction
         used_angles.add(angle)
         used_at[(size, angle)] = position
+    # A cut always changes the camera angle, even where one place run ends
+    # and the next begins: the passes above protect a run's own angles, so
+    # only the boundary cut can leave two neighbours on one camera position.
+    # A step in distance alone is not a new position, so the check is on the
+    # angle rather than on the full (size, angle) framing.
+    previous_angle = None
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            previous_angle = None
+            continue
+        camera = " ".join(str(shot.get("camera") or "").split())
+        if not camera:
+            previous_angle = None
+            continue
+        _size, size_match = _camera_size(camera)
+        angle, angle_match = _camera_angle(camera)
+        if previous_angle is not None and angle == previous_angle:
+            order = [angle] + list(
+                _CAMERA_ANGLE_ALTERNATES.get(angle) or ("eye-level",)
+            )
+            best = next((choice for choice in order if choice != angle), angle)
+            shot["camera"] = _reframe_shot_camera(
+                camera, size_match, angle_match, None, best,
+            )
+            angle = best
+        previous_angle = angle
     return shots
 
 

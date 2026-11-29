@@ -3761,6 +3761,29 @@ function varyShotCameras(shots) {
     usedAngles.add(angle);
     usedAt.set(`${size}|${angle}`, position);
   }
+  // A cut always changes the camera angle, even where one place run ends and
+  // the next begins. A step in distance alone is not a new position, so this
+  // check is on the angle rather than on the full (size, angle) framing.
+  let previousAngle = null;
+  for (const shot of shots) {
+    if (!shot || typeof shot !== "object") {
+      previousAngle = null;
+      continue;
+    }
+    const camera = String(shot.camera || "").replace(/\s+/g, " ").trim();
+    if (!camera) {
+      previousAngle = null;
+      continue;
+    }
+    let [angle, angleMatch] = cameraAngle(camera);
+    if (previousAngle !== null && angle === previousAngle) {
+      const order = [angle, ...(CAMERA_ANGLE_ALTERNATES[angle] || ["eye-level"])];
+      const best = order.find((choice) => choice !== angle) || angle;
+      shot.camera = reframeCameraAngle(camera, angleMatch, best);
+      angle = cameraAngle(shot.camera)[0];
+    }
+    previousAngle = angle;
+  }
   return shots;
 }
 
