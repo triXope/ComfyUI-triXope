@@ -1783,6 +1783,12 @@ function applyPublishedProjectState(node, project) {
   } else {
     resetHistory(node);
   }
+  if (regenerated) {
+    // A generated screenplay replaces the film and its shot lengths. Fit the
+    // whole new timeline, matching the Fit button, instead of keeping the old
+    // film's zoom over a completely different duration.
+    fitZoom(node);
+  }
   return statusOnly;
 }
 
@@ -2937,6 +2943,9 @@ function requestReplan(node) {
       requestPlannedPrompts(node, { force: true });
       writeProject(node);
       renderAll(node);
+      // Re-plan lays the clips out end to end, so show the whole rebuilt
+      // timeline at once exactly as the Fit button does.
+      fitZoom(node);
     },
   });
 }
@@ -6057,6 +6066,27 @@ function deleteShot(node, id) {
   const shots = Array.isArray(project?.shots) ? project.shots : [];
   const target = shots.find((shot) => shot.id === shotId);
   if (!target) return;
+  openConfirm(node, {
+    title: `Delete ${target.label || target.id}?`,
+    body: `This removes ${target.label || target.id} from the timeline and Shot List.`
+      + " The screenplay still lists it, so Re-plan restores it as a placeholder."
+      + " This cannot be undone.",
+    confirmLabel: "Delete shot",
+    onConfirm: () => removeShot(node, shotId),
+  });
+}
+
+function removeShot(node, id) {
+  const state = node._h3t;
+  const project = state?.project;
+  const shotId = String(id || "").trim();
+  const shots = Array.isArray(project?.shots) ? project.shots : [];
+  const target = shots.find((shot) => shot.id === shotId);
+  if (!target) {
+    closeConfirm(node);
+    return;
+  }
+  closeConfirm(node);
   stopPlayback(node, false);
   project.shots = shots.filter((shot) => shot.id !== shotId);
   project.order = (Array.isArray(project.order) ? project.order : [])
