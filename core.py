@@ -213,6 +213,32 @@ def select_beats_for_latent_window(beats: list[dict], start: int, end: int) -> s
     return select_beats_for_window(beats, start_seconds, end_seconds)
 
 
+def window_prompt_index_for(window_prompts, seconds) -> int:
+    """Index of the shot prompt that owns a window's start, or -1.
+
+    A scene fits one H3 run only while the whole scene fits one audio-safe
+    window. A longer scene is tiled at its cuts, and every tiled window is
+    sampled from its own noise: handed the whole scene's merged description,
+    H3 stages the scene from its first action in each window, so the opening
+    beat repeats once per shot. ``window_prompts`` lists
+    ``(start_seconds, end_seconds, prompt)`` per shot in shot order, so each
+    window is given the prompt of the shot it opens. A cut window opens on
+    H3's latent grid, which rounds the cut's second up; that window still
+    belongs to the shot after the cut.
+    """
+    chosen = -1
+    for index, record in enumerate(window_prompts or ()):
+        try:
+            begins = float(record[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if begins > float(seconds) + 1e-6:
+            break
+        chosen = index
+    return chosen
+
+
+
 def remap_keyframes_for_window(keyframes_with_durations: list[tuple[dict, int]],
                                window_start: int, window_end: int) -> list[dict]:
     """Route every guide interval intersecting a chunk and rebase its anchor.
@@ -384,3 +410,50 @@ def plan_windows(total_latent_frames: int, window_latent_frames: int,
         if end == total_latent_frames:
             return windows
         start += step
+
+
+def plan_cut_windows(total_latent_frames, window_latent_frames,
+                     overlap_latent_frames, cut_latent_frames):
+    """Plan overlapping windows that open exactly on every requested cut.
+
+    A scene-level pass is one H3 run with several shots inside it. A cut is
+    only structural if the next window starts on it: that window is sampled
+    from its own noise with no context across the boundary, and its frames
+    replace everything from the cut onward, so H3 cannot continue the old
+    take through it.
+
+    Every chunk has to be 2 + 5k tokens. A segment between two cuts is a
+    multiple of 5 tokens long (both cuts are 2 + 5k), and no 2 + 5k chunk can
+    end exactly on it, so clamping a segment's last window to the cut would
+    always put that chunk off H3's grid. Each segment is therefore tiled with
+    full windows at the usual step: the window before a cut keeps its on-grid
+    length and runs past the cut, and the cut window's first tokens replace
+    those frames. The clip's last window may run past the clip for the same
+    reason; the sampler keeps only the tokens inside it. Cuts must lie
+    strictly inside the clip and in ascending order; a cut at the same token
+    as the previous one is merged away because it cannot own a window start.
+    """
+    # Reuse the uniform planner's grid validation: these windows obey the
+    # same 2 + 5k temporal token pattern.
+    plan_windows(total_latent_frames, window_latent_frames, overlap_latent_frames)
+    step = window_latent_frames - overlap_latent_frames
+    boundaries = [0]
+    for cut in sorted({int(value) for value in (cut_latent_frames or ())}):
+        if boundaries[-1] < cut < total_latent_frames:
+            boundaries.append(cut)
+    boundaries.append(total_latent_frames)
+    windows = []
+    # Every window keeps the full on-grid window length. The last one of a
+    # segment runs past the segment's end, and the next segment's first window
+    # (which opens on the cut) replaces those frames from the cut onward.
+    for segment_start, segment_end in zip(boundaries, boundaries[1:]):
+        start = segment_start
+        while True:
+            windows.append((start, start + window_latent_frames))
+            if start + window_latent_frames >= segment_end:
+                break
+            start += step
+    return windows
+
+
+

@@ -14,8 +14,8 @@ Image model with the image graph's settings: 21:9 Resolution Fix at 48 MP, a
 random seed per still, then Resize And Pad to 7392x3168 on white and a 1x
 (DLAA) DLSS5 pass. Without
 both, character/prop references use image_model (falling back to model), are
-upscaled to 4928x2112, then through DLSS5 1.5x to 7392x3168, the face detailer
-and a fixed Color FX grade.
+upscaled to 4928x2112, then through DLSS5 1.5x to 7392x3168 and the face
+detailer; Color FX runs only when it is enabled.
 Locations are generated as transient stills using only the character/prop
 references cited by their description, then as ten-second videos using that still
 as the first and last frame with no reference injection; only the filtered
@@ -27,11 +27,13 @@ sets required by the selected mode and otherwise reuses the saved assets. Each c
 local input audio file or an H3-generated, hash-locked voice. The final shot
 pass attaches those references, the filtered location clips, the shot's
 keyframe and character voices (or the overriding drive audio), then applies the
-upscale, face, DLSS5 and Color FX stages before writing the segment.
+upscale, face and DLSS5 stages (Color FX only when enabled) before writing the
+segment.
 """
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import hashlib
 import inspect
@@ -74,13 +76,18 @@ from .core import dlss_size_label
 from .film_auteur_studio_plan import (
     FPS_VALUES,
     adjustment_at,
+    beats_for_scene,
     beats_for_shot,
     beats_for_window,
+    _plan_row_shape,
+    collapse_scene_plan,
     decode_project,
     merge_project,
     normalize_color_fx,
     plan_shots,
     project_summary,
+    scene_groups,
+    scene_prompt as merge_scene_prompt,
     shot_description,
     shot_opacity,
     shot_volume,
@@ -460,7 +467,7 @@ def _text_clip_names():
 
 
 def _writer_lists():
-    """Story/style options from the Screenwriter, with safe fallbacks."""
+    """Story and style presets the Screenwriter exposes to this editor."""
     try:
         from .nodes_writing import (
             GENRE_LIST, STRUCTURE_LIST, FLOW_LIST, TIME_PERIOD_LIST,
@@ -641,9 +648,9 @@ class FilmAuteurStudio(io.ComfyNode):
                                tooltip="Base render size before the latent upscale."),
                 io.Int.Input("length_seconds", default=5, min=1, max=3600, step=1,
                              tooltip="Default shot length when shot_lengths is empty and length_in_seconds is not connected."),
-                io.Combo.Input("mode", options=MODES, default="all",
+                io.Combo.Input("mode", options=MODES, default="reference",
                                tooltip=(
-                                   "Conditioning mode for every shot; all is the default. auto follows what the "
+                                   "Conditioning mode for every shot; reference is the default. auto follows what the "
                                    "project has generated: text with no references or "
                                    "storyboards yet, reference with references only, keyframes "
                                    "with storyboards only, and all with both. text attaches "
@@ -682,7 +689,12 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.Combo.Input("scheduler", options=_scheduler_names(), default="simple"),
                 io.Float.Input("denoise", default=1.0, min=0.01, max=1.0, step=0.01),
                 io.Boolean.Input("cross_shot_context", default=True,
-                                 tooltip="Carry the previous shot's tail as a video reference."),
+                                 tooltip="Carry the previous shot's live sampled video and "
+                                         "audio tail as a reference, including across place and "
+                                         "hour changes. A resumed run falls back to the saved "
+                                         "clip's visible tail. The tail is a reference, never a "
+                                         "continuation, and a hard cut starts an independent "
+                                         "new shot."),
                 io.Int.Input("cross_shot_context_frames", default=192, min=22, max=192, step=17),
                 io.Boolean.Input("voice_continuity", default=True,
                                  tooltip="Carry the previous shot's audio when cross-shot context is on."),
@@ -796,7 +808,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.String.Input("runtime_dir", default=""),
                 io.Boolean.Input("verify_neural_rendering", default=True),
                 # ---- Color FX ---------------------------------------------------
-                io.Boolean.Input("enable_colorfx", default=True),
+                io.Boolean.Input("enable_colorfx", default=False),
                 io.Boolean.Input("enable_color_correction", default=True),
                 io.Boolean.Input("enable_lut_processing", default=True),
                 io.Boolean.Input("enable_enhancements", default=True),
@@ -914,10 +926,14 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.String.Input("write_stored_generation", default="", multiline=True, socketless=True,
                                 extra_dict={"hidden": True},
                                 tooltip="Retired slot: the generation cache lives in the project's write record."),
-                io.Combo.Input("write_story_genre", options=_story_options("genre"), default=_story_options("genre")[0]),
-                io.Combo.Input("write_story_structure", options=_story_options("structure"), default=_story_options("structure")[0]),
-                io.Combo.Input("write_story_flow", options=_story_options("flow"), default=_story_options("flow")[0]),
-                io.Combo.Input("write_story_period", options=_story_options("period"), default=_story_options("period")[0]),
+                io.Combo.Input("write_story_genre", options=_story_options("genre"),
+                               default=_story_options("genre")[0]),
+                io.Combo.Input("write_story_structure", options=_story_options("structure"),
+                               default=_story_options("structure")[0]),
+                io.Combo.Input("write_story_flow", options=_story_options("flow"),
+                               default=_story_options("flow")[0]),
+                io.Combo.Input("write_story_period", options=_story_options("period"),
+                               default=_story_options("period")[0]),
                 io.String.Input("write_story_premise", default="", multiline=True),
                 io.String.Input("write_characters_json", default="[]", multiline=True, socketless=True,
                                 extra_dict={"hidden": True}),
@@ -991,8 +1007,8 @@ class FilmAuteurStudio(io.ComfyNode):
                 ),
                 io.String.Input("project_json", default="", socketless=True, extra_dict={"hidden": True}),
                 io.String.Input("ui_action", default="inspect", socketless=True, extra_dict={"hidden": True}),
-                # Appended last so no saved workflow's widget values shift. It is drawn
-                # in the Story Builder card by js/film_auteur_studio.js.
+                # Appended last so no saved workflow's widget values shift. It is
+                # drawn in the Story Builder card by js/film_auteur_studio.js.
                 io.Int.Input("write_story_duration", default=1, min=1, max=600, step=1,
                              tooltip=("Target Duration (minutes) for the screenplay invented from a blank "
                                       "Raw Script: 1 writes about a one-page script, 120 about a 120-page "
@@ -1110,9 +1126,25 @@ class FilmAuteurStudio(io.ComfyNode):
                     "[FilmAuteurStudio] the writer returned no shot list; keeping "
                     "this project's screenplay and reference lists unchanged"
                 )
+        render_prompt = ""
+        render_beats = ""
+        scene_writer = False
+        writer_scene = False
         if write_result is not None:
-            prompt_value = write_result["shot_list"]
-            beats_value = write_result["story_beats"]
+            # Scene mode's writer record has the complete per-scene prompt and
+            # beat block, with the per-shot list kept for planning the cuts.
+            prompt_value = str(
+                write_result.get("shot_list_by_shot")
+                or write_result["shot_list"]
+            )
+            beats_value = str(
+                write_result.get("story_beats_by_shot")
+                or write_result["story_beats"]
+            )
+            render_prompt = str(write_result["shot_list"])
+            render_beats = str(write_result["story_beats"])
+            scene_writer = bool(write_result.get("shot_list_by_shot"))
+            writer_scene = bool(write_result.get("writer_scene"))
             shot_lengths = write_result["shot_lengths"]
             total_seconds = int(write_result["story_length"] or 0) or None
         else:
@@ -1121,14 +1153,21 @@ class FilmAuteurStudio(io.ComfyNode):
             # still carries the replaced screenplay there, and reading it
             # first would plan that film again on the next render. The
             # locked write record is the screenplay the project owns.
+            stored_scene_prompt = str(stored_write.get("shot_list") or "").strip()
             prompt_value = (
-                str(stored_write.get("shot_list") or "").strip()
+                str(stored_write.get("shot_list_by_shot") or "").strip()
+                or stored_scene_prompt
                 or prompt_text
             )
             beats_value = (
-                str(stored_write.get("story_beats") or "").strip()
+                str(stored_write.get("story_beats_by_shot") or "").strip()
+                or str(stored_write.get("story_beats") or "").strip()
                 or story_beats_text
             )
+            render_prompt = stored_scene_prompt
+            render_beats = str(stored_write.get("story_beats") or "").strip()
+            scene_writer = bool(stored_write.get("shot_list_by_shot"))
+            writer_scene = bool(stored_write.get("writer_scene"))
             shot_lengths = stored_write.get("shot_lengths")
             total_seconds = int(stored_write.get("story_length") or 0) or None
             if not str(prompt_value or "").strip():
@@ -1155,6 +1194,8 @@ class FilmAuteurStudio(io.ComfyNode):
             prompt_value = _prompt_from_saved_shots(state.get("shots"))
         if not str(beats_value or "").strip():
             beats_value = str(state.get("story_beats") or "")
+        render_prompt = render_prompt or prompt_value
+        render_beats = render_beats or beats_value
         # A project the editor just created is empty on purpose. Its first plan
         # belongs to its own film: planning it from whatever the prompt socket
         # still carries would fill the new timeline with the previous film's
@@ -1205,17 +1246,17 @@ class FilmAuteurStudio(io.ComfyNode):
         # Keep the plan's source text in the project the workflow and the project
         # file save, so the next session can plan the same shots again.
         if write_result is not None:
-            project["prompt"] = prompt_value
-            project["story_beats"] = beats_value
+            project["prompt"] = render_prompt
+            project["story_beats"] = render_beats
         elif fresh:
             # A new project has no script of its own yet.
             project["prompt"] = ""
             project["story_beats"] = ""
         else:
-            if str(prompt_value or "").strip():
-                project["prompt"] = prompt_value
-            if str(beats_value or "").strip():
-                project["story_beats"] = beats_value
+            if str(render_prompt or "").strip():
+                project["prompt"] = render_prompt
+            if str(render_beats or "").strip():
+                project["story_beats"] = render_beats
         if write_result is not None:
             # The folder's own file must name the new film before the previous
             # screenplay's media is deleted: the editor's save can arrive late
@@ -1231,6 +1272,8 @@ class FilmAuteurStudio(io.ComfyNode):
         if not isinstance(assets, dict):
             assets = {}
         values = _fill_missing_lists({
+            # The renderer plans and reads the per-shot record; a planned scene
+            # row carries the writer's complete scene prompt itself.
             "prompt": prompt_value,
             "story_beats": beats_value,
             "character_list": stored_lists.get("character_list"),
@@ -1824,7 +1867,7 @@ def _different_written_films(left, right):
     saved_write = right.get("write")
     for key in (
         "script", "shot_list", "story_beats", "story_length",
-        "shot_count", "shot_lengths", "stored_generation",
+        "shot_count", "shot_lengths", "stored_generation", "shot_scope",
     ):
         if differs(write, saved_write, key):
             return True
@@ -3371,13 +3414,32 @@ def _character_audio_signature(assets):
     return _hash_text("|".join(parts))
 
 
-def _load_character_audio_refs(assets):
-    """Per-character voice references for H3, in character order."""
+def _load_character_audio_refs(assets, text=""):
+    """Per-character voice references for H3, in character order.
+
+    FilmAuteurH3 is handed only the voices the shot cites, so a character
+    whose name is not in this shot's prompt or beats keeps its voice out of
+    the pass: every voice on every shot inflates the packed audio rows and
+    mixes timbres the shot never uses.
+    """
+    text = str(text or "").casefold()
     refs = {}
     for index, asset in enumerate(assets.get("character_list", []), 1):
         if not isinstance(asset, dict):
             continue
         choice = str(asset.get("audio_ref") or "none")
+        if text:
+            name = str(asset.get("name") or "").casefold()
+            cited = any(
+                marker in text
+                for marker in (
+                    "<character %d>" % index,
+                    "<character %d " % index,
+                    "<subject %d>" % index,
+                )
+            )
+            if name and name not in text and not cited:
+                continue
         if choice == "none":
             continue
         try:
@@ -4713,7 +4775,7 @@ def _polish_reference_image(images, positive, model, vae, settings):
         dlss_mode=_dlss_mode_for_scale(REFERENCE_DLSS_SCALE),
         enable_dlss5=True,
         enable_face_detailer=True,
-        enable_colorfx=True,
+        enable_colorfx=bool(settings.get("enable_colorfx", False)),
         label="reference",
     )
 
@@ -6312,7 +6374,7 @@ def _storyboard_continuity_states(shots, scene_breaks=None):
     opening of its own. A new "|" section whose first named hour differs is a
     full scene break, so it always keeps its own opening.
     """
-    from .nodes_writing import _camera_angle, _without_frame_directions
+    from .nodes_writing import _camera_angle
 
     def angle_of(shot):
         camera = " ".join(str((shot or {}).get("camera") or "").split())
@@ -6348,13 +6410,8 @@ def _storyboard_continuity_states(shots, scene_breaks=None):
             and jump_keeps_opening and not broke
         )
         opening = previous_end if inherited else start
-        if (inherited and previous_angle is not None and angle is not None
-                and angle != previous_angle):
-            # The inherited last frame was shot from the previous camera, so
-            # its frame directions describe that camera, not this one. The
-            # blocking itself -- the set's anchors, distances and postures --
-            # carries whole; the new vantage supplies the screen directions.
-            opening = _without_frame_directions(opening)
+        # The reverted writer no longer names frame directions: an inherited
+        # last frame keeps the wording it was written with.
         states[shot.get("id")] = {
             # The inherited arrangement replaces the shot's own opening text:
             # two descriptions of the same frame only invite the model to pick
@@ -6394,7 +6451,7 @@ def _replace_shot_line(text, line):
     return text[:marker.start()] + str(line) + text[end:]
 
 
-def _varied_shot_prompt(prompt, shot):
+def _varied_shot_prompt(prompt, shot, shot_number=None):
     """Write the plan's own camera into this shot's line, when it moved.
 
     The line in the screenplay still carries the camera the writer gave the
@@ -6412,6 +6469,12 @@ def _varied_shot_prompt(prompt, shot):
         marker = _STORYBOARD_SHOT_MARKER_RE.match(line)
         if marker is None:
             continue
+        if shot_number is not None:
+            # In a scene prompt several shot lines share one text; only the
+            # line this shot owns may take its planned camera.
+            numbered = re.match(r"\s*\[\s*shot\s+(\d+)", line, re.IGNORECASE)
+            if numbered is None or int(numbered.group(1)) != int(shot_number):
+                continue
         rest = line[marker.end():]
         current, _action = split_shot_camera(rest)
         if not current:
@@ -6474,29 +6537,247 @@ def _varied_shot_prompt(prompt, shot):
     return prompt
 
 
-def _replace_spatial_continuity(prompt, start_state, end_state):
-    """Rewrite a shot line's spatial sentence from the authoritative arrangement."""
-    from .nodes_writing import _spatial_clause
+def _varied_scene_prompt(prompt, scene_shots):
+    """Write every scene shot's planned camera into its own line.
 
-    clause = _spatial_clause({
-        "start_state": start_state,
-        "end_state": end_state,
-    })
-    if not clause:
-        return prompt
+    A scene prompt carries all of the scene's shot lines, so the camera pass
+    runs line by line: each shot only rewrites the line whose header number
+    is its own, and a line the writer numbered differently keeps the camera
+    it was written with.
+    """
+    text = str(prompt or "")
+    for shot in scene_shots or ():
+        try:
+            number = int(shot.get("index"))
+        except (TypeError, ValueError):
+            continue
+        text = _varied_shot_prompt(text, shot, shot_number=number)
+    return text
+
+
+def _scene_member_description(prompt):
+    """The description body of a one-shot prompt, or "" when it has none."""
     lines = str(prompt or "").splitlines()
     for index, line in enumerate(lines):
-        marker = line.find("Spatial continuity:")
-        if marker < 0:
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header is None or header.group(1).casefold() not in (
+            "integrated_multimodal_description", "detailed_description",
+        ):
             continue
-        head = line[:marker].rstrip()
-        lines[index] = ("%s %s" % (head, clause)) if head else clause
-        return "\n".join(lines)
-    for index in range(len(lines) - 1, -1, -1):
-        if lines[index].strip():
-            lines[index] = "%s %s" % (lines[index].rstrip(), clause)
+        inline = line[line.find(":") + 1:].strip()
+        if inline:
+            return inline
+        stop = len(lines)
+        for position in range(index + 1, len(lines)):
+            if _PROMPT_SECTION_HEADER_RE.match(lines[position]) is not None:
+                stop = position
+                break
+        return " ".join(" ".join(lines[index + 1:stop]).split())
+    return ""
+
+
+_SCENE_SHOT_NUMBER_RE = re.compile(r"\[\s*Shot\s+\d+\s*\]", re.IGNORECASE)
+_SCENE_HEADING_RE = re.compile(
+    r"(?<![A-Za-z])(?:INT\./EXT|INT|EXT|I/E)\.\s+(?=[A-Z0-9])",
+)
+
+
+def _scene_description_head(body_text):
+    """The shared head of a scene description: its style, before the shots.
+
+    The writer opens a scene's description with the film's style preset and
+    then lists the shot lines. That head belongs to every window: replacing
+    the whole body with one shot's line would drop the film's look from the
+    pass.
+    """
+    text = str(body_text or "")
+    stops = []
+    for pattern in (_SCENE_SHOT_NUMBER_RE, _SCENE_HEADING_RE):
+        found = pattern.search(text)
+        if found is not None:
+            stops.append(found.start())
+    if not stops:
+        return ""
+    return text[:min(stops)].strip()
+
+
+def _replace_scene_description(prompt, description):
+    """A scene prompt whose description is one shot's own line.
+
+    The shared sections stay stated once: the subject definitions, the
+    soundscape and the notes around the description are the pass's own, and
+    the description's style head stays above the shot's line. A header that
+    carries the whole scene inline is normalized so the window's line is the
+    only shot text left in it.
+    """
+    text = str(prompt or "")
+    body = str(description or "").strip()
+    if not body:
+        return ""
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header is not None and header.group(1).casefold() in (
+            "integrated_multimodal_description", "detailed_description",
+        ):
+            start = index
             break
-    return "\n".join(lines)
+    if start is None:
+        return ""
+    stop = len(lines)
+    for position in range(start + 1, len(lines)):
+        if _PROMPT_SECTION_HEADER_RE.match(lines[position]) is not None:
+            stop = position
+            break
+    colon = lines[start].find(":")
+    header_line = lines[start][:colon + 1] if colon >= 0 else lines[start]
+    inline = lines[start][colon + 1:].strip() if colon >= 0 else ""
+    scene_body = inline or " ".join(" ".join(lines[start + 1:stop]).split())
+    head = _scene_description_head(scene_body)
+    if head and body.startswith(head):
+        # The shot's own merged prompt already carries the shared head.
+        block = [header_line, body]
+    else:
+        block = [header_line, ("%s %s" % (head, body)).strip() if head else body]
+    tail = lines[stop:]
+    if tail:
+        block.append("")
+    return "\n".join(lines[:start] + block + tail)
+
+
+def _scene_member_soundscape(prompt):
+    """The ambience a one-shot prompt names, or "" when it names none."""
+    lines = str(prompt or "").splitlines()
+    for index, line in enumerate(lines):
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header is None or header.group(1).casefold() != "overall_soundscape":
+            continue
+        inline = line[line.find(":") + 1:].strip()
+        if inline:
+            return inline
+        stop = len(lines)
+        for position in range(index + 1, len(lines)):
+            if _PROMPT_SECTION_HEADER_RE.match(lines[position]) is not None:
+                stop = position
+                break
+        return " ".join(" ".join(lines[index + 1:stop]).split())
+    return ""
+
+
+def _replace_scene_soundscape(prompt, ambience):
+    """A scene prompt whose soundscape is the writer's own ambience.
+
+    The pass's soundscape names every spoken line of the scene. A window
+    rebuilt from it named the whole scene's lines again, so a line spoken in
+    the last shot played in every window. Each window starts from the
+    writer's ambience (or from nothing) and the shot's own sound is written
+    back from its own beats.
+    """
+    text = str(prompt or "")
+    body = " ".join(str(ambience or "").split())
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        header = _PROMPT_SECTION_HEADER_RE.match(line)
+        if header is not None and header.group(1).casefold() == "overall_soundscape":
+            start = index
+            break
+    if start is None:
+        return text
+    stop = len(lines)
+    for position in range(start + 1, len(lines)):
+        if _PROMPT_SECTION_HEADER_RE.match(lines[position]) is not None:
+            stop = position
+            break
+    header_line = lines[start][:lines[start].find(":") + 1] or lines[start]
+    block = [header_line, body] if body else [header_line]
+    tail = lines[stop:]
+    if tail:
+        block.append("")
+    return "\n".join(lines[:start] + block + tail)
+
+
+def _scene_member_line(member):
+    """A shot's own description from its planned fields.
+
+    A prompt whose description section the planner cannot merge (a headed
+    prompt written with ``detailed_description``) still has the shot's own
+    heading, camera and action on its planned row, so the window keeps a
+    description of the shot it opens instead of the whole scene's.
+    """
+    heading = " ".join(str(member.get("heading") or "").split())
+    camera = " ".join(str(member.get("camera") or "").split()).strip(" .,;:")
+    action = " ".join(str(member.get("action") or "").split()).strip(" .,;:")
+    if not action:
+        return ""
+    body = ("%s as %s" % (camera, action)) if camera else action
+    return ("%s. %s." % (heading, body)) if heading else body + "."
+
+
+def _scene_window_prompts(prompt, section_text, scene_shots, lengths,
+                          scene_beats="", locked_time=""):
+    """The scene prompt per H3 window, one per shot, in shot order.
+
+    A scene fits one H3 run only while the whole scene fits one audio-safe
+    window. A longer scene is tiled at its cuts, and every tiled window
+    starts a fresh sample: handed the whole scene's merged description, H3
+    stages the scene from its first action in each window, so the opening
+    beat repeats once per shot. Each window is handed the pass prompt with
+    only the description and soundscape of the shot it opens; the beats stay
+    window-sliced in the sampler.
+    """
+    base = str(prompt or "")
+    if not base.strip() or not scene_shots or len(scene_shots) < 2:
+        return []
+    scene_description = " ".join(_scene_member_description(section_text).split())
+    windows = []
+    offset = 0.0
+    for member, seconds in zip(scene_shots, lengths):
+        try:
+            duration = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            duration = 0.0
+        try:
+            merged = merge_scene_prompt(section_text, [member], single=True)
+            if locked_time:
+                merged = _lock_shot_heading_time(merged, locked_time)
+            description = _scene_member_description(merged)
+            if not description or description == scene_description:
+                # A section the planner cannot split still has the shot's own
+                # planned line. The Screenwriter writes a scene as one merged
+                # line with no per-shot markers, so its merge comes back as the
+                # whole scene; without this every window would keep every
+                # beat, and the opening action would replay in each window.
+                description = _scene_member_line(member)
+            if not description or description == scene_description:
+                # Nothing isolates this shot: keep the whole scene prompt and
+                # do not claim the pass is windowed.
+                return []
+            window = _replace_scene_description(base, description)
+            if not window:
+                return []
+            window = _replace_scene_soundscape(
+                window, _scene_member_soundscape(merged),
+            )
+            member_beats = beats_for_window(
+                scene_beats, offset, offset + max(0.5, duration),
+            )
+            window = _shot_soundscape_prompt(window, member_beats)
+        except Exception as error:
+            print(
+                "[FilmAuteurStudio] scene window prompts: shot %s keeps the "
+                "scene description (%s)" % (member.get("id"), error)
+            )
+            return []
+        windows.append((round(offset, 3), round(offset + duration, 3), window))
+        offset += duration
+    return windows
+
+
+def _replace_spatial_continuity(prompt, start_state, end_state):
+    """Kept for callers; the reverted writer names no spatial clause."""
+    return prompt
 
 
 def _edited_shot_line(shot, local_number):
@@ -6511,7 +6792,6 @@ def _edited_shot_line(shot, local_number):
         _continuity_clause,
         _lower_first,
         _shot_prompt_line,
-        _spatial_clause,
     )
 
     description = str(shot.get("description") or "").strip()
@@ -6521,15 +6801,11 @@ def _edited_shot_line(shot, local_number):
     # would be named twice.
     has_camera = bool(split_shot_camera(description)[0])
     camera = "" if has_camera else str(shot.get("camera") or "")
-    camera_position = "" if has_camera else str(shot.get("camera_position") or "")
     line = _shot_prompt_line(
         local_number,
         camera,
         description,
         _continuity_clause(shot),
-        str(shot.get("heading") or ""),
-        _spatial_clause(shot),
-        camera_position,
     )
     # The formatter lowercases a sentence's first letter for H3's phrasing;
     # this text is the user's own, so put its own capital back.
@@ -7476,7 +7752,9 @@ def _plan_shots(prompt, shot_lengths=None, length_seconds=5.0,
     )
     for message in messages:
         print("[FilmAuteurStudio] plan: %s" % message)
-    return vary_shot_camera_angles(shots)
+    # FilmAuteurH3 feeds the writer's camera line as written. The camera
+    # variation pass invented set positions the writer never wrote.
+    return shots
 
 
 def _shot_prompt(text, local_index):
@@ -7516,21 +7794,135 @@ def _shot_prompt(text, local_index):
     if selected is None:
         return text
     target = numbers[selected]
-    try:
-        from .nodes_film import _prompt_for_shot
-        prompt = _prompt_for_shot(text, target, "")
-    except Exception:
-        prompt = text
-    if prompt != text and numbers.count(target) == 1:
-        return prompt
+    if numbers.count(target) == 1:
+        try:
+            from .nodes_film import _prompt_for_shot
+            prompt = _prompt_for_shot(text, target, _CURRENT_SHOT_BEATS.get())
+        except Exception:
+            prompt = text
+        if prompt != text:
+            return prompt
     if len(headers) <= 1:
         return text
     # Film Auteur's splitter needs the integrated_multimodal_description block.
-    # A plain [Shot N] prompt is isolated here so one shot renders per pass.
+    # A repeated header number finds only its first occurrence in the whole
+    # section, so this shot's own line is isolated with the section preamble
+    # and the beat block is applied to it: the writer's definitions are never
+    # dropped just because two shots share a number.
     end = headers[selected + 1].start() if selected + 1 < len(headers) else len(text)
     preamble = text[:headers[0].start()].strip()
     shot = text[headers[selected].start():end].strip()
-    return (chr(10) * 2).join(part for part in (preamble, shot) if part)
+    local_text = (chr(10) * 2).join(part for part in (preamble, shot) if part)
+    try:
+        from .nodes_film import _prompt_for_shot
+        local_prompt = _prompt_for_shot(
+            local_text, target, _CURRENT_SHOT_BEATS.get(),
+        )
+    except Exception:
+        local_prompt = local_text
+    return local_prompt
+
+
+def _scene_shot_prompt(text, scene_shots):
+    """The section's prompt with every line the scene renders.
+
+    The scene prompt is merged from these lines, so each shot's camera and
+    action has to be addressable on its own first: the camera pass rewrites
+    one line at a time. Definitions, style, soundscape and music stay stated
+    once, unlike joining several single-shot prompts.
+    """
+    numbers = []
+    for shot in scene_shots or ():
+        try:
+            numbers.append(int(shot.get("index")))
+        except (TypeError, ValueError):
+            continue
+    if not numbers:
+        return str(text or "")
+    try:
+        from .nodes_film import _prompt_for_shots
+    except Exception:
+        return str(text or "")
+    try:
+        return _prompt_for_shots(text, numbers, "")
+    except Exception:
+        return str(text or "")
+
+
+def _scene_window_mode(settings, scene):
+    """The window mode a scene pass uses: the tab's fixed sizes, if valid.
+
+    Scenes tile at the Settings tab's window and overlap instead of one
+    auto-sized window. The tab still allows a pair where the window is not
+    larger than the overlap; that pair cannot produce a valid step, so the
+    pass falls back to automatic sizing instead of failing the render.
+    """
+    configured = str((settings or {}).get("window_frames_mode") or "automatic")
+    if not scene:
+        return configured
+    try:
+        window = int((settings or {}).get("window_frames", 124) or 124)
+        overlap = int((settings or {}).get("overlap_frames", 39) or 39)
+    except (TypeError, ValueError):
+        return "automatic"
+    return "manual" if window > overlap else "automatic"
+
+
+def _planned_scene_members(shot):
+    """The member shots a plan-time scene row carries, or [] for a shot row."""
+    if not isinstance(shot, dict):
+        return []
+    members = shot.get("scene_shots")
+    if not isinstance(members, list):
+        return []
+    return [member for member in members if isinstance(member, dict)]
+
+
+def _scene_span(scene_shots):
+    """The scene's total length and each row's own planned length.
+
+    Once the lead row renders it spans the whole scene, so its ``duration``
+    is the scene's length. Its own planned length is kept in
+    ``scene_lead_duration``; without that a second render would count the
+    scene once from the lead and again from the rows after it.
+    """
+    offsets = []
+    for member in scene_shots or ():
+        try:
+            seconds = max(0.0, float(member.get("duration") or 0.0))
+        except (TypeError, ValueError):
+            seconds = 5.0
+        offsets.append(seconds)
+    if offsets:
+        try:
+            lead = float(scene_shots[0].get("scene_lead_duration") or 0.0)
+        except (TypeError, ValueError):
+            lead = 0.0
+        if lead > 0.0:
+            offsets[0] = lead
+    return max(0.5, sum(offsets)), offsets
+
+
+def _leave_scene_member_unrendered(member, lead):
+    """Keep a scene's later rows unrendered under the scene's one clip.
+
+    Scene mode renders one segment for the whole scene and places it on the
+    scene's first row, which spans the scene's full length. The other rows
+    keep their planned durations and cut positions but carry no media of
+    their own, so the timeline shows one shot for the scene and the rest read
+    as unrendered.
+    """
+    fields = (
+        "segment", "segment_url", "thumb", "thumb_image", "frame", "hash",
+        "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
+        "base_duration", "source_duration", "upscaled", "dlss5",
+        "conditioning_prompt",
+    )
+    for field in fields:
+        member.pop(field, None)
+    member["covered_by"] = lead.get("id")
+    member["status"] = "placeholder"
+    member["error"] = None
 
 
 #: A spoken line in a shot's beat sheet, as the screenwriter records it:
@@ -7860,20 +8252,65 @@ def _spoken_before_shot(story_beats, shots, shot_id, prompt=""):
     shots = list(shots or ())
     sections = split_sections(str(prompt or "")) if prompt else []
     counts = {}
-    for shot in shots:
+    target_index = len(shots)
+    for position, candidate in enumerate(shots):
+        if isinstance(candidate, dict) and candidate.get("id") == shot_id:
+            target_index = position
+            break
+    for position, shot in enumerate(shots):
+        if position >= target_index:
+            break
         if not isinstance(shot, dict):
             continue
-        if shot.get("id") == shot_id:
-            break
+        # Covered rows are part of the scene lead's pass: reading them again
+        # would count their lines twice.
+        if shot.get("covered_by"):
+            continue
         section_no = int(shot.get("section") or 1)
-        counts[section_no] = counts.get(section_no, 0) + 1
-        beats = trim_beats_to_duration(
-            beats_for_shot(story_beats, shot.get("index"), len(shots)),
-            float(shot.get("duration") or 5.0),
+        members = _planned_scene_members(shot)
+        if not members:
+            try:
+                legacy_lead = float(shot.get("scene_lead_duration") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                legacy_lead = False
+            if legacy_lead:
+                covered = [
+                    other for offset, other in enumerate(shots)
+                    if (offset < target_index
+                        and isinstance(other, dict)
+                        and other.get("covered_by") == shot.get("id"))
+                ]
+                if covered:
+                    members = [shot] + covered
+        planned_scene = len(members) > 1
+        if not members:
+            members = [shot]
+        counts[section_no] = counts.get(section_no, 0) + len(members)
+        section_text = (
+            sections[section_no - 1]
+            if 0 < section_no <= len(sections) else ""
         )
-        shot_prompt = ""
-        if 0 < section_no <= len(sections):
-            shot_prompt = _shot_prompt(sections[section_no - 1], counts[section_no])
+        if planned_scene:
+            # A scene row (the planned one or a legacy lead) stands for all of
+            # its members, so a later single-shot render hears every line the
+            # scene delivered, not only the line on its first member.
+            _scene_seconds, offsets = _scene_span(members)
+            beats = beats_for_scene(
+                story_beats, [member.get("index") for member in members], offsets,
+            )
+            shot_prompt = (
+                _scene_shot_prompt(section_text, members)
+                if section_text else ""
+            )
+        else:
+            beats = trim_beats_to_duration(
+                beats_for_shot(story_beats, shot.get("index"), len(shots)),
+                float(shot.get("duration") or 5.0),
+            )
+            shot_prompt = (
+                _shot_prompt(section_text, counts[section_no])
+                if section_text else ""
+            )
         for _speaker, _delivery, line in _shot_spoken_lines(shot_prompt, beats):
             key = _speech_line_key(line)
             if key:
@@ -8352,10 +8789,14 @@ def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_has
 
 
 def _is_missing_cross_shot_channel(error):
-    """True when the installed H3 does not accept the external tail channel."""
+    """True when the installed H3 does not accept an external context channel."""
     message = str(error)
     return ("external_cross_shot_video_reference" in message
-            or "external_cross_shot_video_audio" in message)
+            or "external_cross_shot_video_audio" in message
+            or "external_cross_shot_stills" in message
+            or "cut_seconds" in message
+            or "keep_all_shots" in message
+            or "window_prompts" in message)
 
 
 _OUTDATED_NODES_FILM_WARNED = False
@@ -8380,7 +8821,9 @@ def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_video
                    ref_image_size, ref_alpha, transition_mode, transition_prompt,
                    enforce_cuts, cross_shot_context_frames, voice_continuity,
                    audio_drive=False, drive_audio=None, story_beats="",
-                   cross_shot_video_reference=None, cross_shot_video_audio=None):
+                   cut_seconds=None, keep_all_shots=False, window_prompts=None,
+                   cross_shot_video_reference=None, cross_shot_video_audio=None,
+                   cross_shot_stills=None):
     """One H3 video pass for one planned shot."""
     from .nodes_film import H3FilmEngine
     ref_alpha = _safe_reference_alpha(ref_alpha)
@@ -8426,16 +8869,41 @@ def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_video
     if cross_shot_video_reference is not None or cross_shot_video_audio is not None:
         arguments["external_cross_shot_video_reference"] = cross_shot_video_reference
         arguments["external_cross_shot_video_audio"] = cross_shot_video_audio
+    if cross_shot_stills is not None:
+        arguments["external_cross_shot_stills"] = cross_shot_stills
+    if cut_seconds:
+        # Only a scene pass has cuts inside one run; a per-shot pass has none.
+        arguments["cut_seconds"] = list(cut_seconds)
+    if keep_all_shots:
+        # The engine must not pare the scene prompt down to its first line.
+        arguments["keep_all_shots"] = True
+    if keep_all_shots and window_prompts:
+        # A scene that fits one H3 window is fed its one scene prompt. A
+        # longer one is tiled at its cuts, so each window is fed the
+        # description of the shot it opens instead of the whole scene.
+        arguments["window_prompts"] = list(window_prompts)
     try:
         result = H3FilmEngine.execute(**arguments)
     except TypeError as error:
         if not _is_missing_cross_shot_channel(error):
             raise
         # An older nodes_film.py beside a newer studio file: render the shots
-        # without context rather than failing every one of them.
+        # without the external channels rather than failing every one of them.
+        # Stills can still ride as ordinary references, so only the video tail
+        # is actually lost there.
         _warn_outdated_nodes_film()
         arguments.pop("external_cross_shot_video_reference", None)
         arguments.pop("external_cross_shot_video_audio", None)
+        arguments.pop("external_cross_shot_stills", None)
+        arguments.pop("cut_seconds", None)
+        arguments.pop("keep_all_shots", None)
+        arguments.pop("window_prompts", None)
+        if cross_shot_stills is not None:
+            arguments["ref_image_batch"] = _join_reference_batch(
+                arguments.get("ref_image_batch"), cross_shot_stills,
+            )
+            if arguments.get("mode") == "text":
+                arguments["mode"] = "reference"
         result = H3FilmEngine.execute(**arguments)
     positives = result.args[0]
     sampled = result.args[1]
@@ -9629,35 +10097,19 @@ def _guard_continuity(project, values, assets, settings, uses_references=True):
                 "the face detailer is off; enable it for closer cross-shot identity."
                 % len(generated)
             )
-    if bool(settings.get("color_guard", True)):
-        if not bool(settings.get("enable_colorfx", True)):
-            raise ContinuityGuardError(
-                "[FilmAuteurStudio] color guard: Color FX is off; per-shot color drift "
-                "would be uncontrolled across multiple shots. Enable Color FX or set "
-                "color_guard off for an intentionally unstabilized grade."
-            )
-        else:
-            tone = float(settings.get("tone_lock", 1.0) or 0.0)
-            chroma = float(settings.get("chroma_lock", 1.0) or 0.0)
-            if tone <= 0.0 and chroma <= 0.0:
-                raise ContinuityGuardError(
-                    "[FilmAuteurStudio] color guard: tone_lock and chroma_lock are both "
-                    "zero; per-shot color drift would be uncontrolled across multiple "
-                    "shots. Raise either lock or set color_guard off."
-                )
+    # FilmAuteurH3 has no color guard: each shot keeps the grade the model
+    # gave it, and Color FX is off by default.
 
 
 # ---------------------------------------------------------------------------
-# Trimming and extending a rendered clip.
+# Trimming and re-rendering a clip.
 #
 # Clips sit end to end, so an edge edit only changes the length of the clip that
 # owns that edge; every other clip keeps its own duration and the ones after it
-# move with the edge. Trimming drops frames the segment already has, and
-# extending generates only the new seconds: H3 continues from the frame at that
-# edge, conditioned by the shot's own references and the clip's context-length
-# edge window, so lighting, colours, characters, props and locations carry over. The
-# new run is spliced in at that same frame, and the finished shot is never
-# rendered again from scratch.
+# move with the edge. Trimming keeps the marks as a timeline edit and is applied
+# when the segment is played back. An edge edit re-renders that shot's whole
+# slot from its new edge, exactly as FilmAuteurH3 does; no separate extension
+# pass continues the old clip.
 
 _CONTINUATION_CUE = (
     " Continue the same take from the supplied frame for %.2f more seconds: the same "
@@ -9871,6 +10323,112 @@ def _cross_shot_place_change(shot, earlier, hour_change=False):
     return bool(place and earlier_place and place != earlier_place)
 
 
+#: How many stills a camera cut keeps from the clip before it, and how much of
+#: that clip they are read from. A cut needs the look at the cut, so only the
+#: last seconds of the tail are decoded -- the whole tail is a video reference's
+#: span, and three pictures do not need it.
+CROSS_SHOT_STILL_COUNT = 3
+_CROSS_SHOT_STILL_WINDOW = 49
+
+#: Marks the digest of a pass that carried the previous shot as stills instead
+#: of its video tail. The two are different material, so one must never be kept
+#: for the other; the tag never reaches H3.
+CROSS_SHOT_STILLS_DIGEST_TAG = "\n[continuity:stills]"
+
+#: Marks the digest of a preserved writer scene rendered with its soundscape
+#: pass. Before that pass was restored, a writer scene rendered the raw prompt
+#: while its digest already described the sound-passed prompt, so the silent
+#: clip's saved hash matched the fixed pass. The tag makes every pre-fix hash
+#: stale once; the next pass saves the tagged hash. It never reaches H3.
+WRITER_SCENE_SOUND_DIGEST_TAG = "\n[writer-scene:soundscape]"
+
+#: Marks the digest of a scene pass that is tiled at its cuts and fed one
+#: prompt per window. Before the window prompts existed, every tiled window was
+#: fed the whole scene's description and staged its first action again, so a
+#: clip rendered that way repeats the opening beat once per shot. The tag makes
+#: each pre-fix hash stale once; the next pass saves the tagged hash. It never
+#: reaches H3.
+WINDOWED_SCENE_DIGEST_TAG = "\n[scene:windowed]"
+
+
+def _cross_shot_camera_change(shot, earlier, shot_prompt=""):
+    """True when this cut plans a camera setup the earlier clip did not have.
+
+    A shot with no keyframe has no picture to hold its framing, so the carried
+    tail is its only visual anchor. When the plan moves the camera, that
+    footage would start the pass on the old setup however the prompt is
+    worded, so the cut carries the tail as stills instead of video: the look
+    stays, the camera does not. A shot with no planned camera keeps the video
+    tail, as does one whose camera the plan repeats.
+    """
+    current = _storyboard_camera_phrase(shot, shot_prompt)
+    if not current:
+        return False
+    previous = _storyboard_camera_phrase(
+        earlier, (earlier or {}).get("conditioning_prompt") or "",
+    )
+
+    def normalise(value):
+        return " ".join(str(value or "").casefold().split()).strip(" .,;:")
+
+    return normalise(current) != normalise(previous)
+
+
+def _tail_continuity_stills(tail_frames, count=CROSS_SHOT_STILL_COUNT):
+    """A few stills spread over a carried tail, for a cut that moves the camera.
+
+    Attached as a video reference the tail is a moving example of the setup the
+    plan is leaving, so H3 opens the next shot on that camera. The same frames
+    as separate pictures keep what a cut has to keep -- cast, wardrobe, set,
+    light, grade and the subject's state -- without a take to continue.
+    """
+    try:
+        total = int(tail_frames.shape[0])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    count = max(1, min(int(count), total))
+    if count == 1:
+        picks = [total - 1]
+    else:
+        picks = [int(round(index * (total - 1) / float(count - 1)))
+                 for index in range(count)]
+    stills = [tail_frames[index] for index in picks]
+    try:
+        import torch
+
+        if all(isinstance(still, torch.Tensor) for still in stills):
+            return torch.stack(stills, dim=0)
+    except Exception:
+        pass
+    import numpy as np
+
+    return np.stack([np.asarray(still) for still in stills], axis=0)
+
+
+def _join_reference_batch(refs, stills):
+    """Add continuity stills to the reference batch a shot already loads."""
+    if stills is None:
+        return refs
+    if refs is None:
+        return stills
+    # Only a real image batch can take more images; anything else is left as
+    # the shot's own references rather than replaced by the stills.
+    if not hasattr(refs, "shape"):
+        return refs
+    try:
+        import torch
+
+        if isinstance(refs, torch.Tensor) and isinstance(stills, torch.Tensor):
+            return torch.cat([refs, stills], dim=0)
+    except Exception:
+        pass
+    import numpy as np
+
+    return np.concatenate([np.asarray(refs), np.asarray(stills)], axis=0)
+
+
 def _cross_shot_source(shots, position):
     """The nearest earlier shot with a clip on disk, walking back over gaps.
 
@@ -9999,8 +10557,13 @@ def _base_shot_grade_reference(previous, shot, scene_times, scene_breaks,
     return reference
 
 
-def _load_segment_tail_audio(asset, seconds):
-    """The last ``seconds`` of a rendered clip's audio, as a ComfyUI AUDIO."""
+def _load_segment_tail_audio(asset, seconds, end_seconds=None):
+    """The last ``seconds`` of a clip's visible audio, as a ComfyUI AUDIO.
+
+    A trimmed clip ends before its file does, so the fallback tail is read up
+    to the visible end: the last seconds of the file would include frames the
+    cut hides.
+    """
     path = _asset_path({"file": (asset or {}).get("file")})
     if not path or not os.path.isfile(path):
         return None
@@ -10012,8 +10575,13 @@ def _load_segment_tail_audio(asset, seconds):
     count = int(round(max(0.0, float(seconds)) * sample_rate))
     if count <= 0:
         return None
-    if waveform.shape[-1] > count:
-        waveform = waveform[..., -count:]
+    duration = waveform.shape[-1] / float(sample_rate)
+    end = duration
+    if end_seconds is not None:
+        end = min(duration, max(0.0, float(end_seconds)))
+    end_sample = int(round(end * sample_rate))
+    start = max(0, end_sample - count)
+    waveform = waveform[..., start:end_sample]
     return {"waveform": waveform, "sample_rate": sample_rate}
 
 
@@ -10155,7 +10723,7 @@ def _extend_shot_media(*, node_id, shot, side, seconds, prompt, mode, refs, ref_
                       or DLSS_UPSCALING_LABELS[0]),
         enable_dlss5=bool(settings.get("enable_dlss5", True)),
         enable_face_detailer=bool(settings.get("enable_face_detailer", False)),
-        enable_colorfx=bool(settings.get("enable_colorfx", True)),
+        enable_colorfx=bool(settings.get("enable_colorfx", False)),
         reference_face=values.get("reference_face"),
         face_mask=values.get("face_mask"),
         label="shot %s %s extension" % (shot.get("id"), side),
@@ -10479,6 +11047,30 @@ def _tail_reference_authority(shot):
     return SHOT_TAIL_REFERENCE_AUTHORITY % (camera or "the shot's own framing")
 
 
+#: Appended to a shot whose cut the plan moves the camera on. The previous
+#: clip is still attached, but as a few of its frames rather than its moving
+#: tail: they keep the look across the cut without handing H3 a take of the
+#: setup this shot is leaving.
+SHOT_CROSS_SHOT_STILL_AUTHORITY = (
+    "\nThe attached stills from the shot before this one are a continuity "
+    "reference only: keep their cast, wardrobe, set, light, grade, time of day, "
+    "and the subject's position and action state at the cut. They are separate "
+    "pictures, not frames of this take: do not open on them, do not copy their "
+    "camera position, height, angle, lens, framing or composition, and do not "
+    "continue a camera movement from them. This is an independent new shot "
+    "after a hard cut, with its own setup: %s. The camera must stand at a new "
+    "physical position in the set and use a new angle, not just a new size, "
+    "tilt, zoom or lens. Begin on this shot's first frame."
+)
+
+
+def _cross_shot_stills_authority(shot):
+    """The hard-cut note for a shot carrying the shot before it as stills."""
+    camera = " ".join(str((shot or {}).get("camera") or "").split())
+    camera = camera.strip(" .,;:")
+    return SHOT_CROSS_SHOT_STILL_AUTHORITY % (camera or "the shot's own framing")
+
+
 #: The UI actions that own a shot's media themselves: a render inside
 #: ``_render_shots`` or a finishing pass over an existing clip. The shared
 #: planned-prompt pass must not run for them as well.
@@ -10492,6 +11084,85 @@ _SHOT_RENDER_ACTIONS = (
 _ASSET_GENERATION_ACTIONS = (
     "references", "generate_references", "storyboards", "generate_storyboards",
 )
+
+
+def _scene_seed_indices(shots):
+    """The seed number each shot samples with: its scene's first shot number.
+
+    A cut inside one scene must not restart its look, so every shot in the
+    scene samples with the same seed instead of a seed per shot. The seed is
+    still ``base_seed + number - 1``, where the number is the scene's first
+    shot. A shot with its own ``seed`` still overrides this in the renderer.
+    """
+    indices = {}
+    for group in scene_groups(shots):
+        lead_index = 1
+        if group:
+            try:
+                lead_index = int(group[0].get("index") or 1)
+            except (TypeError, ValueError, OverflowError):
+                lead_index = 1
+        for shot in group:
+            indices[shot.get("id")] = lead_index
+    return indices
+
+
+_CURRENT_SHOT_BEATS = contextvars.ContextVar(
+    "film_auteur_shot_beats", default="",
+)
+HARD_CUT_NOTE = (
+    "\nThis shot begins after a hard cut: it is an independent new shot with its "
+    "own framing, not a continuation of the previous shot's action. Any prior "
+    "footage supplied as a reference is used only for the same casting, wardrobe, "
+    "location and light, never to continue that action."
+)
+
+
+def _slice_drive_audio(audio, start_seconds):
+    """The drive track from one shot's timeline start, as a ComfyUI AUDIO.
+
+    FilmAuteurH3 slices the track by the accumulated shot start. A per-shot
+    call would start every shot at 0 s and perform the film's first seconds
+    again.
+    """
+    if not isinstance(audio, dict) or audio.get("waveform") is None:
+        return audio
+    try:
+        start = max(0.0, float(start_seconds))
+        rate = int(audio.get("sample_rate") or 0)
+    except (TypeError, ValueError):
+        return audio
+    if rate <= 0 or start <= 0:
+        return audio
+    waveform = audio["waveform"]
+    offset = int(round(start * rate))
+    total = int(waveform.shape[-1])
+    if offset >= total:
+        raise ValueError(
+            "drive_audio is shorter than the screenplay timeline: this shot "
+            "starts at %.2fs but the track ends at %.2fs"
+            % (start, total / float(rate))
+        )
+    sliced = dict(audio)
+    sliced["waveform"] = waveform[..., offset:]
+    return sliced
+
+
+def _encode_tail_audio(audio_vae, audio):
+    """Encode a saved clip's tail AUDIO into an H3 audio latent."""
+    if audio_vae is None or not isinstance(audio, dict):
+        return None
+    waveform = audio.get("waveform")
+    if waveform is None:
+        return None
+    try:
+        latent = audio_vae.encode(waveform.movedim(1, -1))
+    except Exception as error:
+        print("[FilmAuteurStudio] tail audio encode failed: %s" % error)
+        return None
+    if isinstance(latent, dict):
+        latent = latent.get("samples")
+    return latent
 
 
 def _render_shots(*, node_id, project, values, assets, model, upscale_model=None,
@@ -10565,6 +11236,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     aspect_ratio = str(settings.get("aspect_ratio") or "21:9 (Ultrawide)")
     megapixels = float(settings.get("megapixels", 0.55) or 0.55)
     base_seed = int(settings.get("seed", 0) or 0)
+    # One seed per scene: every shot in a scene samples with the
+    # scene's first shot number, so a cut inside the scene does not
+    # restart its look.
+    scene_seed_indices = _scene_seed_indices(shots)
     project_path = project.get("project_path") or ""
 
     try:
@@ -10580,6 +11255,11 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         audio_signature = _character_audio_signature(assets)
 
     # Cross-shot context: each shot sees the tail of the last clip before it.
+    # FilmAuteurH3 takes the previous shot's live sampled AV latent; this loop
+    # keeps the one it last rendered so the tail never comes back from the
+    # finished, upscaled and graded mp4.
+    live_av_latent = None
+    live_av_shot = ""
     context_on = bool(settings.get("cross_shot_context", True))
     context_frames = max(
         _EXTENSION_EDGE_REFERENCE_MIN_FRAMES,
@@ -10595,6 +11275,64 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     sections = split_sections(values.get("prompt") or "")
     counts = {}
     segments = []
+    # The Screenwriter scene mode was removed; every render is one pass per shot.
+    scene_scope = False
+    scene_members = []
+    scene_of_shot = {}
+    scene_leads = []
+    scene_planned = set()
+    if scene_scope:
+        planned_scenes = any(_plan_row_shape(shot) == "scene" for shot in shots)
+        if planned_scenes:
+            # The plan already collapsed each scene to one row, and its member
+            # shots travel with the row, so the pass still knows every line and
+            # cut without the timeline carrying a row per shot. A project that
+            # mixes new scene rows with an older lead keeps that lead's own
+            # covered rows together instead of rendering it as a single shot.
+            covered_by_lead = {}
+            shot_ids = set()
+            for shot in shots:
+                shot_ids.add(shot.get("id"))
+                lead_id = shot.get("covered_by")
+                if lead_id:
+                    covered_by_lead.setdefault(lead_id, []).append(shot)
+            for shot in shots:
+                if shot.get("covered_by") in shot_ids:
+                    # This row already rides in its lead's scene above.
+                    continue
+                members = _planned_scene_members(shot)
+                if members:
+                    scene_planned.add(shot.get("id"))
+                else:
+                    members = [shot] + covered_by_lead.get(shot.get("id"), [])
+                index = len(scene_members)
+                scene_members.append(members)
+                for member in members:
+                    scene_of_shot[member.get("id")] = index
+                scene_leads.append(shot)
+            print("[FilmAuteurStudio] shot_scope=scene: %d scene pass(es) from %d "
+                  "planned scene(s)" % (len(scene_members), len(shots)))
+        else:
+            for group in scene_groups(shots):
+                index = len(scene_members)
+                scene_members.append(group)
+                for member in group:
+                    scene_of_shot[member.get("id")] = index
+                scene_leads.append(group[0])
+            print("[FilmAuteurStudio] shot_scope=scene: %d scene pass(es) from %d "
+                  "planned shot(s)" % (len(scene_members), len(shots)))
+    else:
+        # A project last rendered as scenes keeps the lead's scene length and
+        # the rows that scene clip covered. Per-shot mode restores the plan's
+        # own rows so each shot renders from its own placeholder again.
+        for shot in shots:
+            if shot.get("scene_lead_duration"):
+                try:
+                    shot["duration"] = float(shot["scene_lead_duration"])
+                except (TypeError, ValueError):
+                    pass
+                shot.pop("scene_lead_duration", None)
+            shot.pop("covered_by", None)
     # A full run carries every delivered line through the film; a single-shot
     # pass seeds the lines its own earlier shots already deliver.
     spoken_heard = (
@@ -10609,8 +11347,48 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             print("[FilmAuteurStudio] shot render interrupted; keeping finished clips")
             break
         section_no = int(shot.get("section") or 1)
-        counts[section_no] = counts.get(section_no, 0) + 1
-        if only_shot and shot.get("id") != only_shot:
+        scene_index = scene_of_shot.get(shot.get("id")) if scene_scope else None
+        scene_unit = scene_members[scene_index] if scene_index is not None else []
+        planned_scene = shot.get("id") in scene_planned
+        scene_lead = shot if planned_scene else (scene_unit[0] if scene_unit else shot)
+        # The local shot number the section's line is selected with. A
+        # collapsed scene stands for all of its members, so the next scene in
+        # the section starts after them, exactly as the per-shot loop did.
+        local_number = counts.get(section_no, 0) + 1
+        counts[section_no] = (
+            local_number + max(0, len(scene_unit) - 1)
+            if planned_scene else local_number
+        )
+        if scene_scope:
+            target_scene = scene_of_shot.get(only_shot) if only_shot else None
+            if only_shot and target_scene is None:
+                # An id the project no longer has: render nothing, exactly as
+                # the per-shot path does for an unknown shot.
+                continue
+            if target_scene is not None and scene_index != target_scene:
+                # Single-shot actions render the scene that holds the shot;
+                # every other scene is left exactly as it is.
+                if (shot.get("status") == "rendered"
+                        and _asset_exists({"file": shot.get("segment")})):
+                    segments.append({
+                        "shot_id": shot.get("id"), "file": shot.get("segment"),
+                        "url": shot.get("segment_url") or shot.get("thumb"),
+                        "duration": shot.get("duration"),
+                    })
+                continue
+            if shot.get("id") != scene_lead.get("id"):
+                # One clip covers the scene and sits on its first row. The
+                # later rows keep their planned lengths but stay unrendered,
+                # so the timeline shows a single shot spanning the scene.
+                if preview:
+                    shot["preview_prompt"] = str(
+                        scene_lead.get("preview_prompt")
+                        or shot.get("preview_prompt") or ""
+                    )
+                else:
+                    _leave_scene_member_unrendered(shot, scene_lead)
+                continue
+        if only_shot and shot.get("id") != only_shot and not scene_scope:
             if (shot.get("status") == "rendered"
                     and _asset_exists({"file": shot.get("segment")})):
                 segments.append({
@@ -10623,43 +11401,55 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             sections[section_no - 1]
             if 0 < section_no <= len(sections) else str(values.get("prompt") or "")
         )
+        # FilmAuteurH3 plans the shot's own beat block before it filters the
+        # prompt, so definitions cited only by these beats survive.
+        shot_beats = beats_for_shot(
+            values.get("story_beats"), shot.get("index"), len(shots),
+        )
+        # A planned scene row can carry the Screenwriter's complete scene
+        # prompt. That text is the source of truth for the scene description:
+        # writer already stated the heading, continuity and music, so its scene
+        # description is not rewritten or re-assembled here. Its soundscape is
+        # still passed below, because the spoken words live in the beats. A
+        # legacy scene row (one merged from per-shot lines) keeps the normal
+        # heading and sound passes.
+        preserve_scene_prompt = bool(
+            planned_scene and shot.get("scene_prompt") and shot.get("writer_scene")
+        )
         # The heading names the shot's place and the scene's time of day. The
         # time is locked to the first shot in a continuous place, so a heading
         # whose hour flips between cuts cannot relight the same set.
-        shot_prompt = _shot_prompt(section_text, counts[section_no])
-        shot_prompt = _varied_shot_prompt(shot_prompt, shot)
-        locked_time = scene_times.get(shot.get("id"), "")
-        if locked_time:
-            shot_prompt = _lock_shot_heading_time(shot_prompt, locked_time)
+        if scene_unit:
+            # The scene keeps all of its shot lines in one prompt: the camera
+            # and action of the shot after each cut is what H3 is told there.
+            # A planned scene row already carries the writer's complete scene
+            # prompt; the pass uses that description instead of assembling the
+            # per-shot lines again.
+            if planned_scene and shot.get("scene_prompt"):
+                shot_prompt = str(shot.get("prompt") or "")
+            else:
+                # FilmAuteurH3 feeds the writer's scene line as written: the
+                # camera variation pass invented set positions.
+                shot_prompt = _scene_shot_prompt(section_text, scene_unit)
         else:
-            shot_prompt = _strip_shot_heading_time(shot_prompt)
-        # The user can rewrite a shot's description in the Shot List; that text
-        # is what this shot renders from, replacing the planned action in its
-        # line while the film's definitions stay around it. The digest hashes
-        # the prompt, so an edit re-renders exactly this shot.
-        edited_line = _edited_shot_line(shot, counts[section_no])
+            beats_token = _CURRENT_SHOT_BEATS.set(str(shot_beats or ""))
+            try:
+                shot_prompt = _shot_prompt(section_text, counts[section_no])
+            finally:
+                _CURRENT_SHOT_BEATS.reset(beats_token)
+        # FilmAuteurH3 feeds the writer's heading exactly as written. A user
+        # edit in the Shot List still replaces this shot's own line; the film's
+        # definitions stay around it.
+        edited_line = _edited_shot_line(shot, local_number)
         if edited_line:
             shot_prompt = _replace_shot_line(shot_prompt, edited_line)
-            if locked_time:
-                shot_prompt = _lock_shot_heading_time(shot_prompt, locked_time)
-        own_time = _shot_time_of_day(shot)
-        if locked_time and own_time and own_time != locked_time:
-            print(
-                "[FilmAuteurStudio] shot %s keeps %s for %s; its own heading "
-                "says %s" % (
-                    shot.get("id"), locked_time, _shot_place_key(shot), own_time,
-                )
-            )
-        continuity = continuity_states.get(shot.get("id")) or {}
-        inherited_start = (continuity.get("start_state")
-                           or continuity.get("previous_end_state") or "")
-        if inherited_start and (continuity.get("inherited")
-                                or continuity.get("previous_end_state")):
-            shot_prompt = _replace_spatial_continuity(
-                shot_prompt, inherited_start, shot.get("end_state") or "")
         if use_references:
-            image_refs, video_refs, shot_prompt = _select_shot_references(
-                assets, shot_prompt, locked_time or own_time,
+            # The references are chosen from the shot's own citations. The
+            # writer's prompt stays as written: the selection no longer
+            # neutralizes its labels, removes its definitions, or drops a cited
+            # location video because its hour differs.
+            image_refs, video_refs, _selected_prompt = _select_shot_references(
+                assets, shot_prompt, "",
             )
         else:
             image_refs, video_refs = [], []
@@ -10667,23 +11457,44 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             shot_seconds = float(shot.get("duration") or 5.0)
         except (TypeError, ValueError):
             shot_seconds = 5.0
-        # A saved clip can be shorter than the beat sheet it was planned from;
-        # the sampler rejects beats that start past the shot, so only the beats
-        # that fit inside its length are handed to it.
-        shot_beats = trim_beats_to_duration(
-            beats_for_shot(values.get("story_beats"), shot.get("index"), len(shots)),
-            shot_seconds,
-        )
-        # A line belongs to one shot in the whole film, unless the locked
-        # screenplay repeats it or this shot's own prompt quotes it as an
-        # intentional repeat.
-        cleaned_prompts = []
-        shot_beats, spoken_heard = _dedupe_shot_speech(
-            shot_beats, shot_prompt, spoken_heard, screenplay_repeats,
-            cleaned_prompts,
-        )
-        if cleaned_prompts:
-            shot_prompt = cleaned_prompts[0]
+        scene_seconds = None
+        cut_seconds = None
+        if scene_unit:
+            scene_seconds, offsets = _scene_span(scene_unit)
+            shot_seconds = scene_seconds
+            if len(scene_unit) > 1 or planned_scene:
+                # The clip covers the whole scene, so its row spans the scene
+                # on the timeline. A planned scene row already is the scene, so
+                # it has no separate lead length to keep; the legacy per-shot
+                # rows do, so a re-render does not count the scene twice.
+                if not planned_scene:
+                    shot["scene_lead_duration"] = round(offsets[0], 3)
+                shot["duration"] = round(scene_seconds, 3)
+                try:
+                    scene_start = float(shot.get("start") or 0.0)
+                except (TypeError, ValueError):
+                    scene_start = 0.0
+                shot["end"] = round(scene_start + scene_seconds, 3)
+            # Every shot boundary after the first is a cut inside the pass.
+            cut_seconds = []
+            offset = 0.0
+            for member_seconds in offsets[:-1]:
+                offset += member_seconds
+                cut_seconds.append(round(offset, 3))
+            # One beat block on the scene's own clock. A planned scene row
+            # already carries the writer's combined block; a legacy lead still
+            # rebases its members' beats here. The window plan opens a fresh
+            # window on each cut, so the block needs no cut cue.
+            shot_beats = str(shot.get("scene_beats") or "").strip()
+            if not shot_beats:
+                shot_beats = beats_for_scene(
+                    values.get("story_beats"),
+                    [member.get("index") for member in scene_unit],
+                    offsets,
+                )
+            if not shot_beats:
+                print("[FilmAuteurStudio] scene %s has no rebased story beats; "
+                      "rendering its cuts from the prompt alone" % shot.get("id"))
         keyframe, key_hash = None, "none"
         if use_keyframes and preview:
             # A planned prompt only needs to know whether a storyboard exists,
@@ -10699,11 +11510,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 print("[FilmAuteurStudio] shot %s: mode=%s but it has no storyboard; "
                       "the shot renders without one"
                       % (shot.get("id"), resolved_mode))
-        if keyframe is not None and not image_refs and not video_refs:
-            # The storyboard is the only guide this shot has (keyframes mode, or
-            # auto with nothing cited), so no reference label may survive in a
-            # prompt with nothing attached behind it.
-            shot_prompt = _clean_unattached_references(shot_prompt)
+        if scene_unit and len(scene_unit) > 1 and use_keyframes:
+            print("[FilmAuteurStudio] scene %s uses its first shot's storyboard as "
+                  "the opening guide; later shots' storyboards are not placed "
+                  "inside the pass" % shot.get("id"))
         # H3 renders its audio channel from the prompt's soundscape, and the shot
         # list keeps only ambience there: the words are spoken in the beat sheet,
         # never in the action prose. A shot that talks has to name its words in
@@ -10717,45 +11527,54 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         # The tail this shot carries, and the cut it may sit on, is settled
         # before the prompt is finalized because the framing note below
         # depends on it.
-        context_source = _cross_shot_source(shots, shot_position) if context_on else None
-        if (context_source is not None and _cross_shot_place_change(
-                shot, context_source,
-                hour_change=shot.get("id") in hour_changes,
-        )):
-            # The tail is the place the previous clip was in. Across a cut to
-            # another place it would hand this shot the old set and the old
-            # light, so this shot starts from its own references instead. The
-            # continuity tail is untouched everywhere it belongs: within one
-            # place, and wherever the place is not known.
-            print(
-                "[FilmAuteurStudio] shot %s starts a new scene; shot %s's "
-                "tail is not carried across it"
-                % (shot.get("id"), context_source.get("id"))
+        if scene_unit:
+            # A scene carries the clip of the scene before it, not the last
+            # shot row, which is part of this same clip.
+            context_source = (scene_leads[scene_index - 1]
+                              if context_on and scene_index else None)
+        else:
+            # FilmAuteurH3 carries the tail for every shot after the first in
+            # its section, including across place and hour changes: the tail is
+            # a reference, never a continuation, which the hard-cut note says.
+            context_source = (
+                _cross_shot_source(shots, shot_position)
+                if (context_on and local_number > 1) else None
             )
-            context_source = None
-        # A storyboard is anchored at the shot's first frame and a carried tail
-        # is not, so the storyboard is the framing authority of the pass. The
-        # note guides what this run generates; it is kept out of every digest
-        # below, so a clip that already owes seconds still extends instead of
-        # being replaced just because the note exists.
-        framing_note = ""
-        if context_source is not None and keyframe is not None:
-            framing_note = SHOT_KEYFRAME_AUTHORITY
-        # The carried tail is only a reference for a normal shot, never a
-        # frame to continue. This note belongs to the fresh pass below and is
-        # kept out of the extension prompt, whose own continuation cue owns
-        # that pass.
-        tail_note = ""
-        if (context_source is not None
-                and bool(settings.get("enforce_cuts", True))):
-            tail_note = _tail_reference_authority(shot)
+        # The writer's prompt keeps its own overall_soundscape. FilmAuteurH3
+        # hands the beat sheet to the sampler separately, so quoting it here
+        # spoke every line twice.
         prompt_before_soundscape = shot_prompt
-        shot_prompt = _shot_soundscape_prompt(
-            prompt_before_soundscape + framing_note + tail_note, shot_beats,
-        )
-        extension_prompt = _shot_soundscape_prompt(
-            prompt_before_soundscape + framing_note, shot_beats,
-        )
+        extension_prompt = shot_prompt
+        if bool(settings.get("enforce_cuts", True)) and local_number > 1:
+            shot_prompt += HARD_CUT_NOTE
+            extension_prompt += HARD_CUT_NOTE
+        window_prompts = []
+        if (scene_unit and len(scene_unit) > 1
+                and bool(settings.get("sliding_windows", True))):
+            # Without sliding windows a scene is a single window over the
+            # whole pass, so the pass prompt is exactly right; per-shot window
+            # prompts would drop every shot but the first.
+            # A scene is one H3 run only when it fits one audio-safe window.
+            # A longer scene is tiled at its cuts, so each tiled window gets
+            # the description of the shot it opens instead of the scene's.
+            window_prompts = _scene_window_prompts(
+                shot_prompt, section_text, scene_unit, offsets,
+                shot_beats, "",
+            )
+            if not window_prompts:
+                print(
+                    "[FilmAuteurStudio] scene %s has no per-shot window "
+                    "prompt; its tiled windows keep the whole scene "
+                    "description" % shot.get("id")
+                )
+            for start, end, text in window_prompts:
+                # The Shot List shows the scene pass, so log what each window
+                # is actually fed: the shot it opens, not the whole scene.
+                print(
+                    "[FilmAuteurStudio] scene %s window %.2f-%.2fs: %s"
+                    % (shot.get("id"), start, end,
+                       _scene_member_description(text)[:110] or "(shared)")
+                )
         if preview:
             # The exact text this shot would be fed, kept without a pass so More
             # in the Shot List can show it before the first render.
@@ -10765,89 +11584,52 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             "[FilmAuteurStudio] shot %s H3 soundscape: %s"
             % (shot.get("id"), _shot_soundscape_line(shot_prompt))
         )
+        # FilmAuteurH3 samples every shot with its own seed: base plus the
+        # shot's global index minus one. Sharing one seed per scene gave every
+        # shot in that scene the same noise field, which is how neighbouring
+        # shots repeated each other's action.
+        try:
+            scene_seed = int(shot.get("index") or 1)
+        except (TypeError, ValueError, OverflowError):
+            scene_seed = 1
         try:
             custom_seed = shot.get("seed")
             shot_seed = (int(custom_seed) if custom_seed is not None
-                         else base_seed + int(shot.get("index") or 1) - 1) % (1 << 64)
+                         else base_seed + scene_seed - 1) % (1 << 64)
         except (TypeError, ValueError):
-            shot_seed = (base_seed + int(shot.get("index") or 1) - 1) % (1 << 64)
+            shot_seed = (base_seed + scene_seed - 1) % (1 << 64)
         # A clip rendered before the base length was stored carries no
         # base_duration, so the digest it was made with is built from the media
         # length it had then. Pin that length before an edge edit can move it:
         # otherwise every extension shifts the digest and the next run replaces
         # the whole clip instead of continuing from its edge.
-        if (shot.get("status") == "rendered" and shot.get("segment")
-                and not shot.get("base_duration")):
-            settled = _shot_edge_plan(shot)
-            if settled["media"] > 0:
-                shot["base_duration"] = round(settled["media"], 3)
-        # An extension must not be mistaken for a changed shot. The base clip's
-        # hash was made from the beats that fit its rendered length; the slot is
-        # longer now, so the beat sheet can carry lines past that length. They
-        # guide the new seconds, never the material already on disk, so the
-        # digest is rebuilt from the base length, and only an edit inside it (or
-        # any other change) invalidates the clip.
-        # A digest describes the material its pass generated, so the framing
-        # note stays out of both the full and the base digest: a clip rendered
-        # before the note existed still matches the shot it rendered, and a
-        # finished clip that owes seconds extends rather than being replaced.
-        digest_beats = shot_beats
-        digest_prompt = _shot_soundscape_prompt(prompt_before_soundscape, shot_beats)
-        full_digest_prompt = digest_prompt
-        try:
-            base_seconds = float(shot.get("base_duration") or 0.0)
-        except (TypeError, ValueError):
-            base_seconds = 0.0
-        base_is_shorter = (
-            shot.get("status") == "rendered"
-            and base_seconds > 0.001 and shot_seconds - base_seconds > 0.02
-        )
-        if base_is_shorter:
-            # The guard-cleaned sheet, trimmed to the length already on disk,
-            # so an extension's digest can never reintroduce a removed line.
-            digest_beats = trim_beats_to_duration(shot_beats, base_seconds)
-            digest_prompt = _shot_soundscape_prompt(
-                prompt_before_soundscape, digest_beats)
-        # A pass that replaces a clip renders the whole slot from the full
-        # beat sheet and saves that length as its base. Its digest has to
-        # describe that pass, never a shorter base the shot no longer has,
-        # or every later run would render it again.
+        # The digest describes the material this pass generates: the prompt
+        # (with the hard-cut note), the beats and the settings. FilmAuteurH3
+        # re-renders the whole slot when its length changes; there is no saved
+        # base digest to extend and no scene, window or tail tag to fold in.
+        digest_prompt = shot_prompt
         full_digest = _shot_render_digest(
-            shot, shot_prompt=full_digest_prompt, shot_beats=shot_beats, ref_hash=ref_hash,
-            location_hash=location_hash, key_hash=key_hash,
+            shot, shot_prompt=digest_prompt, shot_beats=shot_beats,
+            ref_hash=ref_hash, location_hash=location_hash, key_hash=key_hash,
             audio_signature=audio_signature, settings=settings, fps=fps,
             aspect_ratio=aspect_ratio, megapixels=megapixels, seed=shot_seed,
             project_path=project_path, duration_override=shot_seconds,
         )
-        # Only a finished clip that owes seconds can be extended, and its
-        # saved hash is the base digest; every other shot is judged by the
-        # full pass it would render.
         digest = full_digest
-        if base_is_shorter:
-            digest = _shot_render_digest(
-                shot, shot_prompt=digest_prompt, shot_beats=digest_beats,
-                ref_hash=ref_hash, location_hash=location_hash, key_hash=key_hash,
-                audio_signature=audio_signature, settings=settings, fps=fps,
-                aspect_ratio=aspect_ratio, megapixels=megapixels, seed=shot_seed,
-                project_path=project_path,
-            )
         clip_is_current = (
             shot.get("status") == "rendered"
             and shot.get("hash") == digest
             and _asset_exists({"file": shot.get("segment")})
         )
+        if extend_only and shot.get("id") == only_shot:
+            # An edge edit re-renders that shot's whole slot, not the film:
+            # the digest does not include the trims, so the saved clip would
+            # otherwise be reused.
+            clip_is_current = False
         plan = _shot_edge_plan(shot)
-        owed = plan["extend_head"] > 0.001 or plan["extend_tail"] > 0.001
-        if (extend_only and owed and not clip_is_current
-                and shot.get("id") == only_shot
-                and shot.get("status") == "rendered"
-                and shot.get("segment")
-                and _asset_exists({"file": shot.get("segment")})):
-            # Apply extension asks for the seconds an edge gained, never for
-            # the clip to be replaced. A changed prompt or setting belongs
-            # to the next full run; this pass only continues the material
-            # the clip already has.
-            clip_is_current = True
+        # Edge extensions were a Studio-only path; FilmAuteurH3 re-renders the
+        # whole slot when its length changes. The trims stay a timeline edit.
+        owed = False
         # A current clip with no saved audio is not finished: a decode that came
         # back empty, or a clip rendered before shot audio was saved, keeps a
         # matching hash and would be skipped forever, so the shot stays silent.
@@ -10875,6 +11657,9 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # clip keeps the material it has and records the exact text it
             # would be fed, so More has the real prompt without a re-render.
             shot["conditioning_prompt"] = digest_prompt
+            if scene_unit and len(scene_unit) > 1:
+                for member in scene_unit[1:]:
+                    _leave_scene_member_unrendered(member, shot)
             if not owed:
                 # The clip keeps the grade baked into it. An owed edge claims
                 # nothing here: the extension pass logs the edge lock itself,
@@ -10890,10 +11675,15 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 # references and splice the result into the existing segment.
                 refs = _load_selected_reference_batch(image_refs)
                 ref_videos = _load_location_reference_batch(video_refs, base_w, base_h)
-                ref_audios = (
-                    None if audio_drive or not use_references
-                    else _load_character_audio_refs(assets)
-                )
+                ref_audios = None
+                if not (audio_drive or not use_references):
+                    voice_text = shot_prompt + "\n" + str(shot_beats or "")
+                    try:
+                        ref_audios = _load_character_audio_refs(assets, voice_text)
+                    except TypeError:
+                        print("[FilmAuteurStudio] voice loader takes no shot "
+                              "text; every character voice is attached")
+                        ref_audios = _load_character_audio_refs(assets)
                 # Text mode means no user references and no storyboard. The
                 # extension still keeps its own edge window as generated
                 # footage, but the pass must run in text mode so H3 rewrites
@@ -11061,31 +11851,104 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         # between shots. The batch is released in the finally block below.
         refs = _load_selected_reference_batch(image_refs)
         ref_videos = _load_location_reference_batch(video_refs, base_w, base_h)
-        ref_audios = (
-            None if audio_drive or not use_references
-            else _load_character_audio_refs(assets)
-        )
+        ref_audios = None
+        if not (audio_drive or not use_references):
+            voice_text = shot_prompt + "\n" + str(shot_beats or "")
+            try:
+                ref_audios = _load_character_audio_refs(assets, voice_text)
+            except TypeError:
+                # A test host or an older copy of the loader takes only the
+                # asset list; every voice is loaded then.
+                print("[FilmAuteurStudio] voice loader takes no shot text; "
+                      "every character voice is attached")
+                ref_audios = _load_character_audio_refs(assets)
         if ref_audios:
             print("[FilmAuteurStudio] character voice references: %d" % len(ref_audios))
+        try:
+            from .nodes_film import (
+                _tail_audio_context,
+                _tail_video_reference_frames,
+            )
+        except Exception:
+            # A host without the film node (the Studio also runs as a
+            # standalone test module) has no live tail helper; a resumed or
+            # single-shot run falls back to the saved clip's tail below.
+            _tail_audio_context = None
+            _tail_video_reference_frames = None
         tail_frames = tail_audio = None
         if context_source is not None:
             try:
-                tail_frames = _load_video_frames(
-                    {"file": context_source.get("segment")}, base_w, base_h,
-                    last=context_frames, end_seconds=_cross_shot_end(context_source),
+                live = (
+                    _tail_video_reference_frames is not None
+                    and live_av_latent is not None
+                    and live_av_shot == context_source.get("id")
                 )
+                if live:
+                    # The working node decodes the previous shot's live sampled
+                    # latent, before upscaling, Color FX and the grade lock.
+                    try:
+                        tail_frames = _tail_video_reference_frames(
+                            live_av_latent, context_frames, vae,
+                        )
+                    except Exception as error:
+                        # The live latent may be video-only (a text pass) or
+                        # already spent; the saved clip's visible tail is the
+                        # resume fallback.
+                        print(
+                            "[FilmAuteurStudio] shot %s live tail unavailable "
+                            "(%s); using the saved clip"
+                            % (shot.get("id"), error)
+                        )
+                        live = False
+                if not live:
+                    # A resumed or single-shot run has no live latent: the
+                    # saved clip's visible tail is the only source.
+                    tail_frames = _load_video_frames(
+                        {"file": context_source.get("segment")}, base_w, base_h,
+                        last=context_frames,
+                        end_seconds=_cross_shot_end(context_source),
+                    )
                 if int(tail_frames.shape[0]) < 5:
-                    # H3 needs five frames of video reference; below that there is
-                    # nothing to carry, so the shot renders on its own references.
                     tail_frames = None
                 if tail_frames is not None:
-                    print("[FilmAuteurStudio] shot %s carries shot %s's %d-frame tail"
-                          % (shot.get("id"), context_source.get("id"),
-                             int(tail_frames.shape[0])))
+                    print(
+                        "[FilmAuteurStudio] shot %s carries shot %s's %d-frame tail"
+                        % (shot.get("id"), context_source.get("id"),
+                           int(tail_frames.shape[0]))
+                    )
             except Exception as error:
                 print("[FilmAuteurStudio] cross-shot context skipped for shot %s: %s"
                       % (shot.get("id"), error))
                 tail_frames = tail_audio = None
+            if tail_frames is not None and bool(settings.get("voice_continuity", True)):
+                try:
+                    if live:
+                        try:
+                            tail_audio = _tail_audio_context(
+                                live_av_latent, context_frames,
+                            )
+                        except Exception as error:
+                            print(
+                                "[FilmAuteurStudio] shot %s live voice tail "
+                                "unavailable (%s); using the saved clip"
+                                % (shot.get("id"), error)
+                            )
+                    if not live or tail_audio is None:
+                        audio = _load_segment_tail_audio(
+                            {"file": context_source.get("segment")},
+                            context_frames / 24.0,
+                            end_seconds=_cross_shot_end(context_source),
+                        )
+                        tail_audio = _encode_tail_audio(audio_vae, audio)
+                    if tail_audio is not None:
+                        print(
+                            "[FilmAuteurStudio] shot %s carries shot %s's voice tail"
+                            % (shot.get("id"), context_source.get("id"))
+                        )
+                except Exception as error:
+                    print("[FilmAuteurStudio] cross-shot voice skipped for shot %s: %s"
+                          % (shot.get("id"), error))
+                    tail_audio = None
         has_refs = refs is not None
         has_videos = ref_videos is not None
         has_audio_refs = ref_audios is not None
@@ -11109,7 +11972,17 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         _publish_project(node_id, project)
         frames = positive = latent = sampled = shot_audio = None
         try:
-            _guard_shot_memory(shot, settings)
+            if scene_unit:
+                # The per-shot cap protects the full-latent decode, but a scene
+                # pass is deliberately longer than one shot. Warning keeps the
+                # experiment runnable; the sampler itself is still windowed.
+                scene_frames = max(5, int(round(float(shot_seconds) * 24.0)))
+                if scene_frames > 362:
+                    print("[FilmAuteurStudio] scene %s is %d H3 frames; the shot "
+                          "memory guard is skipped in scene mode (windowed sampling, "
+                          "full-clip decode)" % (shot.get("id"), scene_frames))
+            else:
+                _guard_shot_memory(shot, settings)
             shot_result = _run_shot_pass(
                 model=model, clip=clip, vae=vae, audio_vae=audio_vae,
                 prompt=shot_prompt, mode=mode, refs=refs, ref_videos=ref_videos,
@@ -11122,7 +11995,9 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 length_seconds=shot_seconds,
                 window_frames=int(settings.get("window_frames", 124) or 124),
                 overlap_frames=int(settings.get("overlap_frames", 39) or 39),
-                window_frames_mode=str(settings.get("window_frames_mode") or "automatic"),
+                # A scene pass tiles the scene at the Settings tab's window
+                # size; auto-sizing would stretch one window across the scene.
+                window_frames_mode=_scene_window_mode(settings, bool(scene_unit)),
                 sliding_windows=bool(settings.get("sliding_windows", True)),
                 ref_image_size=str(settings.get("ref_image_size") or "mixed"),
                 ref_alpha=_safe_reference_alpha(settings.get("ref_alpha")),
@@ -11133,15 +12008,28 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 voice_continuity=bool(settings.get("voice_continuity", True)),
                 cross_shot_video_reference=tail_frames,
                 cross_shot_video_audio=tail_audio,
+                cross_shot_stills=None,
                 audio_drive=audio_drive,
-                drive_audio=values.get("drive_audio") if audio_drive else None,
+                drive_audio=(
+                    _slice_drive_audio(
+                        values.get("drive_audio"),
+                        float(shot.get("start") or 0.0),
+                    )
+                    if audio_drive else None
+                ),
                 story_beats=shot_beats,
+                cut_seconds=cut_seconds,
+                keep_all_shots=bool(scene_unit),
+                window_prompts=window_prompts,
             )
             if len(shot_result) == 4:
                 frames, positive, latent, sampled = shot_result
             else:
                 frames, positive, latent = shot_result
                 sampled = None
+            if sampled is not None and isinstance(sampled, dict):
+                live_av_latent = sampled.get("samples")
+                live_av_shot = shot.get("id")
             shot_audio = None
             if audio_vae is not None and sampled is not None:
                 try:
@@ -11158,7 +12046,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                               or DLSS_UPSCALING_LABELS[0]),
                 enable_dlss5=bool(settings.get("enable_dlss5", True)),
                 enable_face_detailer=bool(settings.get("enable_face_detailer", False)),
-                enable_colorfx=bool(settings.get("enable_colorfx", True)),
+                enable_colorfx=bool(settings.get("enable_colorfx", False)),
                 reference_face=values.get("reference_face"),
                 face_mask=values.get("face_mask"),
                 label="shot %s" % shot.get("id"),
@@ -11173,14 +12061,12 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # tail is a differently framed view of the scene, so a whole-frame
             # mean match at full strength would pull this shot's composition
             # onto the last one's instead of only carrying its light.
-            previous_shot = shots[shot_position - 1] if shot_position > 0 else None
+            # FilmAuteurH3 has no grade lock: the pass keeps the grade the
+            # model gave it, with no previous-clip reference and no whole-clip
+            # cumulative match.
+            previous_shot = None
             grade_report = {}
-            grade_reference = _base_shot_grade_reference(
-                previous_shot, shot, scene_times, scene_breaks, hour_changes,
-                base_w, base_h,
-                carried=(tail_frames if context_source is previous_shot else None),
-                report=grade_report,
-            )
+            grade_reference = None
             if grade_reference is not None:
                 try:
                     frames = _storyboard_grade_lock(
@@ -11233,14 +12119,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                                 or "no measurable grade",
                             )
                         )
-            else:
-                print(
-                    "[FilmAuteurStudio] shot %s grade lock: skipped (%s)"
-                    % (
-                        shot.get("id"),
-                        grade_report.get("reason") or "no reference",
-                    )
-                )
+
             asset = _save_video_asset(
                 node_id, frames, "segments", int(shot.get("index") or 1), shot.get("id"),
                 fps=fps, crf=int(settings.get("segment_crf", 16) or 16),
@@ -11258,9 +12137,11 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # This is the duration the segment was rendered for. The trim and
             # extension tallies describe edits on top of it; a fresh render
             # replaces all of them, so the whole clip is new material again.
-            shot["source_duration"] = round(float(shot.get("duration") or 0), 3)
+            shot["source_duration"] = round(float(shot_seconds), 3)
             shot["base_duration"] = shot["source_duration"]
-            for field in ("trim_in", "trim_out", "extend_head", "extend_tail"):
+            # The applied trims stay the user's timeline edit; only the
+            # extension tallies are spent by the fresh render.
+            for field in ("extend_head", "extend_tail"):
                 shot.pop(field, None)
             if shot_audio is not None:
                 try:
@@ -11283,10 +12164,13 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 # This clip has now had its one attempt: remember the hash it was
                 # tried on so the next run does not spend another full pass.
                 shot["audio_attempt"] = _shot_audio_attempt_key(full_digest)
+            if scene_unit and len(scene_unit) > 1:
+                for member in scene_unit[1:]:
+                    _leave_scene_member_unrendered(member, shot)
             _refresh_audio_waveform(assets, shots)
             segments.append({
                 "shot_id": shot.get("id"), "file": asset["file"],
-                "url": asset["video_url"], "duration": shot.get("duration"),
+                "url": asset["video_url"], "duration": shot_seconds,
             })
             print("[FilmAuteurStudio] shot %s rendered -> %s" % (shot.get("id"), asset["file"]))
         except Exception as error:
@@ -16003,9 +16887,9 @@ def _run_write_stage(settings, *, script_override="", audio_override=None):
             raw_script=raw_script,
             characters_json=str(settings.get("write_characters_json") or "[]"),
             locations_json=str(settings.get("write_locations_json") or "[]"),
-            # Every Write/Process Screenplay writes; the completed result is then
-        # locked into the project and reused by the timeline from there.
-        lock_last_generation=False,
+            # Every Write/Process Screenplay writes; the completed result is
+            # then locked into the project and reused by the timeline.
+            lock_last_generation=False,
                 script_override_text=override_text if source == "text" else "",
             props_json=str(settings.get("write_props_json") or "[]"),
             script_override_audio=audio_override if source == "audio" else None,
@@ -16056,6 +16940,7 @@ def _run_write_stage(settings, *, script_override="", audio_override=None):
             "asset_list": str(asset_list or ""),
         },
     }
+    written["shot_scope"] = "shot"
     print(
         "[FilmAuteurStudio] screenplay written: %d chars, %d shot(s), %d character(s), "
         "%d prop(s), %d location(s)"

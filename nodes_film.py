@@ -55,6 +55,7 @@ from .core import (
     h3_video_latents_for_frames,
     parse_timestamp,
     parse_timestamped_beats,
+    plan_cut_windows,
     plan_windows,
     transition_for_overlap,
     transition_offset_tokens,
@@ -62,6 +63,7 @@ from .core import (
     requested_frames_to_latents,
     select_beats_for_latent_window,
     video_frames_for_latents,
+    window_prompt_index_for,
 )
 
 from .h3_latent_upscale import latent_upscale_model_names, upscale_h3_latent
@@ -169,6 +171,8 @@ class H3Conditioner:
         ref_videos=None, ref_video_audios=None, ref_audios=None,
         cross_shot_video_reference=None,
         cross_shot_video_audio=None,
+        cross_shot_stills=None,
+        window_prompts=None,
     ) -> io.NodeOutput:
         if mode not in {"text", "reference", "keyframes", "all"}:
             raise ValueError("mode must be text, reference, keyframes, or all")
@@ -192,6 +196,16 @@ class H3Conditioner:
         if cross_shot_video_reference is not None:
             ref_videos = dict(ref_videos or {})
             ref_videos["ref_video_cross_shot"] = cross_shot_video_reference
+        # A cut that moves the camera carries the shot before it as stills instead of its
+        # moving tail. They are the same kind of generated context, so they are re-attached
+        # after the mode filter as well: text mode only detaches the user's references, and
+        # the prompt rewrite that goes with it still has to run.
+        if cross_shot_stills is not None:
+            stills = cross_shot_stills
+            if ref_image_batch is None or int(ref_image_batch.shape[0]) == 0:
+                ref_image_batch = stills
+            else:
+                ref_image_batch = torch.cat([ref_image_batch, stills], dim=0)
 
         runtime_seconds = _prompt_runtime_seconds(prompt)
         timed_length = math.ceil(runtime_seconds * FPS) if runtime_seconds else length
@@ -359,16 +373,16 @@ class H3Conditioner:
             ref_items.append({"type": "image", "data": tokenizer_image})
             ref_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
 
-        # Reference-video audio is never used. A reference clip's track is not
-        # a voice reference, and a silent one steers H3 to render silence;
-        # only the character voice references below are encoded as audio.
+        # Reference-video audio is never used, with one exception: the
+        # previous shot's own tail. Its track keeps the voice, accent and room
+        # tone across the cut, exactly as FilmAuteurH3's conditioner does; a
+        # silent reference steers H3 to render silence, so it is not attached.
         if any(audio is not None for audio in (ref_video_audios or {}).values()):
             print(
                 "[H3Conditioner] reference-video audio ignored: only character "
-                "voice references are used"
+                "voices and the cross-shot tail are used as audio"
             )
         ref_video_audios = {}
-        cross_shot_video_audio = None
         for name, video_frames in (ref_videos or {}).items():
             if video_frames is None:
                 continue
@@ -380,9 +394,15 @@ class H3Conditioner:
                 video_frames[:_h3_reference_video_frames(video_frames)], cw, ch, "disabled"
             )
             z = vae.encode(frames)
-            # A reference video is visual only: no audio latent and no audio
-            # reference item is ever attached to it.
+            # A reference video is visual only; the one exception is the
+            # previous shot's own tail, which carries its soundtrack so a voice
+            # keeps its timbre and room tone across the cut.
             audio_latent, ref_audio_t = (None, 0)
+            if (name == "ref_video_cross_shot"
+                    and cross_shot_video_audio is not None):
+                audio_latent = cross_shot_video_audio
+                ref_audio_t = int(audio_latent.shape[-1])
+                ref_items.append({"type": "audio"})
             sample_idx = list(range(0, frames.shape[0], FPS // 2))
             qwen_frames = frames[sample_idx]
             ref_items.append({
@@ -415,6 +435,26 @@ class H3Conditioner:
             payload["minimax_refs"] = ref_blocks
         if payload:
             cond = node_helpers.conditioning_set_values(cond, payload)
+
+        if window_prompts:
+            # A scene pass tiled at its cuts is fed one prompt per window. Each
+            # window is tokenized here, with the same reference and keyframe
+            # presentation tokens the pass was given, so a window's text stays
+            # bound to the references H3 was handed for the scene.
+            windows = []
+            for text in window_prompts:
+                window_tokens = clip.tokenize(
+                    str(text or ""), images=images, minimax_ref_items=ref_items,
+                )
+                window_cond = clip.encode_from_tokens_scheduled(window_tokens)
+                if payload:
+                    window_cond = node_helpers.conditioning_set_values(
+                        window_cond, payload,
+                    )
+                windows.append(window_cond)
+            cond = node_helpers.conditioning_set_values(
+                cond, {"minimax_window_prompts": windows},
+            )
 
         return io.NodeOutput(cond, latent)
 
@@ -517,6 +557,7 @@ def _encode_chunk_conditioning(clip, base_conditioning, chunk_prompt):
     return [[combined_embedding, combined_metadata]]
 
 
+
 def _slice_window(samples, start, end):
     """Slice H3 video and time-matched audio on their separate temporal axes."""
     video, audio = samples.unbind()
@@ -531,9 +572,28 @@ def _slice_window(samples, start, end):
         audio_end = audio.shape[-1]
     if audio_start >= audio_end:
         raise ValueError("Computed an empty H3 audio window; the latent streams do not align")
+    chunk_video = video[:, :, start:end]
+    chunk_audio = audio[..., audio_start:audio_end]
+    # A planned window can run past the clip so its length stays on H3's
+    # 2 + 5k grid. Only the tokens inside the clip survive assembly, but the
+    # sampler still needs a full chunk to denoise.
+    if chunk_video.shape[2] < end - start:
+        pad = end - start - chunk_video.shape[2]
+        tail = (chunk_video[:, :, -1:] if chunk_video.shape[2]
+                else video[:, :, -1:])
+        chunk_video = torch.cat(
+            (chunk_video, tail.expand(-1, -1, pad, -1, -1)), dim=2,
+        )
+    if chunk_audio.shape[-1] < audio_length:
+        pad = audio_length - chunk_audio.shape[-1]
+        tail = (chunk_audio[..., -1:] if chunk_audio.shape[-1]
+                else audio[..., -1:])
+        chunk_audio = torch.cat(
+            (chunk_audio, tail.expand(-1, -1, -1, pad)), dim=3,
+        )
     chunk = comfy.nested_tensor.NestedTensor((
-        video[:, :, start:end].contiguous(),
-        audio[..., audio_start:audio_end].contiguous(),
+        chunk_video.contiguous(),
+        chunk_audio.contiguous(),
     ))
     return chunk, (audio_start, audio_end)
 
@@ -630,9 +690,13 @@ def _append_continuation(assembled_video, assembled_audio, sampled, window, audi
                          previous_window, previous_audio_range, transition, mode):
     """Keep the old overlap for continuation; blend or replace it only on request."""
     start, end = window
-    previous_end = previous_window[1]
+    # A planned window can run past the clip so its length stays on H3's grid;
+    # only the tokens inside the assembled clip are written.
+    end = min(end, assembled_video.shape[2])
+    previous_end = min(previous_window[1], assembled_video.shape[2])
     audio_start, audio_end = audio_range
-    previous_audio_end = previous_audio_range[1]
+    audio_end = min(audio_end, assembled_audio.shape[-1])
+    previous_audio_end = min(previous_audio_range[1], assembled_audio.shape[-1])
     video, audio = sampled.unbind()
     video = video.to(device=assembled_video.device, dtype=assembled_video.dtype)
     audio = audio.to(device=assembled_audio.device, dtype=assembled_audio.dtype)
@@ -656,15 +720,28 @@ def _append_continuation(assembled_video, assembled_audio, sampled, window, audi
                 assembled_audio[..., audio_start + audio_fade_start:previous_audio_end],
                 audio[..., audio_fade_start:audio_fade_start + audio_fade_length],
             )
-        assembled_video[:, :, previous_end:end] = video[:, :, overlap_tokens:]
-        assembled_audio[..., previous_audio_end:audio_end] = audio[..., overlap_audio:]
+        if previous_end < end:
+            span = end - previous_end
+            assembled_video[:, :, previous_end:end] = video[
+                :, :, overlap_tokens:overlap_tokens + span
+            ]
+        if previous_audio_end < audio_end:
+            span = audio_end - previous_audio_end
+            assembled_audio[..., previous_audio_end:audio_end] = audio[
+                ..., overlap_audio:overlap_audio + span
+            ]
         return assembled_video, assembled_audio
 
     replace_from = (
         transition_offset_tokens(start, overlap_tokens, transition)
         if mode == "cut" else overlap_tokens
     )
-    assembled_video[:, :, start + replace_from:end] = video[:, :, replace_from:]
+    write_start = start + replace_from
+    if write_start < end:
+        span = end - write_start
+        assembled_video[:, :, write_start:end] = video[
+            :, :, replace_from:replace_from + span
+        ]
     audio_replace_start = (
         overlap_audio if mode == "continue"
         else min(_audio_tokens_for_video_prefix(start, replace_from), overlap_audio)
@@ -672,7 +749,10 @@ def _append_continuation(assembled_video, assembled_audio, sampled, window, audi
 
     global_audio_start = audio_start + audio_replace_start
     if global_audio_start < audio_end:
-        assembled_audio[..., global_audio_start:audio_end] = audio[..., audio_replace_start:]
+        span = audio_end - global_audio_start
+        assembled_audio[..., global_audio_start:audio_end] = audio[
+            ..., audio_replace_start:audio_replace_start + span
+        ]
     return assembled_video, assembled_audio
 
 
@@ -832,7 +912,9 @@ class H3SlidingSampler:
     def execute(cls, model, positive, latent, seed, steps, sampler_name,
                 scheduler, window_frames, overlap_frames, sliding_windows,
                 transition_mode="auto", transition_prompt="", clip=None, story_beats="",
-                enforce_cuts=False, denoise=1.0) -> io.NodeOutput:
+                enforce_cuts=False, cut_seconds=None,
+                window_prompts=None,
+                denoise=1.0) -> io.NodeOutput:
         if "samples" not in latent or not _is_h3_latent(latent["samples"]):
             raise ValueError(
                 "Expected MiniMax H3 AV latent: NestedTensor(video [B,24,T,H,W], audio [B,32,2,T]). "
@@ -853,7 +935,6 @@ class H3SlidingSampler:
         prompt_transition = explicit_transition_mode(transition_prompt)
         if beats is not None and clip is None:
             raise ValueError("Connect the MiniMax H3 CLIP input to encode timestamped story beats")
-
         if sliding_windows:
             if window_frames <= overlap_frames:
                 raise ValueError("window_frames must be larger than overlap_frames")
@@ -861,10 +942,33 @@ class H3SlidingSampler:
                 raise ValueError("Sliding continuation does not yet support a pre-existing H3 noise mask")
             window_tokens = requested_frames_to_latents(window_frames)
             overlap_tokens = requested_frames_to_latents(overlap_frames)
-            windows = plan_windows(
-                latent["samples"].tensors[0].shape[2], window_tokens, overlap_tokens
-            )
+            total_tokens = latent["samples"].tensors[0].shape[2]
+            cut_tokens = []
+            if cut_seconds:
+                cut_tokens = sorted({
+                    requested_frames_to_latents(
+                        max(22, int(round(float(seconds) * FPS)))
+                    )
+                    for seconds in cut_seconds
+                })
+                cut_tokens = [
+                    token for token in cut_tokens if 0 < token < total_tokens
+                ]
+            if cut_tokens:
+                windows = plan_cut_windows(
+                    total_tokens, window_tokens, overlap_tokens, cut_tokens
+                )
+                print(
+                    "[H3SlidingSampler] scene pass: %d cut(s) open their own "
+                    "window at token %s; no context crosses a cut"
+                    % (len(cut_tokens), cut_tokens)
+                )
+            else:
+                windows = plan_windows(
+                    total_tokens, window_tokens, overlap_tokens
+                )
         else:
+            cut_tokens = []
             windows = [(0, latent["samples"].tensors[0].shape[2])]
         # The DiT packs text, reference/keyframe rows, target audio and target
         # video into one sequence. ComfyUI's H3 audio branch collapses to its
@@ -929,13 +1033,38 @@ class H3SlidingSampler:
         for index, (start, end) in enumerate(windows):
             print(f"[H3SlidingSampler] Generating chunk {index + 1}/{len(windows)}")
             chunk_positive = positive
+            # A scene that fits one audio-safe window is one H3 run with one
+            # scene prompt. A longer one is tiled at its cuts, and every
+            # tiled window starts a fresh sample: handed the whole scene's
+            # merged description, H3 stages the scene from its first action
+            # in every window, so the opening beat repeats once per shot.
+            # The window is given the prompt of the shot it opens instead.
+            window_conditioning = (
+                positive[0][1].get("minimax_window_prompts")
+                if positive and len(positive[0]) > 1 else None
+            )
+            if window_prompts and window_conditioning:
+                window_index = window_prompt_index_for(
+                    window_prompts,
+                    video_frames_for_latents(start) / FPS,
+                )
+                if 0 <= window_index < len(window_conditioning):
+                    chunk_positive = window_conditioning[window_index]
+            # A window that runs past a cut still renders the shot it opened
+            # with: its beats and guides stop at the cut (or the clip's end).
+            content_end = end
+            if cut_tokens:
+                next_cut = next((token for token in cut_tokens if token > start), None)
+                if next_cut is not None:
+                    content_end = min(content_end, next_cut)
+            content_end = min(content_end, video_tokens)
             if beats is not None:
-                chunk_prompt = select_beats_for_latent_window(beats, start, end)
+                chunk_prompt = select_beats_for_latent_window(beats, start, content_end)
                 if chunk_prompt:
                     if enforce_cuts:
                         chunk_prompt += ("\nEvery listed beat start is a mandatory hard cut: immediately cut to the next "
                                          "shot at its timestamp; do not dissolve, crossfade, or blend shots.")
-                    chunk_positive = _encode_chunk_conditioning(clip, positive, chunk_prompt)
+                    chunk_positive = _encode_chunk_conditioning(clip, chunk_positive, chunk_prompt)
 
             transition = None
             join_mode = "continue"
@@ -943,7 +1072,12 @@ class H3SlidingSampler:
                 overlap_tokens = windows[index - 1][1] - start
                 start_frame = video_frames_for_latents(start)
                 overlap_end_frame = video_frames_for_latents(windows[index - 1][1])
-                if enforce_cuts and beats:
+                if cut_tokens and start in cut_tokens:
+                    # A scene cut owns its window start: no context crosses it,
+                    # and its frames replace everything from the cut onward, so
+                    # the old take cannot bleed through the boundary.
+                    join_mode, transition = "cut", start_frame
+                elif enforce_cuts and beats:
                     cut = next((beat for beat in beats if start_frame <= int(round(beat["start"] * FPS)) < overlap_end_frame), None)
                     if cut is None:
                         cut = next((beat for beat in beats if start_frame <= int(round(beat["start"] * FPS)) <= overlap_end_frame), None)
@@ -960,7 +1094,7 @@ class H3SlidingSampler:
 
             if sliding_windows:
                 start_frame = video_frames_for_latents(start)
-                end_frame = video_frames_for_latents(end)
+                end_frame = video_frames_for_latents(content_end)
                 chunk_positive = _conditioning_for_window(
                     chunk_positive, start_frame, end_frame
                 )
@@ -998,7 +1132,11 @@ class H3SlidingSampler:
             guider = PositiveOnlyGuider(model)
             guider.set_conds(chunk_positive)
 
-            run_seed = (seed + index) % (1 << 64)
+            # Every window continues the same take, so it uses the same noise
+            # seed. A fresh seed per window made the continuation jump in
+            # exposure from seam to seam, which read as VAE flicker across a
+            # long scene; the window's own context and length still differ.
+            run_seed = int(seed) % (1 << 64)
             noise = comfy.sample.prepare_noise(
                 chunk_latent["samples"], run_seed, chunk_latent.get("batch_index")
             )
@@ -1023,8 +1161,14 @@ class H3SlidingSampler:
                     original_video, original_audio = original_samples.unbind()
                     assembled_video = original_video.to(video.device, dtype=torch.float32).clone()
                     assembled_audio = original_audio.to(audio.device, dtype=torch.float32).clone()
-                    assembled_video[:, :, start:end] = video
-                    assembled_audio[..., audio_start:audio_end] = audio
+                    # A planned window can run past the clip to stay on H3's
+                    # grid; only the tokens inside the clip are kept.
+                    video_end = min(end, assembled_video.shape[2])
+                    assembled_video[:, :, start:video_end] = video[:, :, :video_end - start]
+                    audio_end = min(audio_end, assembled_audio.shape[-1])
+                    assembled_audio[..., audio_start:audio_end] = audio[
+                        ..., :audio_end - audio_start
+                    ]
                 else:
                     assembled_video, assembled_audio = _append_continuation(
                         assembled_video,
@@ -1738,6 +1882,91 @@ def _prompt_for_shot(prompt, shot_number, extra_text=""):
     return "\n\n".join(part for part in shared_parts if part)
 
 
+def _prompt_for_shots(prompt, shot_numbers, extra_text=""):
+    """Keep shared identities/style/audio and only these shots' action lines.
+
+    A scene pass renders several planned shots in one H3 run, so its prompt
+    carries every shot line in the scene while the definitions, style, and
+    soundscape stay stated once. Selection follows the prompt's own header
+    order; a requested number the prompt does not contain keeps a bare
+    ``[Shot N]`` marker, the same fallback ``_prompt_for_shot`` uses.
+    """
+    text = prompt or ""
+    section_headers = list(_PROMPT_SECTION_HEADER.finditer(text))
+    integrated_header = next(
+        (header for header in section_headers
+         if header.group("name").lower() == "integrated_multimodal_description"),
+        None,
+    )
+    if integrated_header is None:
+        return text
+
+    section_end = next(
+        (header.start() for header in section_headers if header.start() > integrated_header.start()),
+        len(text),
+    )
+    shot_headers = list(_SHOT_PROMPT_HEADER.finditer(text, integrated_header.end(), section_end))
+    if not shot_headers:
+        return text
+
+    wanted = []
+    for number in shot_numbers or ():
+        try:
+            wanted.append(int(number))
+        except (TypeError, ValueError):
+            continue
+    if not wanted:
+        return text
+    selected_parts = []
+    found = set()
+    for index, header in enumerate(shot_headers):
+        number = int(header.group("number"))
+        if number not in wanted:
+            continue
+        selected_end = (
+            shot_headers[index + 1].start()
+            if index + 1 < len(shot_headers) else section_end
+        )
+        selected_parts.append(text[header.start():selected_end].strip())
+        found.add(number)
+    for number in wanted:
+        if number not in found:
+            selected_parts.append(f"[Shot {number}]")
+    if not selected_parts:
+        return text
+    selected_text = "\n\n".join(selected_parts)
+    used_subjects = {
+        int(number) for number in re.findall(
+            r"<Subject\s+(\d+)>", selected_text + " " + str(extra_text or "")
+        )
+    }
+
+    shared_parts = []
+    if section_headers:
+        preamble = text[:section_headers[0].start()].strip()
+        if preamble:
+            shared_parts.append(preamble)
+    for index, header in enumerate(section_headers):
+        name = header.group("name").lower()
+        next_end = section_headers[index + 1].start() if index + 1 < len(section_headers) else len(text)
+        if name == "subject_definitions":
+            filtered = _filter_definitions(
+                text[header.start():next_end].strip(), used_subjects,
+                len(shot_headers), selected_text,
+            )
+            shared_parts.append(filtered)
+            retention = _retention_section(filtered)
+            if retention:
+                shared_parts.append(retention)
+        elif name in {"overall_soundscape", "non_diegetic_music"}:
+            shared_parts.append(text[header.start():next_end].strip())
+    style = text[integrated_header.end():shot_headers[0].start()].strip()
+    if style:
+        shared_parts.append(style)
+    shared_parts.append(selected_text)
+    return "\n\n".join(part for part in shared_parts if part)
+
+
 def _frame_grid(requested_frames):
     """Round a requested duration up to H3's valid 17k+5 pixel-frame grid."""
     requested_frames = max(22, int(requested_frames))
@@ -1969,11 +2198,15 @@ class H3FilmEngine:
         transition_prompt="",
         transition_mode="auto",
         enforce_cuts=True,
+        cut_seconds=None,
+        keep_all_shots=False,
+        window_prompts=None,
         cross_shot_context=True,
         cross_shot_context_frames=192,
         voice_continuity=True,
         external_cross_shot_video_reference=None,
         external_cross_shot_video_audio=None,
+        external_cross_shot_stills=None,
     ) -> io.NodeOutput:
         # V3 list-input mode is required to receive the screenwriter's list-valued
         # INT output as one shot-length array. Unwrap all other single inputs.
@@ -2075,7 +2308,13 @@ class H3FilmEngine:
                 zip(section_durations, section_beats), 1
             ):
                 renders.append({
-                    "prompt": _prompt_for_shot(section_prompt, shot_index, _beat_text(shot_beats)),
+                    # A scene pass keeps every shot line in its prompt: the
+                    # lines after the first are the shot descriptions the
+                    # cuts switch to. A per-shot pass still pares the section
+                    # down to its own line.
+                    "prompt": (section_prompt if keep_all_shots else
+                               _prompt_for_shot(section_prompt, shot_index,
+                                                _beat_text(shot_beats))),
                     "duration": float(duration_seconds),
                     "beats": shot_beats,
                     "section": section_index,
@@ -2084,6 +2323,12 @@ class H3FilmEngine:
                     "shots": len(section_durations),
                 })
         total_shots = len(renders)
+        if cut_seconds and total_shots != 1:
+            raise ValueError(
+                "cut_seconds describes one scene pass, but this run has "
+                f"{total_shots} shots; pass it only when the prompt renders "
+                "as a single pass"
+            )
         audio_drive = bool(values["audio_drive"]) and not image_mode
         if image_mode and values["audio_drive"]:
             print(
@@ -2129,16 +2374,10 @@ class H3FilmEngine:
             # The Studio renders one shot per call, so it decodes the previous clip's
             # tail from disk and hands it in here; a multi-shot call takes the live
             # latent tail below instead.
+            # A single call takes the live tail below; Film Auteur Studio
+            # renders one shot per call and hands the previous clip's tail in.
             cross_shot_video_reference = external_cross_shot_video_reference
-            if external_cross_shot_video_audio is not None:
-                print(
-                    "[H3FilmEngine] cross-shot soundtrack ignored: only character "
-                    "voice references are used as audio"
-                )
-            # Reference-video audio is never fed in: not a still's track, not
-            # the previous shot's soundtrack. Only character voices are audio
-            # references, and a silent one is dropped before it gets here.
-            cross_shot_video_audio = None
+            cross_shot_video_audio = external_cross_shot_video_audio
             # The previous shot's generated tail is a video reference for this one, sized by
             # cross_shot_context_frames. It is not pinned to the opening frames, so casting,
             # set and lighting carry over while this shot still starts on its own action.
@@ -2151,6 +2390,13 @@ class H3FilmEngine:
                     int(values["cross_shot_context_frames"]),
                     values["vae"],
                 )
+                if values["voice_continuity"]:
+                    # The soundtrack of the same tail keeps the voice, accent
+                    # and room tone across the cut.
+                    cross_shot_video_audio = _tail_audio_context(
+                        previous_samples,
+                        int(values["cross_shot_context_frames"]),
+                    )
                 print(
                     f"[H3FilmEngine] cross-shot: {progress} carries the previous shot's "
                     f"{int(values['cross_shot_context_frames'])}-frame tail as a video reference."
@@ -2194,6 +2440,14 @@ class H3FilmEngine:
                 ref_audios=values["ref_audios"],
                 cross_shot_video_reference=cross_shot_video_reference,
                 cross_shot_video_audio=cross_shot_video_audio,
+                cross_shot_stills=external_cross_shot_stills,
+                # A tiled scene's windows are conditioned here, where the
+                # reference presentation tokens are built, never re-tokenized
+                # from plain text by the sampler.
+                window_prompts=(
+                    [str(text) for _start, _end, text in window_prompts]
+                    if (keep_all_shots and window_prompts) else None
+                ),
             )
             positive, initial_latent = conditioned.args
             if image_mode:
@@ -2234,8 +2488,14 @@ class H3FilmEngine:
                 transition_mode=values["transition_mode"],
                 sliding_windows=bool(values["sliding_windows"]) and not image_mode,
                 # Beat timestamps are micro-direction only. Each shot is sampled
-                # independently, so only the shot boundary is a hard cut.
+                # independently, so only the shot boundary is a hard cut. A
+                # scene pass instead hands in its shot boundaries directly, and
+                # the window plan turns each one into a window start.
                 enforce_cuts=False,
+                cut_seconds=cut_seconds,
+                # A scene tiled at its cuts is sampled in windows that each
+                # open a shot, so each window gets that shot's own text.
+                window_prompts=(window_prompts if keep_all_shots else None),
             )
             (sampled_latent,) = sampled.args
             if shot_audio_guide is not None:

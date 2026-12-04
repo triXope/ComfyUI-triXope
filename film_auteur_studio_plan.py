@@ -187,7 +187,98 @@ def _clause_heads_camera(clause):
 # not forget which shots are already rendered, how they are graded, or the text
 # the user rewrote for them.
 _KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx",
-                    "volume", "preview_prompt")
+                    "volume", "preview_prompt", "scene_prompt", "scene_beats")
+
+#: Fields that describe media, not the plan. One row per shot and one row per
+#: scene render different things, so switching the plan's shape drops the old
+#: clip instead of marking the new unit rendered with it.
+_SCENE_SHAPE_CLIP_FIELDS = (
+    "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
+    "keyframe", "hash", "upscaled", "dlss5", "audio_file", "audio_url",
+    "audio_samples", "audio_sample_rate", "audio_attempt", "source_duration",
+    "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
+    "error", "conditioning_prompt", "preview_prompt", "start", "end",
+    "scene_prompt", "scene_beats",
+)
+
+
+def _plan_row_shape(shot):
+    """What one planned row describes: a shot, a legacy scene lead, or a scene.
+
+    A legacy scene render still has one row per shot, but its lead spans the
+    scene and its later rows are covered by it, so turning scene mode off has
+    to treat those rows as a different unit from plain shots.
+    """
+    if not isinstance(shot, dict):
+        return "shot"
+    if shot.get("scene_shots"):
+        return "scene"
+    try:
+        lead = float(shot.get("scene_lead_duration") or 0.0)
+    except (TypeError, ValueError):
+        lead = 0.0
+    if lead > 0.0 or shot.get("covered_by"):
+        return "legacy-scene"
+    return "shot"
+
+
+def _legacy_scene_media(old, previous, scene):
+    """The clip a legacy scene render can keep when its scene is collapsed.
+
+    Before planning-time collapse, scene mode rendered one clip on the scene's
+    first row and left the rows it covered as placeholders; the lead's own
+    planned length lived in ``scene_lead_duration``. If the new scene row has
+    exactly those members and the same length, that clip is this scene's clip
+    and belongs on the row; otherwise the media describes a unit the plan no
+    longer has.
+    """
+    if not isinstance(old, dict) or not isinstance(scene, dict):
+        return None
+    try:
+        lead_duration = float(old.get("scene_lead_duration") or 0.0)
+    except (TypeError, ValueError):
+        lead_duration = 0.0
+    if lead_duration <= 0.0:
+        return None
+    if old.get("status") != "rendered" and not old.get("segment"):
+        return None
+    members = scene.get("scene_shots")
+    if not isinstance(members, list) or not members:
+        return None
+    member_ids = [
+        member.get("id") for member in members if isinstance(member, dict)
+    ]
+    if len(member_ids) != len(members):
+        return None
+    covered = [
+        shot for shot in previous.values()
+        if (isinstance(shot, dict) and shot.get("covered_by") == old.get("id")
+            and not shot.get("segment"))
+    ]
+    covered.sort(key=lambda shot: _timeline_number(shot.get("start"), 0.0))
+    previous_ids = [old.get("id")] + [shot.get("id") for shot in covered]
+    if previous_ids != member_ids:
+        return None
+    # Each member's own planned length decides where the clip's cuts are; a
+    # scene with the same total but different cuts is a different take.
+    previous_durations = [
+        _timeline_number(old.get("scene_lead_duration"), 0.0),
+    ] + [_timeline_number(shot.get("duration"), 0.0) for shot in covered]
+    plan_durations = [
+        _timeline_number(member.get("duration"), 0.0) for member in members
+    ]
+    if len(previous_durations) != len(plan_durations):
+        return None
+    if any(abs(left - right) > 0.001
+           for left, right in zip(previous_durations, plan_durations)):
+        return None
+    if abs(_timeline_number(old.get("duration"), 0.0)
+           - _timeline_number(scene.get("duration"), 0.0)) > 0.001:
+        return None
+    return {
+        field: old[field]
+        for field in _SCENE_SHAPE_CLIP_FIELDS if field in old
+    }
 
 #: The grade controls one clip or adjustment layer carries. Every one of them is
 #: zero at its neutral setting, so an untouched clip is passed through.
@@ -442,6 +533,112 @@ def _scene_place(shot):
             break
         place = stripped
     return " ".join(place.upper().split())
+
+
+def scene_groups(shots):
+    """Consecutive shots grouped into the scenes they play in.
+
+    A screenwriter's scene is one place at one time, so a new group starts
+    when a shot opens another prompt section, names another place, or jumps
+    the clock. A shot with no heading stays in the run it sits in: its place
+    is unknown rather than elsewhere, and splitting there would make one
+    scene into two render units for no reason.
+
+    The grouping is only for the scene-level render unit. Every shot keeps
+    its own line, camera and duration; the scene pass turns their boundaries
+    into cuts inside one H3 run.
+    """
+    groups = []
+    current = []
+    place = ""
+    section = None
+    for shot in shots or ():
+        if not isinstance(shot, dict):
+            continue
+        own_section = shot.get("section")
+        own_place = _scene_place(shot)
+        starts = False
+        if current:
+            if own_section != section:
+                starts = True
+            elif own_place and place and own_place != place:
+                starts = True
+            elif _scene_time_jump(shot):
+                starts = True
+        if starts:
+            groups.append(current)
+            current = []
+        current.append(shot)
+        section = own_section
+        if own_place:
+            place = own_place
+    if current:
+        groups.append(current)
+    return groups
+
+
+def collapse_scene_plan(shots, story_beats=""):
+    """One planned scene row per scene, before anything is rendered.
+
+    Scene mode renders a scene as one shot, so the plan is one row per scene
+    too: the row spans the scene, carries every member in ``scene_shots`` and
+    their cut offsets in ``scene_cuts``, and is labelled Scene N. The first
+    member supplies the row's id, index, section and opening text, so the clip
+    still sits on the row the writer's first line named. A one-shot scene is
+    already one row and stays one. Rows that are not dicts are dropped, as the
+    timeline cannot draw them.
+    """
+    rows = [shot for shot in _timeline_items(shots) if isinstance(shot, dict)]
+    collapsed = []
+    number = 0
+    for group in scene_groups(rows):
+        number += 1
+        row = dict(group[0])
+        row["scene_index"] = number
+        row["label"] = "Scene %d" % number
+        if len(group) > 1:
+            durations = [
+                round(max(0.5, _timeline_number(member.get("duration"), 5.0)), 3)
+                for member in group
+            ]
+            row["duration"] = round(sum(durations), 3)
+            # The section's text already lives on the scene row; copying it
+            # into every member would repeat a section once per shot.
+            members = []
+            for member in group:
+                copy = dict(member)
+                copy.pop("prompt", None)
+                members.append(copy)
+            for member, seconds in zip(members, durations):
+                member["duration"] = seconds
+            row["scene_shots"] = members
+            # The writer writes one complete prompt per scene now: its shot
+            # lines and beats are merged here, once, instead of being carried
+            # as per-shot lines for the render to assemble again. A plan row
+            # with no text of its own stays without a prompt.
+            merged_prompt = scene_prompt(row.get("prompt") or "", members)
+            if merged_prompt and str(row.get("prompt") or "").strip():
+                row["prompt"] = merged_prompt
+                row["scene_prompt"] = True
+            cuts = []
+            cut = 0.0
+            for seconds in durations[:-1]:
+                cut = round(cut + seconds, 3)
+                cuts.append(cut)
+            row["scene_cuts"] = cuts
+            row["lengthsExplicit"] = all(
+                bool(member.get("lengthsExplicit")) for member in group
+            )
+            if str(story_beats or "").strip():
+                # The writer's per-shot beats become the scene block once,
+                # here, so the render does not have to rebase them again.
+                row["scene_beats"] = beats_for_scene(
+                    story_beats,
+                    [member.get("index") for member in group],
+                    durations,
+                )
+        collapsed.append(row)
+    return collapsed
 
 
 # ------------------------------------------------ explicit camera positions across a cut
@@ -1092,6 +1289,184 @@ def trim_beats_to_duration(story_beats, seconds):
     return prefix + "\n".join(lines)
 
 
+def beats_for_scene(story_beats, shot_numbers, shot_durations):
+    """One beat block spanning a scene, rebased onto the scene's own clock.
+
+    A scene pass is one H3 run, so the scene's shots stop being separate beat
+    scripts: every shot's beats move onto the scene's own clock in shot order.
+    The cut is structural -- the window plan opens a fresh window on every
+    shot boundary -- so the block carries no cut cue. A cue on the first beat
+    would tell H3 to cut again at that window's first frame.
+
+    The per-shot blocks are read with the same rules as ``beats_for_shot``: a
+    numbered header owns everything up to the next header, and a sheet with no
+    headers falls back to the writer's one-line-per-shot order.
+    """
+    text = str(story_beats or "").strip()
+    if not text:
+        return ""
+    numbers = list(shot_numbers or ())
+    durations = list(shot_durations or ())
+    if not numbers or len(numbers) != len(durations):
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    numbered = {}
+    current = None
+    for line in lines:
+        header = re.match(r"^\[\s*shot\s+(\d+)\s*\]", line, flags=re.IGNORECASE)
+        if header:
+            number = int(header.group(1))
+            if number in numbered:
+                current = None
+                continue
+            current = number
+            numbered[number] = [line]
+        elif current is not None:
+            numbered[current].append(line)
+    entries = []
+    offset = 0.0
+    try:
+        numeric = [int(number) for number in numbers]
+    except (TypeError, ValueError):
+        return ""
+    blocks = [numbered.get(number) for number in numeric]
+    if (any(block is None for block in blocks)
+            or len(set(numeric)) != len(numeric)):
+        # A writer sheet can number each scene from 1 again, or a saved scene
+        # can expose the same index on every member. Reusing one block would
+        # repeat its first beats through the whole scene, so walk the sheet's
+        # own blocks in order when it has exactly one block per shot.
+        ordered = [numbered[number] for number in sorted(numbered)]
+        if len(ordered) != len(numeric):
+            return ""
+        blocks = ordered
+    for position, block in enumerate(blocks):
+        try:
+            duration = max(0.0, float(durations[position]))
+        except (TypeError, ValueError, IndexError):
+            return ""
+        body = re.sub(
+            r"^\s*\[\s*shot\s+\d+\s*\]\s*", "", " ".join(block),
+            count=1, flags=re.IGNORECASE,
+        ).strip()
+        if duration > 0:
+            body = trim_beats_to_duration(body, duration)
+        markers = list(_BEAT_RANGE.finditer(body))
+        if not markers:
+            return ""
+        for index, marker in enumerate(markers):
+            stop = (markers[index + 1].start()
+                    if index + 1 < len(markers) else len(body))
+            beat = body[marker.end():stop].strip(" \t\r\n.;")
+            if not beat:
+                continue
+            start = offset + _beat_seconds(marker.group("start"))
+            end = (_beat_seconds(marker.group("end"))
+                   if marker.group("end") else None)
+            stamp = _beat_stamp(start)
+            if end is not None:
+                stamp = "%s-%s" % (stamp, _beat_stamp(offset + end))
+            entries.append("[%s] %s" % (stamp, beat))
+        offset += duration
+    return "[Shot 1] " + " ".join(entries) if entries else ""
+
+
+def scene_prompt(prompt, scene_shots, missing=None, single=False):
+    """One scene description merged from a section prompt's shot lines.
+
+    Scene mode renders a scene as one shot, so the pass is fed one complete
+    scene prompt: every member's action joins the section's integrated
+    description in scene order, the shared sections stay stated once, and the
+    scene heading appears once instead of on every shot line. The combined
+    beat block (``beats_for_scene``) still carries every beat and the cut
+    timestamps.
+
+    A member with no line in the section is collected in ``missing`` and the
+    lines that do exist are still merged; with nothing to merge the prompt is
+    returned unchanged. A single-shot scene already is one scene prompt.
+    """
+    text = str(prompt or "")
+    numbers = []
+    for shot in scene_shots or ():
+        try:
+            numbers.append(int(shot.get("index")))
+        except (TypeError, ValueError):
+            return text
+    numbers = list(dict.fromkeys(numbers))
+    if len(numbers) <= 1 and not single:
+        return text
+    integrated = next(
+        (match for match in _SECTION_HEADER.finditer(text)
+         if match.group("name").casefold() == "integrated_multimodal_description"),
+        None,
+    )
+    if integrated is None:
+        return text
+    section_end = next(
+        (match.start() for match in _SECTION_HEADER.finditer(text)
+         if match.start() > integrated.start()),
+        len(text),
+    )
+    headers = list(_SHOT_HEADER.finditer(text, integrated.end(), section_end))
+    if not headers:
+        return text
+    # The section's own head, before the first shot line, is the scene's shared
+    # description: the writer puts the film's style preset there. It belongs to
+    # the merged scene prompt, not only to the shot lines that follow it.
+    head = " ".join(text[integrated.end():headers[0].start()].split())
+    blocks = {}
+    for index, header in enumerate(headers):
+        stop = (headers[index + 1].start()
+                if index + 1 < len(headers) else section_end)
+        blocks.setdefault(int(header.group(1)), text[header.start():stop].strip())
+    heading = ""
+    for shot in scene_shots or ():
+        heading = _scene_heading(shot)
+        if heading:
+            break
+    actions = []
+    for number in numbers:
+        block = blocks.get(number)
+        if not block:
+            if missing is not None:
+                missing.append(number)
+            continue
+        body = _SHOT_HEADER.sub("", block, count=1).strip()
+        line_heading, rest = split_scene_heading(body)
+        if line_heading and (not heading or line_heading.casefold() == heading.casefold()):
+            if not heading:
+                heading = line_heading
+            # The shot-list formatter ends the heading with a period
+            # ("INT. HALL - NIGHT. wide shot as ..."); that one period is the
+            # separator, not part of the action.
+            body = rest.strip()
+            if body.startswith("."):
+                body = body[1:].lstrip()
+        member = next(
+            (shot for shot in scene_shots or ()
+             if int(shot.get("index") or 0) == number),
+            {},
+        )
+        camera = str(member.get("camera") or "").strip()
+        if camera:
+            # The plan settles every shot's camera so neighbouring shots do
+            # not land on one framing. The scene prompt uses the settled
+            # camera, not the writer's pre-plan phrase in the line.
+            match = _AS_CLAUSE.match(body)
+            if match is not None:
+                body = "%s as %s" % (camera, match.group("action"))
+        if body:
+            actions.append(body)
+    if not actions:
+        return text
+    merged = " ".join(
+        part for part in (head, heading, " ".join(actions)) if part
+    ).strip()
+    tail = text[section_end:].lstrip()
+    return (text[:integrated.end()].rstrip() + "\n" + merged
+            + (("\n" + tail) if tail else "")).strip()
+
+
 def beats_for_window(story_beats, window_start, window_end):
     """Rebase the beats overlapping a time window into a shot-local block.
 
@@ -1197,6 +1572,19 @@ def merge_project(state, shots, fps, name=""):
     }
     if deleted:
         shots = [shot for shot in shots if shot.get("id") not in deleted]
+        # A scene that contains a deleted shot cannot be shown without
+        # reviving it. The tombstone stands; only Re-plan clears it.
+        shots = [
+            shot for shot in shots
+            if not (
+                shot.get("scene_shots")
+                and any(
+                    str(member.get("id")) in deleted
+                    for member in shot.get("scene_shots", [])
+                    if isinstance(member, dict)
+                )
+            )
+        ]
     ordered = []
     by_id = {
         shot.get("id"): shot for shot in shots if isinstance(shot, dict)
@@ -1225,9 +1613,31 @@ def merge_project(state, shots, fps, name=""):
     for shot in shots:
         entry = dict(shot)
         old = previous.get(shot.get("id")) or {}
+        # A plan that changes from one row per shot to one row per scene (or
+        # back) changes what a row renders. The old media belongs to the old
+        # unit, and its length is not this row's length, so neither carries
+        # over.
+        shape_changed = _plan_row_shape(shot) != _plan_row_shape(old)
         for field in _KEPT_SHOT_FIELDS:
+            if shape_changed and (
+                field == "duration"
+                or field in _SCENE_SHAPE_CLIP_FIELDS
+                or field in ("covered_by", "scene_lead_duration")
+            ):
+                continue
             if field in old:
                 entry[field] = old[field]
+        if shape_changed:
+            # The plan's own fields fill entry, including a published legacy
+            # lead's scene bookkeeping. A legacy scene render whose members are
+            # exactly this scene's keeps its clip; otherwise the plan's own
+            # unrendered values stand.
+            carried = (
+                _legacy_scene_media(old, previous, shot)
+                if _plan_row_shape(shot) == "scene" else None
+            )
+            if carried:
+                entry.update(carried)
         entry["video_track"] = max(
             0, min(_timeline_int(entry.get("video_track"), 0), video_tracks - 1),
         )
@@ -1247,6 +1657,8 @@ def merge_project(state, shots, fps, name=""):
         entry["start"] = round(
             max(0.0, _timeline_number(entry.get("start"), 0.0)), 3,
         )
+        # The editor's merge flag, not project data.
+        entry.pop("lengthsExplicit", None)
         merged.append(entry)
     # Each video track lays out on its own, so V2 can overlap V1. Within a
     # track a clip keeps its place and touching clips never overlap.
@@ -1325,6 +1737,10 @@ def merge_project(state, shots, fps, name=""):
     }
     if deleted:
         project["deleted_shots"] = sorted(deleted)
+    # A writer record is project state, not a plan input: a merge from the
+    # editor must not drop the shot list whose scope decides the next plan.
+    if isinstance(state.get("write"), dict):
+        project["write"] = dict(state["write"])
     return project
 
 

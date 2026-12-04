@@ -21,48 +21,14 @@ import threading
 import shutil
 import sys
 
-try:
-    from .film_auteur_camera import (
-        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
-        CAMERA_ANGLE_TAIL as _CAMERA_ANGLE_TAIL,
-        CAMERA_SIZES as _CAMERA_SIZES,
-        CAMERA_SIZE_PATTERNS as _CAMERA_SIZE_PATTERNS,
-        CAMERA_SIZE_TEXT as _CAMERA_SIZE_TEXT,
-        camera_angle as _camera_angle,
-        camera_size as _camera_size,
-        camera_step as _camera_step,
-        reframe_camera,
-    )
-except ImportError:                 # loaded outside the package (tests, standalone tools)
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from film_auteur_camera import (
-        CAMERA_ANGLE_ALTERNATES as _CAMERA_ANGLE_ALTERNATES,
-        CAMERA_ANGLE_TAIL as _CAMERA_ANGLE_TAIL,
-        CAMERA_SIZES as _CAMERA_SIZES,
-        CAMERA_SIZE_PATTERNS as _CAMERA_SIZE_PATTERNS,
-        CAMERA_SIZE_TEXT as _CAMERA_SIZE_TEXT,
-        camera_angle as _camera_angle,
-        camera_size as _camera_size,
-        camera_step as _camera_step,
-        reframe_camera,
-    )
-
 
 _SCREENPLAY_RUN = threading.local()
 
 
 _SCRIPT_OVERRIDE_MODES = ("off", "text", "audio")
 
-# --- Local (in-process) text-generation models -------------------------------------
-# These are ordinary ComfyUI text encoders.  ComfyUI's CLIP loader detects the model
-# from its weights, and the text encoder provides the tokenize/generate/decode path
-# used by ComfyUI's own Generate Text node, so no server or extra inference package is
-# involved.  The picker reuses the existing `ollama_model` widget instead of adding a
-# new one, which keeps every saved workflow's widget values in their original slots.
-# ComfyUI's native Gemma 4 detection covers E2B, E4B, 12B and 31B.  Only the sizes with a
-# downloadable Comfy-Org single-file are listed below; 26B A4B is not natively supported
-# and needs a GGUF/llama.cpp loader, which is the third-party path this feature avoids.
 _LOCAL_LLM_PREFIX = "Local: "
+
 _LOCAL_LLM_MODELS = {
     "Local: Gemma 4 E4B (fp8, 9.1 GB)": {
         "filename": "gemma4_e4b_it_fp8_scaled.safetensors",
@@ -95,8 +61,8 @@ _LOCAL_LLM_MODELS = {
         "size": 17286101500,
     },
 }
-_LOCAL_LLM_CACHE = {}
 
+_LOCAL_LLM_CACHE = {}
 
 def _local_llm_spec(model_name):
     """Return the download/load spec for a Local: picker value, else None."""
@@ -105,21 +71,17 @@ def _local_llm_spec(model_name):
         return None
     return _LOCAL_LLM_MODELS.get(name)
 
-
-# Console progress bar for the first-use model downloads.  It rewrites one line in
-# place with a carriage return (no ANSI escapes, so a plain Windows console shows it
-# correctly) and pads every field to a fixed width so nothing is left behind.
 _PROGRESS_BAR_WIDTH = 20
-_PROGRESS_LINE_WIDTH = 75
-_PROGRESS_INTERVAL = 0.25
 
+_PROGRESS_LINE_WIDTH = 75
+
+_PROGRESS_INTERVAL = 0.25
 
 def _progress_eta(seconds):
     seconds = max(0, int(seconds))
     hours, rest = divmod(seconds, 3600)
     minutes, secs = divmod(rest, 60)
     return "%02d:%02d:%02d" % (hours, minutes, secs)
-
 
 def _write_download_progress(downloaded, total, started, interactive=True):
     """Show one console progress line for a model download.
@@ -143,7 +105,6 @@ def _write_download_progress(downloaded, total, started, interactive=True):
     else:
         sys.stdout.write(line + "\n")
     sys.stdout.flush()
-
 
 def _download_local_llm(spec):
     """Download one text encoder into ComfyUI/models/text_encoders, once."""
@@ -251,9 +212,8 @@ _RANDOM_GENRES = (
     "family drama", "surrealist fable", "sports underdog story", "period mystery",
 )
 
-# The Structure group leaves every choice on Auto by default, which keeps the
-# fully randomised brief below; a chosen value overrides just that field.
 _STORY_AUTO = "Auto (randomised)"
+
 
 _RANDOM_STORY_SHAPES = (
     "linear and chronological",
@@ -294,9 +254,6 @@ _GENERATED_SCREENPLAY_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*$")
 _SCENE_HEADING_RE = re.compile(r"^(?:INT\.|EXT\.|INT/EXT\.|EXT/INT\.|INT\./EXT\.|EST\.)", re.IGNORECASE)
 _FADE_OUT_RE = re.compile(r"^FADE OUT\.?$", re.IGNORECASE)
 
-# A long target cannot fit one model response, so the screenplay is written in
-# consecutive parts until the requested page count is reached. Each part gets the
-# tail of the script so it carries on from that line instead of restarting.
 _SCREENPLAY_CONTINUATION_PROMPT = """You are continuing the same original screenplay from exactly where it stops. This is the end of the screenplay so far:
 
 @@TAIL@@
@@ -308,16 +265,12 @@ Write the next part, beginning on the next line without repeating or summarising
 
 The finished screenplay must be @@PAGES@@ pages, about @@WORDS@@ words in total. Written so far: about @@DONE@@ of @@PAGES@@ pages. Write about @@REMAINING@@ more pages, and end the story with FADE OUT only when it is complete. Output only the screenplay text, continuing from the last line."""
 
-
-# A part shorter than this is a refusal or a stray closing line, not progress.
 _SCREENPLAY_MIN_PROGRESS_WORDS = 10
-
 
 def _screenplay_page_estimate(text):
     """Pages written so far, at the 190 words per page the brief asks for."""
     words = len(re.findall(r"\S+", str(text or "")))
     return int(math.ceil(words / 190.0)) if words else 0
-
 
 def _screenplay_continuation_limit(pages):
     """Parts a target may take: four per page, and never fewer than 40.
@@ -328,13 +281,11 @@ def _screenplay_continuation_limit(pages):
     """
     return max(40, int(pages or 0) * 4)
 
-
 def _screenplay_text_present(script, chunk):
     """Whether a continued part only repeats text the screenplay already has."""
     body = " ".join(str(script or "").split()).lower()
     part = " ".join(str(chunk or "").split()).lower()
     return bool(part) and part in body
-
 
 def _without_final_fade_out(text):
     """Drop a closing FADE OUT so the next part can carry on past it."""
@@ -346,7 +297,6 @@ def _without_final_fade_out(text):
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines)
-
 
 def _clean_screenplay_continuation(text):
     """Strip fences and blank padding from a continued part, keeping its first lines.
@@ -369,7 +319,6 @@ def _clean_screenplay_continuation(text):
         lines.pop()
     return "\n".join(lines)
 
-
 def _story_brief(genre=None, structure=None, flow=None, period=None, premise=None):
     """The Structure group's choices as a generator brief.
 
@@ -386,7 +335,6 @@ def _story_brief(genre=None, structure=None, flow=None, period=None, premise=Non
     if premise_text:
         brief["premise"] = premise_text
     return brief
-
 
 def _screenplay_assets_block(characters=None, props=None, locations=None):
     """The authored Characters, Props and Locations, as a closed prompt block.
@@ -910,35 +858,6 @@ MIN_SHOT_SECONDS = 3
 # frames is ~5.2s. A shorter shot therefore renders outside the range the model was
 # trained on, which is exactly where limbs, faces and acting fall apart.
 MIN_H3_SHOT_SECONDS = 5
-# MiniMax H3 renders at 24 fps on its 17k+5 frame grid, and wired audio is laid out on it too.
-AUDIO_FPS = 24
-
-
-def _h3_frame_grid(frames):
-    """Round a frame count up to MiniMax H3's 17k+5 grid (22 frames is the shortest clip)."""
-    frames = max(22, int(frames))
-    return 5 + 17 * ((frames - 5 + 16) // 17)
-
-
-def _h3_frames(seconds):
-    """Whole script seconds -> the frame count MiniMax H3 renders, snapped up to 17k+5."""
-    frames = max(5, int(round(float(seconds) * AUDIO_FPS)))
-    return frames + (5 - (frames % 17)) % 17
-
-
-def _audio_length_seconds(duration):
-    """Wired audio duration -> the whole script seconds that cover it on H3's frame grid.
-
-    The script is timed in whole seconds and each shot renders on H3's 17k+5 grid, so the total
-    is the shortest whole-second length whose own grid frame count still covers every frame of
-    the wired audio: the script can never end before the audio it is lip-synced to.
-    """
-    duration = max(0.0, float(duration))
-    needed = _h3_frame_grid(math.ceil(duration * AUDIO_FPS))
-    seconds = max(1, int(math.floor(duration)))
-    while _h3_frames(seconds) < needed:
-        seconds += 1
-    return seconds
 WORDS_PER_PAGE = 250
 SECONDS_PER_PAGE = 60
 SCREENPLAY_PAGE_LINES = 55
@@ -1990,26 +1909,6 @@ CHARACTER_SHEET_LAYOUT = (
     "Each view contains the identical subject, fully preserved\u2014face, hair, eyes, chest, figure, "
     "proportions, and wardrobe are identical in every panel, the same person."
 )
-#: Closes the character sheet prompt by restating the layout, so the constraint
-#: bookends the description instead of appearing once at the top, where a long
-#: wardrobe paragraph can bury it. The tail is where the model otherwise keeps
-#: tiling panels past the fourth.
-CHARACTER_SHEET_CONSTRAINT = (
-    "The image holds exactly four panels divided by exactly three vertical bars, "
-    "with each of the four views shown once and nothing after the fourth panel: "
-    "no fifth panel, no repeated view, no duplicate close-up."
-)
-#: Keeps a character reference to the person and what they wear. A prop or
-#: object in the sheet is read as part of that character's look and fights the
-#: prop references, which are generated separately, so every character still
-#: closes with this clause however its body was written.
-CHARACTER_SHEET_ISOLATION = (
-    "In every one of the four panels the subject stands alone and holds "
-    "nothing: no props, objects, tools, weapons, bags, furniture, vehicles or "
-    "animals appear anywhere in the frame, and no set dressing or background "
-    "clutter surrounds them. The frame holds only the subject and the clothing "
-    "they wear, on a plain studio backdrop, with both hands visible and empty."
-)
 STILL_FRAME_SENTENCE = "The shot is a single frozen still frame: the camera is locked off and nothing in the frame moves."
 STILL_SOUNDSCAPE = "Faint, quiet studio room tone."
 NO_PEOPLE_SENTENCE = "No people, animals or creatures appear anywhere in the frame."
@@ -2021,40 +1920,6 @@ LOCATION_FIELD_KEYS = ["Style & Era", "Scale & Layout", "Color Palette", "Lighti
                        "Key Props & Set Dressing", "Condition & Traits"]
 
 RELATIONSHIP_MARKERS = ["fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference"]
-
-
-def strip_prop_sentences(text, names):
-    """Remove every sentence that names a registered prop.
-
-    A location is generated from its own description, never from a prop
-    picture, so a sentence that names a prop would still put that object in
-    the frame. The whole sentence goes, because its other clauses describe the
-    prop as well as name it. Names may be the registry's uppercase names or
-    their display spellings; ordinary lowercase set dressing is never caught.
-    """
-    source = str(text or "")
-    cleaned = [str(name).strip() for name in (names or []) if str(name).strip()]
-    if not source or not cleaned:
-        return source
-    pattern = re.compile(
-        r"\b(?:%s)\b" % "|".join(
-            re.escape(name) for name in sorted(cleaned, key=len, reverse=True)
-        )
-    )
-    if not pattern.search(source):
-        return source
-    # Work one line at a time: the prompt's section headers and paragraph
-    # breaks are structure, and joining every line would flatten them.
-    lines = []
-    for line in source.splitlines():
-        parts = re.split(r"(?<=[.!?])\s+", line)
-        kept = [
-            part.strip() for part in parts
-            if part.strip() and not pattern.search(part)
-        ]
-        lines.append(" ".join(kept))
-    return "\n".join(lines)
-
 
 # =============================================================================
 #  SYSTEM PROMPTS  (placeholders use @@TOKEN@@ so JSON braces never need escaping)
@@ -2271,19 +2136,17 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
    - Zero Disappearing Characters: any character present in a scene remains present across consecutive shots of that scene. Characters do not vanish when the camera angle changes.
    - Positional & Seating State Preservation: maintain exact postures and object interactions across angle changes. A character seated on a throne stays seated on that exact throne in later shots unless an action line says they stood or moved.
    - Spatial Coordinates: define relative spatial geometry between characters, props and furniture (e.g., "LONA stays on the altar at frame-center while SHADOW KING stands 4 feet to frame-left").
-8. Zero Meta-References (CRITICAL): never refer to other shots by number and never write "as seen in Shot 1". In `continuity`, `start_state` and `end_state`, explicitly state every active character's posture, spatial coordinates and the lighting condition so each shot is unambiguous; keep that persistent state there, not in `action`, which describes only what this shot changes.
+8. Zero Meta-References (CRITICAL): never refer to other shots by number and never write "as seen in Shot 1". In `action` and `continuity`, explicitly state every active character's posture, spatial coordinates and the lighting condition so each shot is unambiguous.
 9. One Shot = One Continuous Take: describe no timestamps, cuts or dissolves inside a shot; a cut starts a new shot.
 10. On-Screen Text Rule: any text readable on screen (signs, labels, banners, UI) must be enclosed in standard English double quotes inside `action` and enumerated exactly.
-11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it. Never quote a line before its own source block: a shot may use only the dialogue and action of the blocks its `source_blocks` range covers, never a later block's line.
-11b. One Staging Per Action (CRITICAL): every action beat, gesture and piece of business is staged in exactly ONE shot in the whole sequence. Never restate in a later shot a movement, gesture or event an earlier shot already shows, and never reuse an action sentence. A shot that continues an action shows what changes, its consequence or a reaction, not the action again; if a shot would only repeat earlier business, merge it with the shot that already stages it or give it different business. Never stage an action beat before its own source block either: a shot may use only the action inside its claimed `source_blocks` range.
+11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
 12. Fixed vs Variable Mapping: begin `continuity` with `FIXED:` (the assets, postures, positions and lighting that must remain consistent, including those carried over from the 3 preceding shots) followed by `VARIABLE:` (what changes in this shot, including what the 3 following shots will expect). Write each half as shot-local state a camera can see (posture, position in frame, wardrobe state, prop in hand, light direction, screen direction) in about 25 words; never restate an asset's face, hair, body or build, because appearance lives in the subject definitions.
-12b. Spatial Start and End State (CRITICAL): every shot records where its people and props actually are at the first frame, in `start_state`, and where they are at the last frame, in `end_state`. Both are full spatial sentences in about 25 words: every listed character and prop, in relation to the set, to the furniture and to each other, named in the frame ("frame-left", "at the hearth", "two steps behind MIRA"), plus what each character is doing there ("standing, horn raised", "seated, hands in lap"). A shot's `start_state` is the previous shot's `end_state` whenever the shot continues the same scene: do not move anyone across the cut unless the action says so. A shot that crosses to a new place sets its own start and end states there. `action` still describes what happens between those two states; `start_state` and `end_state` are the arrangement, not a second retelling of the action. Give every state the set's own anchors ("the hearth", "the crate", "two steps behind MIRA") and use a frame direction only for how this shot's camera sees that arrangement: a frame direction belongs to one camera, so it never stands as the only placement in a state, and the next shot's camera is free to see the same blocking from its own side.
-13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Name where the camera physically stands in the set's own terms in `camera_position` -- beside a named feature, at a doorway, along a wall, at a stated height and on a stated side -- because a cut is a new setup: a shot that cuts moves the camera to a different place in the set (another side, height or axis, or a 30-45 degree arc around the action) and never keeps the previous shot's position at a new size. `camera` carries the operation, shot size and angle only, never the set position. The camera position and the framing are two separate changes; state both in their own fields. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
+13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
 14. Dynamic Shot Duration: set `duration_seconds` to an integer of at least @@MIN@@ seconds, proportional to the visual action and spoken dialogue. There is no maximum duration; do not truncate a shot or dialogue to fit a time cap. Target roughly 60 seconds per formatted screenplay page (about 55 screenplay lines), with dialogue paced at a natural speaking rate and holds/actions allowed time as needed.
 
 # Output Format (STRICT)
 Output EXACTLY ONE single-line JSON object per shot, in screenplay order, and nothing else:
-{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "camera_position": "<where the camera physically stands in the set's own terms, or empty string>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<this shot's own new observable action beat, with verbatim dialogue and quoted on-screen text; never business another shot already stages>", "continuity": "FIXED: <...> VARIABLE: <...>", "start_state": "<where every character and prop is at the first frame, in relation to the set, the props and each other>", "end_state": "<where every character and prop is at the last frame, in relation to the set, the props and each other>"}
+{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<observable action with spatial placements, verbatim dialogue and quoted on-screen text>", "continuity": "FIXED: <...> VARIABLE: <...>"}
 - One object per line, valid JSON, no trailing commas, no markdown code fences, no commentary.
 - Source blocks are numbered and tagged ACTION, DIALOGUE, SCENE_HEADING, CHARACTER, PARENTHETICAL, TRANSITION or SHOT_HEADER. Scene headings, character cues and parentheticals provide context; do not create a shot for each such line. Every ACTION block and DIALOGUE block must be covered by one or more shots, with exact spoken dialogue preserved verbatim. Usually use one visual beat per short action paragraph; split only when a paragraph contains distinct sequential visual beats. A shot may cover several consecutive dialogue blocks in the same continuous exchange; dialogue lines do not dictate camera cuts. Use `source_blocks` to list every covered local block ID.
 - Complete the whole current screenplay page before moving to the next page. Never omit or truncate script content.
@@ -2308,7 +2171,7 @@ Write each asset's EXACT registry NAME in UPPERCASE every time you refer to it; 
 # Beat Rules (MiniMax-H3 verbiage)
 1. One line per shot, formatted `[Shot N] [00:00.000] first beat [00:01.000] second beat ...`. Timestamps are shot-local (every shot restarts at 00:00), written as `[MM:SS.mmm]`, strictly ascending, and inside that shot's `duration_seconds`. Never write an end timestamp: each beat runs until the next beat or the end of the shot.
 2. The first beat of every shot MUST start at `[00:00.000]`.
-3. Split the shot into beats of roughly two to three seconds: about one beat per 2-3 seconds of duration (a 5-second shot gets 2-3 beats, a 12-second shot 4-6). Each beat is one observable action clause of roughly 8-20 words in present tense: what an asset does, where it moves, and the intention or feeling that drives it (a breath before a line, a weight shift, a beat of hesitation, a glance). Never re-state a pose an earlier beat already holds and never restate an action, gesture or piece of business that belongs to another shot's beats: describe the change or the sustained behaviour instead.
+3. Split the shot into beats of roughly two to three seconds: about one beat per 2-3 seconds of duration (a 5-second shot gets 2-3 beats, a 12-second shot 4-6). Each beat is one observable action clause of roughly 8-20 words in present tense: what an asset does, where it moves, and the intention or feeling that drives it (a breath before a line, a weight shift, a beat of hesitation, a glance). Never re-state a pose an earlier beat already holds: describe the change or the sustained behaviour instead.
 4. Beats are micro-direction inside ONE continuous shot: never write timestamps in the prose, never mention shots or cuts, never write "the camera cuts to", and do not repeat camera moves the `camera` field already covers.
 5. Name the assets on screen on the first beat of the shot and whenever a beat changes who is acting; a beat that continues the same action does not need to repeat every name. Describe positions as explicit spatial relationships (e.g., "at frame-left"), and keep postures and positions consistent with the neighboring beats.
 6. Dialogue: write each spoken line verbatim inside its beat as `SPEAKER NAME says: "exact line"`; for a voiceover write `SPEAKER NAME says in an off-screen voiceover: "exact line"` and, if the speaker is visible on screen, add "while their lips remain completely closed" right after the line. The software converts these to the official speaker-ID syntax. Keep the same speaker spelled the same way every time. Each line is delivered exactly once in the whole sequence: never repeat it in another shot's beats and never anticipate it before its own shot.
@@ -2472,74 +2335,6 @@ _BEAT_MARKER_RE = re.compile(
 )
 
 
-# A style preset is written for shots with actors, so it can describe "real
-# people", skin, hands or a camera "held at arm's length".  A location reference
-# plate must stay empty: those are positive person cues for H3 even when the
-# location description says "no people".  These rewrites keep the photographic
-# look while removing the subject/operator wording.
-_LOCATION_STYLE_REPLACEMENTS = (
-    (
-        "Raw handheld documentary footage captured on a small consumer camera or phone.",
-        "Raw documentary footage captured on a small consumer camera.",
-    ),
-    (
-        "A single continuous take held at arm's length with visible hand shake, "
-        "imperfect framing, late reframes and hunt-for-focus",
-        "A single locked-off plate with steady framing and deep focus",
-    ),
-    (
-        "Everything is unstaged and unglamorous: real people with unretouched skin, "
-        "sweat, wrinkles and rumpled everyday clothing, and real rooms",
-        "Everything is unstaged and unglamorous: real rooms",
-    ),
-    (
-        "Every shot reads as captured footage of real people in a real place",
-        "Every frame reads as captured footage of a real place",
-    ),
-    (
-        "Cinema-verite and found-footage variants keep the same unstaged handheld capture.",
-        "Cinema-verite and found-footage variants keep the same unstaged documentary capture.",
-    ),
-)
-
-_LOCATION_STYLE_PERSON_RE = re.compile(
-    r"\b(?:people|person|humans?|men|women|man|woman|characters?|faces?|"
-    r"hands?|fingers?|arms?|bodies|body|clothing|wardrobe|hair|eyes|shoulders?|"
-    r"hand-?held)\b",
-    re.IGNORECASE,
-)
-# A bare "skin" is not enough: "true skin tones" belongs to a lighting sentence
-# that a location plate still needs.  Only drop skin wording that describes a
-# body in the frame.
-_LOCATION_STYLE_SKIN_RE = re.compile(
-    r"\bskin\b.*\b(?:pores?|blemishes?|sweat|wrinkles?|texture|subsurface|complexion)\b|"
-    r"\b(?:pores?|blemishes?|sweat|wrinkles?|complexion)\b.*\bskin\b",
-    re.IGNORECASE,
-)
-
-
-def _location_style_block(style_text):
-    """Keep a location plate's look, but drop people/body wording from its style.
-
-    The style is prepended to the location description, so a phrase like "real
-    people" or "held at arm's length" is a positive person cue even when the
-    description explicitly asks for an empty set.  Sentences that describe a
-    subject are removed; the surviving lighting, palette and camera wording is
-    returned unchanged.
-    """
-    text = _collapse(style_text or "")
-    if not text:
-        return ""
-    for old, new in _LOCATION_STYLE_REPLACEMENTS:
-        text = text.replace(old, new)
-    kept = [
-        sentence for sentence in re.split(r"(?<=[.!?])\s+", text)
-        if not _LOCATION_STYLE_PERSON_RE.search(sentence)
-        and not _LOCATION_STYLE_SKIN_RE.search(sentence)
-    ]
-    return _collapse(" ".join(kept))
-
-
 def _style_block(preset, custom_style=""):
     """Complete look wording for the resolved style.
 
@@ -2637,7 +2432,7 @@ def _fit_beats_to_duration(entries, duration_seconds):
 
 def _shot_list_action(shot):
     """Action prose for one shot-list line, without the spoken lines the beats carry."""
-    text = str(shot.get("description") or shot.get("action") or shot.get("desc") or "")
+    text = str(shot.get("action") or shot.get("desc") or "")
     # Strip a spoken clause only when it opens its sentence, so an all-caps asset
     # name ending the previous sentence ("... in WHEELCHAIR. BLAKE says ...") survives.
     kept = []
@@ -2667,26 +2462,17 @@ def _speech_key(text):
 
 
 def _quotes_line(text, line):
-    """True when `line` is one whole quoted span in `text`."""
+    """True when `text` already states `line` verbatim, whatever quotes wrap it."""
     key = _speech_key(line).strip(" .,;:!?")
-    if not key:
-        return False
-    return any(
-        _speech_key(match.group(0)).strip(" .,;:!?") == key
-        for match in _QUOTED_SPAN_RE.finditer(str(text or ""))
-    )
+    return bool(key) and key in _speech_key(text)
 
 
 def _drop_spoken_line(text, line):
-    """Remove the sentence that quotes `line`; the other sentences of the shot survive.
-
-    Only a whole quoted span equal to the line counts: a word that merely
-    occurs in the shot's prose is not a delivery of the line.
-    """
-    if not _quotes_line_exactly(text, line):
+    """Remove the sentence that quotes `line`; the other sentences of the shot survive."""
+    if not _quotes_line(text, line):
         return text
     kept = [sentence for sentence in _SENTENCE_SPLIT_RE.split(str(text or "").strip())
-            if sentence and not _quotes_line_exactly(sentence, line)]
+            if sentence and not _quotes_line(sentence, line)]
     return _collapse(" ".join(kept)).strip()
 
 
@@ -2702,734 +2488,26 @@ def _synthesized_dialogue(block):
     return f'{prefix}: "{line}"'
 
 
-_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
-
-
-def _action_sentences(text):
-    """One action text as sentences, with quoted speech kept whole.
-
-    A period inside a spoken line ("Stop. Now.") must not split the sentence
-    that quotes it, or the ledger would see two halves of the same line.
-    """
-    value = str(text or "").strip()
-    if not value:
-        return []
-    quoted = []
-
-    def hide(match):
-        quoted.append(match.group(0))
-        return "\x00%d\x00" % (len(quoted) - 1)
-
-    sentences = []
-    for part in _SENTENCE_SPLIT_RE.split(_QUOTED_SPAN_RE.sub(hide, value)):
-        restored = re.sub(r"\x00(\d+)\x00",
-                          lambda match: quoted[int(match.group(1))], part).strip()
-        if restored:
-            sentences.append(restored)
-    return sentences
-
-
-def _action_sentence_key(sentence):
-    """Quote-free, casefolded key used to compare action beats."""
-    return _speech_key(sentence).strip(" .,;:!?")
-
-
-_ACTION_VERB_LIKE_RE = re.compile(r"[a-z]{3,}(?:s|ed)")
-_ACTION_COORDINATED_SUBJECT_RE = re.compile(
-    r"^(?P<subject>[A-Z][A-Za-z0-9'\u2019\-]*(?:\s+(?:and|&)\s+[A-Z][A-Za-z0-9'\u2019\-]*)+)"
-)
-_ACTION_CAPS_SUBJECT_RE = re.compile(
-    r"^(?P<subject>[A-Z][A-Za-z0-9'\u2019\-]*(?:\s+[A-Z][A-Za-z0-9'\u2019\-]*)*)"
-)
-_ACTION_SUBJECT_PRONOUN_RE = re.compile(
-    r"^(?P<pronoun>She|He|They|It)(?=\s)", re.IGNORECASE,
-)
-_ACTION_POSSESSIVE_PRONOUN_RE = re.compile(
-    r"^(?P<pronoun>Her|His|Their|Its)(?=\s)", re.IGNORECASE,
-)
-_ACTION_PRONOUN_SUBJECTS = {"she", "he", "they", "it", "we", "you", "i"}
-_ACTION_POSSESSIVE_SUBJECTS = {"her", "his", "their", "its", "my", "your", "our"}
-_ACTION_CAMERA_SUBJECTS = ("the camera", "camera", "the shot")
-#: Words that say nothing about which beat a shot stages; a source-order anchor
-#: counts shared content words so "the" or "and" can never bind a shot to a block.
-_ORDER_STOPWORDS = frozenset("""
-a about above across after against along and around as at before behind below
-beneath beside between beyond both but by down during each few for from further
-her here hers herself him himself his how into its itself just least less like
-many more most much must my myself near neither no nor not now of off on once
-only or other our ours ourselves out over own same she should so some such than
-that the their theirs them themselves then there these they this those through
-to too under until up very was we were what when where which while who whom why
-will with within without would you your yours yourself yourselves
-""".split())
-
-
-#: Direction and reversible-state verbs grouped by meaning. Folding a verb
-#: away is what lets "lifts"/"raises" match; a verb in this table leaves its
-#: group marker behind instead, so "lowers" can never match "lifts".
-_ACTION_VERB_POLARITY = {
-    "lift": "up", "raise": "up", "hoist": "up", "elevate": "up",
-    "rise": "up", "stand": "up",
-    "lower": "down", "drop": "down", "sink": "down", "descend": "down",
-    "sit": "down",
-    "open": "open", "unseal": "open",
-    "close": "shut", "shut": "shut", "slam": "shut", "seal": "shut",
-    "lock": "shut",
-    "enter": "in", "arrive": "in", "approach": "in", "near": "in",
-    "exit": "out", "leave": "out", "depart": "out", "withdraw": "out",
-    "retreat": "out",
-    "give": "give", "offer": "give",
-    "take": "take", "grab": "take", "seize": "take", "snatch": "take",
-    "push": "push", "shove": "push", "thrust": "push",
-    "pull": "pull", "drag": "pull", "tug": "pull", "yank": "pull",
-    "hold": "hold", "grip": "hold", "clasp": "hold", "clutch": "hold",
-    "release": "release", "loosen": "release", "free": "release",
-    "start": "start", "begin": "start", "commence": "start",
-    "stop": "stop", "halt": "stop", "cease": "stop", "finish": "stop",
-    "end": "stop",
-    "accept": "accept", "agree": "accept", "nod": "accept",
-    "refuse": "refuse", "reject": "refuse", "decline": "refuse",
-}
-
-
-def _action_verb_polarity(word):
-    """The meaning marker for a direction or reversible verb, or ""."""
-    token = str(word or "").casefold()
-    candidates = [token]
-    for suffix in ("s", "es", "ed", "ing"):
-        if not token.endswith(suffix):
-            continue
-        base = token[:-len(suffix)]
-        candidates.extend([base, base + "e"])
-        if len(base) > 2 and base[-1] == base[-2]:
-            candidates.append(base[:-1])
-    for candidate in candidates:
-        if candidate in _ACTION_VERB_POLARITY:
-            return _ACTION_VERB_POLARITY[candidate]
-    return ""
-
-
-_ACTION_POSSESSIVE_SUFFIXES = ("'s", "\u2019s", "'", "\u2019")
-
-
-def _bare_action_subject(subject):
-    """`MIRA's` -> `MIRA`, so a remembered actor is never carried as `MIRA's's`."""
-    value = " ".join(str(subject or "").split())
-    for suffix in _ACTION_POSSESSIVE_SUFFIXES:
-        if value.endswith(suffix) and len(value) > len(suffix):
-            return value[:-len(suffix)]
-    return value
-
-
-def _action_key_word(word):
-    """A content word as it appears in a paraphrase key: names lose a possessive."""
-    return _bare_action_subject(word).casefold()
-
-
-def _action_verb_stem(word):
-    """`gathers`/`gathered`/`gathering` -> `gather`, so verb forms still compare."""
-    token = str(word or "").casefold()
-    if token.endswith("ies") and len(token) > 4:
-        return token[:-3] + "y"
-    for suffix in ("ing", "ed", "es", "s"):
-        if not token.endswith(suffix):
-            continue
-        base = token[:-len(suffix)]
-        if len(base) < 3:
-            continue
-        if len(base) > 2 and base[-1] == base[-2] and base[-1] not in "s":
-            base = base[:-1]
-        return base
-    return token
-
-
-def _action_subject(sentence):
-    """The named subject that opens an action sentence, or '' for none.
-
-    A registry name is uppercase in these prompts and a finite verb is
-    lowercase ("lifts", "turns", "falls"), so the subject is the words before
-    the first lowercase verb. A coordinated name ("MIRA and ILYA") or an
-    all-caps name run covers sentences whose verb is a base form ("enter").
-    """
-    text = str(sentence or "").strip()
-    if not text:
-        return ""
-    tokens = text.split()
-    for index, token in enumerate(tokens[:6]):
-        word = token.strip(".,;:!?\"'\u201c\u201d")
-        if word.islower() and _ACTION_VERB_LIKE_RE.fullmatch(word):
-            return " ".join(tokens[:index]).strip(" .,;:!?\"'\u201c\u201d")
-    match = _ACTION_COORDINATED_SUBJECT_RE.match(text)
-    if match:
-        return match.group("subject").strip()
-    match = _ACTION_CAPS_SUBJECT_RE.match(text)
-    if match:
-        return match.group("subject").strip()
-    return ""
-
-
-def _usable_action_subject(subject):
-    """`subject` when a following pronoun can safely be replaced by it."""
-    words = str(subject or "").split()
-    if not words:
-        return ""
-    first = words[0].strip(".,;:!?\"'\u201c\u201d").casefold()
-    if first in _ACTION_PRONOUN_SUBJECTS or first in _ACTION_POSSESSIVE_SUBJECTS:
-        return ""
-    last = words[-1].strip(".,;:!?").casefold()
-    if last in {"the", "a", "an"}:
-        return ""
-    if " ".join(words).casefold().startswith(_ACTION_CAMERA_SUBJECTS):
-        return ""
-    return " ".join(words)
-
-
-def _is_plural_action_subject(subject):
-    """True for a coordinated or lowercase plural subject ("MIRA and ILYA")."""
-    words = str(subject or "").split()
-    if any(word.strip(",;:") in {"and", "&"} for word in words):
-        return True
-    last = words[-1].strip(".,;:!?\"'\u201c\u201d") if words else ""
-    return last.islower() and last.endswith("s")
-
-
-def _possessive_action_subject(subject):
-    """`MIRA` -> `MIRA's`, `MIRA and ILYA` -> `MIRA and ILYA's`, `guards` -> `guards'`."""
-    text = " ".join(str(subject or "").split())
-    if not text:
-        return ""
-    if _is_plural_action_subject(text) and text.endswith(("s", "S")):
-        return text + "'"
-    return text + "'s"
-
-
-def _carry_action_subject(sentence, subject):
-    """Replace a sentence-opening pronoun with the named subject it lost.
-
-    The ledger only removes a sentence an earlier shot already staged, so a
-    following "She turns." or "Her hands tremble." would otherwise have no
-    antecedent in this shot. A subject pronoun keeps its number agreement
-    ("She" for one actor, "They" for several); a possessive determiner has no
-    agreement to break and always takes the subject's possessive form.
-    """
-    match = _ACTION_SUBJECT_PRONOUN_RE.match(sentence)
-    possessive = False
-    if match is None:
-        match = _ACTION_POSSESSIVE_PRONOUN_RE.match(sentence)
-        possessive = match is not None
-    if match is None or not subject:
-        return sentence
-    rest = sentence[match.end():].lstrip()
-    if possessive:
-        return "%s %s" % (_possessive_action_subject(subject), rest)
-    pronoun = match.group("pronoun").casefold()
-    plural = _is_plural_action_subject(subject)
-    if pronoun == "they":
-        if not plural:
-            return sentence
-    elif plural:
-        return sentence
-    return "%s %s" % (subject, rest)
-
-
-#: Actor stored for a beat the model wrote with a pronoun. It matches the
-#: same words under any named actor, which is how "Her hands tremble." and
-#: "MIRA's hands tremble." are recognised as one beat in either order.
-_ACTION_UNKNOWN_ACTOR = "*"
-_ACTION_KEY_PRONOUNS = frozenset({"she", "he", "they", "it",
-                                  "her", "his", "their", "its"})
-
-
-def _action_named_actor(sentence):
-    """The name an action sentence gives its actor, wherever it sits, or ''.
-
-    Names are uppercase in these prompts, so the first uppercase run that
-    is not an article is the actor: "MIRA lifts the cup.", "The cup, MIRA
-    raises." and "MIRA VOSS enters." all name MIRA (or MIRA VOSS).
-    """
-    tokens = re.findall(r"[A-Za-z0-9'\u2019\-]+", str(sentence or ""))
-    articles = {"the", "a", "an"}
-    for index, token in enumerate(tokens):
-        word = token.strip("'\u2019-")
-        if not word[:1].isupper() or word.casefold() in articles:
-            continue
-        names = [word]
-        cursor = index + 1
-        while cursor < len(tokens):
-            following = tokens[cursor].strip("'\u2019-")
-            if following[:1].isupper() and following.casefold() not in articles:
-                names.append(following)
-                cursor += 1
-                continue
-            if (following in {"and", "&"} and cursor + 1 < len(tokens)
-                    and tokens[cursor + 1][:1].isupper()):
-                names.extend([following, tokens[cursor + 1].strip("'\u2019-")])
-                cursor += 2
-                continue
-            break
-        return _bare_action_subject(" ".join(names))
-    return ""
-
-
-def _action_paraphrase_key(sentence):
-    """A ledger key that matches a restatement of the same action beat.
-
-    The exact-sentence ledger cannot see a model that rewrites a beat, so
-    this key keeps what identifies the beat and drops how it was phrased:
-
-    * word order, articles and prepositions ("MIRA lifts the cup." and "The
-      cup, MIRA raises." share the words `("cup", "up")`);
-    * the synonym verb, when it belongs to a curated direction or
-      reversible-state group ("lift"/"raise" -> "up", "lower" -> "down");
-    * a possessive on a named actor ("MIRA's hands tremble." names MIRA).
-
-    Returns `(actor, words)`, or "" when the sentence has no verb-like word
-    or nothing besides its actor. `actor` is the named actor, or
-    `_ACTION_UNKNOWN_ACTOR` for a sentence the model wrote with a pronoun;
-    `words` is the sorted multiset of everything else that identifies the
-    beat. Every other verb keeps its own stem, so an uncurated opposite
-    ("gathers"/"scatters") still tells two beats apart.
-    """
-    spoken = _QUOTED_SPAN_RE.sub(" ", str(sentence or ""))
-    if (_ACTION_SUBJECT_PRONOUN_RE.match(spoken)
-            or _ACTION_POSSESSIVE_PRONOUN_RE.match(spoken)):
-        actor = _ACTION_UNKNOWN_ACTOR
-    else:
-        actor = _action_named_actor(spoken)
-        if not actor:
-            # A reordered restatement can put its pronoun after the object
-            # ("The cup, she raises."), where a sentence-opening check misses
-            # it. With no name in the sentence the actor stays unresolved, so
-            # the beat keeps the any-actor comparison and is staged once.
-            padded = " %s " % spoken.casefold()
-            if any(" %s " % word in padded for word in _ACTION_KEY_PRONOUNS):
-                actor = _ACTION_UNKNOWN_ACTOR
-    actor_words = set()
-    if actor and actor != _ACTION_UNKNOWN_ACTOR:
-        actor_words = {part.casefold() for part in actor.split()}
-    words = []
-    verbs = 0
-    for token in re.findall(r"[A-Za-z0-9'\u2019\-]+", spoken):
-        word = token.strip("'\u2019-")
-        if not word:
-            continue
-        if word.islower() and _ACTION_VERB_LIKE_RE.fullmatch(word):
-            verbs += 1
-            words.append(_action_verb_polarity(word) or _action_verb_stem(word))
-            continue
-        if word.casefold() in _ACTION_KEY_PRONOUNS:
-            continue
-        keyed = _action_key_word(word)
-        if keyed in actor_words or keyed in _ORDER_STOPWORDS:
-            continue
-        words.append(keyed)
-    if not verbs or not words:
-        return ""
-    return (actor, " ".join(sorted(words)))
-
-
-class _ActionLedger(object):
-    """Which action beats a run has already staged.
-
-    One ledger spans the pages of a section and the fallback shots added
-    after them. It keeps the comparisons apart instead of packing prefixed
-    keys into one set:
-
-    * `sentences` - exact quote-free sentence keys (`_action_sentence_key`),
-      so the same wording is staged once;
-    * `paraphrases` - beat words (`_action_paraphrase_key`) mapped to the
-      actors seen staging them, so a restatement is recognised without
-      letting two named characters' beats merge. A beat written with a
-      pronoun records the actor known when it was staged, or
-      `_ACTION_UNKNOWN_ACTOR` when none was known;
-    * `subject` - the last named actor, so a later "She raises the cup." can
-      be resolved to the actor it refers to.
-    """
-
-    __slots__ = ("sentences", "paraphrases", "subject")
-
-    def __init__(self):
-        self.sentences = set()
-        self.paraphrases = {}
-        self.subject = ""
-
-    def stages(self, key, paraphrase=""):
-        """Record the keys of one kept action sentence."""
-        if key:
-            self.sentences.add(key)
-        if paraphrase:
-            actor, words = paraphrase
-            self.paraphrases.setdefault(words, set()).add(actor)
-
-    def repeats_paraphrase(self, paraphrase):
-        """True when a staged beat has the same words and the same actor.
-
-        `_ACTION_UNKNOWN_ACTOR` means the pronoun beat was staged with no
-        actor known, so it matches any actor's identical beat. Once an actor
-        was known, the entry carries that name and only that character's
-        beat matches it; two named actors never match each other, so no
-        character's beat is hidden by another's.
-        """
-        if not paraphrase:
-            return False
-        actor, words = paraphrase
-        actors = self.paraphrases.get(words)
-        if not actors:
-            return False
-        return (actor in actors
-                or _ACTION_UNKNOWN_ACTOR in actors
-                or actor == _ACTION_UNKNOWN_ACTOR)
-
-    def remembers(self, subject):
-        """Make `subject` the actor a pronoun in a later sentence refers to."""
-        if subject:
-            self.subject = _bare_action_subject(subject)
-
-
-def _unstaged_action(text, staged):
-    """`text` without the action sentences `staged` already holds.
-
-    Every sentence this call keeps is added to `staged`, so one ledger can span
-    the pages of a section and the fallback shots added after them. When the
-    removed sentence named the actor ("MIRA lifts the cup."), that name is
-    carried into a following sentence that opens with "She", "He", "They",
-    "It", "Her", "His", "Their" or "Its", so the trimmed action still reads as
-    a standalone shot description.
-    A sentence that restates a staged beat with a different verb ("MIRA
-    raises the cup." for "MIRA lifts the cup.") is matched by its paraphrase
-    key, so a synonym does not stage the same business twice. The ledger also
-    remembers the last named actor, so a later "She raises the cup." is
-    compared as the beat that actor already staged.
-    Returns an empty string when the whole action was already staged.
-    """
-    sentences = _action_sentences(text)
-    if not sentences:
-        return str(text or "").strip()
-    kept = []
-    carried = ""
-    for original in sentences:
-        sentence = original
-        key = _action_sentence_key(sentence)
-        if key and key not in staged.sentences and carried:
-            sentence = _carry_action_subject(sentence, carried)
-            key = _action_sentence_key(sentence)
-        # A pronoun can also point at a name an earlier shot staged. That
-        # name decides only whether this sentence repeats a beat: it is never
-        # written into this shot's text, so an untouched action keeps its own
-        # wording.
-        compared = sentence
-        if staged.subject:
-            compared = _carry_action_subject(compared, staged.subject)
-        paraphrase = _action_paraphrase_key(sentence) if key else ""
-        # A pronoun resolved to the actor the ledger remembers is compared
-        # as that actor's beat, so it cannot wildcard onto someone else.
-        offered = _action_paraphrase_key(compared) if key else ""
-        # A pronoun that is not the sentence's first word is only known from
-        # the ledger's remembered actor, so resolve it for the comparison the
-        # same way a sentence-opening pronoun is resolved: it can match that
-        # actor's beat, never a different named actor's.
-        if (offered and offered[0] == _ACTION_UNKNOWN_ACTOR
-                and staged.subject):
-            offered = (staged.subject, offered[1])
-        if (not key or key in staged.sentences
-                or staged.repeats_paraphrase(offered)):
-            subject = _action_subject(original)
-            if subject and _usable_action_subject(subject):
-                carried = subject
-                staged.remembers(subject)
-            continue
-        # A pronoun beat records the actor the ledger knew when it was
-        # staged, so only that character's named beat can match it later.
-        # With no actor known it stays unresolved and matches any actor's
-        # identical words.
-        if (paraphrase and paraphrase[0] == _ACTION_UNKNOWN_ACTOR
-                and staged.subject):
-            paraphrase = (staged.subject, paraphrase[1])
-        staged.stages(key, paraphrase)
-        subject = _action_subject(original)
-        if subject and _usable_action_subject(subject):
-            staged.remembers(subject)
-        kept.append(sentence)
-        # A kept sentence states its own subject, so a later pronoun refers to
-        # something already present in this shot.
-        carried = ""
-    return " ".join(kept).strip()
-
-
-def _drop_repeated_shot_actions(shots, staged=None):
-    """Keep each action sentence in a single shot; drop a shot left with none.
-
-    The shot's own action field is trimmed in place, so the shot rows, the shot
-    prompts and the storyboards all read the same settled action. Returns the
-    kept shots and the shots dropped because an earlier shot already staged
-    their action.
-    """
-    staged = _ActionLedger() if staged is None else staged
-    kept, dropped = [], []
-    for shot in shots:
-        field = "action" if "action" in shot else "desc"
-        text = str(shot.get(field) or "").strip()
-        if not text:
-            dropped.append(shot)
-            continue
-        remaining = _unstaged_action(text, staged)
-        if not remaining:
-            dropped.append(shot)
-            continue
-        if remaining != text:
-            shot[field] = remaining
-        kept.append(shot)
-    return kept, dropped
-
-
-def _content_words(text):
-    """The distinctive words of one action or source block, case-folded."""
-    words = re.findall(r"[a-z][a-z'\u2019\-]+", str(text or "").casefold())
-    return {word for word in words if len(word) >= 3 and word not in _ORDER_STOPWORDS}
-
-
-def _shot_anchor_positions(shot, source_page, block_types=("ACTION", "DIALOGUE")):
-    """Page blocks a shot's own action visibly stages, in page order.
-
-    Models often attribute a shot to the wrong `source_blocks` entry (an earlier
-    block kept for context, or a neighbour's ID). The action text is the stronger
-    evidence: an exact source phrase, or three shared distinctive words, binds
-    the shot to that block.
-    """
-    action = shot.get("action") or shot.get("desc") or ""
-    shared_words = _content_words(action)
-    matched = []
-    for position, block in enumerate(source_page):
-        if block.get("type") not in block_types:
-            continue
-        block_text = block.get("text") or ""
-        block_words = _content_words(block_text)
-        if not block_words:
-            continue
-        source_words = " ".join(re.findall(r"[a-z0-9']+", block_text.casefold()))
-        action_words = " ".join(re.findall(r"[a-z0-9']+", action.casefold()))
-        if ((source_words and " %s " % source_words in " %s " % action_words)
-                or len(shared_words & block_words) >= 3
-                or _quotes_line_exactly(action, block_text)):
-            matched.append(position)
-    return matched
-
-
-_QUOTE_ATTRIBUTION_END_RE = re.compile(
-    r"(?is)(?:^|(?:,?\s*(?:and|then)\s+)|,\s*)"
-    r"(?:[A-Z][A-Za-z0-9.'\-]*\s+){0,3}"
-    r"(?:says|saying)(?:\s+in\s+[^:\"]{1,40})?\s*:\s*$"
-)
-
-
-def _drop_quoted_line_clause(sentence, line):
-    """Remove one quoted line and its speaker cue, keeping the shot's action.
-
-    `_drop_spoken_line` removes the whole sentence a line sits in. Here that
-    would also erase an action the early shot does own when the model wrote
-    both in one sentence, so this removes just the matching quote and a
-    preceding `SPEAKER says:` cue.
-    """
-    spans = [match for match in _QUOTED_SPAN_RE.finditer(sentence)
-             if _quotes_line_exactly(match.group(0), line)]
-    for match in reversed(spans):
-        before = sentence[:match.start()]
-        after = sentence[match.end():]
-        before = _QUOTE_ATTRIBUTION_END_RE.sub("", before)
-        before = re.sub(r"(?is)\s+(?:and|then)\s*$", "", before)
-        before = before.rstrip(" ,;:-")
-        after = after.lstrip(" ,;:-")
-        sentence = _collapse(before + " " + after)
-        if sentence and sentence[-1] not in ".!?":
-            sentence += "."
-    return sentence
-
-
-def _contains_source_phrase(text, source):
-    """True when `text` contains the whole source phrase, punctuation aside."""
-    source_words = " ".join(
-        re.findall(r"[a-z0-9']+", str(source or "").casefold())
-    )
-    text_words = " ".join(
-        re.findall(r"[a-z0-9']+", str(text or "").casefold())
-    )
-    return bool(source_words) and " %s " % source_words in " %s " % text_words
-
-
-def _quotes_line_exactly(text, line):
-    """True when `line` is one whole quoted span in `text`."""
-    return _quotes_line(text, line)
-
-
-def _drop_anticipated_shot_content(shot, source_page):
-    """Remove dialogue and action a shot takes from blocks beyond its claim.
-
-    A breakdown model occasionally quotes a later line in an early shot, or
-    restates a later action paragraph, because it read the whole page instead
-    of the blocks it claimed. The shot's `_content_ids` (or `_block_ids`) are
-    the range it says it covers. A quoted DIALOGUE block after that range is
-    future dialogue: left in the early shot it would be delivered early and
-    counted as coverage, so the shot that should say it would lose the line.
-    A line is future dialogue only when it is a whole quoted span equal to the
-    line and the claimed range does not already contain that line; a repeat
-    authorized by the shot's own range is kept. It is never a word that happens
-    to occur in the shot's prose. When the
-    shot already stages an action inside its claimed range, a sentence that
-    contains a whole later ACTION block's source phrase is future business for
-    the same reason; three shared words are not enough. A sentence that also
-    contains a claimed block's phrase is kept, and a shot whose whole action
-    anchors only outside its claim is a misattributed claim, not an early shot:
-    its text stays and the ordering pass places it by that action.
-    """
-    field = "action" if "action" in shot else "desc"
-    action = str(shot.get(field) or "").strip()
-    claimed = [int(block_id) for block_id in
-               (shot.get("_content_ids") or shot.get("_block_ids") or [])]
-    if not action or not claimed:
-        return
-    last_claimed = max(claimed)
-    claimed_line_keys = {
-        _action_sentence_key(block.get("text") or "")
-        for block_id, block in enumerate(source_page, 1)
-        if block_id <= last_claimed and block.get("type") == "DIALOGUE"
-    }
-    future_lines = [
-        block.get("text") or ""
-        for block_id, block in enumerate(source_page, 1)
-        if (block_id > last_claimed and block.get("type") == "DIALOGUE"
-            and _action_sentence_key(block.get("text") or "")
-            not in claimed_line_keys)
-    ]
-    claimed_actions = [
-        block.get("text") or ""
-        for block_id, block in enumerate(source_page, 1)
-        if block_id <= last_claimed and block.get("type") == "ACTION"
-    ]
-    later_actions = [
-        block.get("text") or ""
-        for block_id, block in enumerate(source_page, 1)
-        if block_id > last_claimed and block.get("type") == "ACTION"
-    ]
-    whole_anchors = _shot_anchor_positions(shot, source_page, ("ACTION",))
-    first_anchor = min(whole_anchors) + 1 if whole_anchors else None
-    trim_actions = first_anchor is not None and first_anchor <= last_claimed
-    kept = []
-    for sentence in _action_sentences(action):
-        quoted = [
-            line for line in future_lines
-            if line and _quotes_line_exactly(sentence, line)
-        ]
-        if quoted:
-            for line in quoted:
-                sentence = _drop_quoted_line_clause(sentence, line)
-            if not sentence:
-                continue
-        if trim_actions:
-            later = any(
-                _contains_source_phrase(sentence, text) for text in later_actions
-            )
-            owned = any(
-                _contains_source_phrase(sentence, text) for text in claimed_actions
-            )
-            if later and not owned:
-                continue
-        kept.append(sentence)
-    trimmed = _collapse(" ".join(kept)).strip()
-    if trimmed != action:
-        shot[field] = trimmed
-
-
-def _shot_anchor_position(shot, source_page):
-    """The LAST block a shot's action stages, where its new business sits."""
-    matched = _shot_anchor_positions(shot, source_page)
-    return matched[-1] if matched else None
-
-
-def _staged_block_ids(shot, source_page):
-    """Source blocks this shot actually stages, trusting text over a bad claim.
-
-    When a shot's action anchors textually to one of the blocks it claims, its
-    other claimed blocks are staged in the same shot: the action is often a
-    joined paraphrase ("MIRA lifts the cup and sits down.") that cannot anchor
-    the second block's own words. A claim matching no anchored block is still a
-    misattribution and covers nothing.
-    """
-    if not str(shot.get("action") or shot.get("desc") or "").strip():
-        # A shot with no action left stages nothing, so its claims cannot hide
-        # the blocks it would otherwise have covered.
-        return set()
-    matched = _shot_anchor_positions(shot, source_page)
-    if matched:
-        anchored = {position + 1 for position in matched}
-        claimed = set(shot.get("_block_ids") or [])
-        if anchored & claimed:
-            return anchored | claimed
-        return anchored
-    return set(shot.get("_block_ids") or [])
-
-
-def _claimed_position(shot, fallback_index):
-    """The first block a shot claims, used when its text cannot anchor it."""
-    claimed = [int(block_id) - 1 for block_id in shot.get("_content_ids") or []]
-    return min(claimed) if claimed else fallback_index
-
-
-def _order_page_shots(page_shots, source_page):
-    """Put one page's shots back into screenplay order.
-
-    The model writes one object per shot in screenplay order and numbers them;
-    its `source_blocks` attribution is the part that goes wrong. Order follows,
-    in turn: where each action's own text anchors in the page, the shot numbers
-    when every shot carries one, and only then the claimed block IDs.
-    """
-    if not page_shots:
-        return []
-    anchors = [_shot_anchor_position(shot, source_page) for shot in page_shots]
-    if all(anchor is not None for anchor in anchors):
-        keys = [(anchor, index) for index, anchor in enumerate(anchors)]
-    else:
-        ordinals = [shot.get("_ordinal") for shot in page_shots]
-        valid = [number for number in ordinals if isinstance(number, int) and number > 0]
-        if len(valid) == len(page_shots) and len(set(valid)) == len(valid):
-            keys = [(number, index) for index, number in enumerate(ordinals)]
-        else:
-            keys = [(_claimed_position(shot, index), index)
-                    for index, shot in enumerate(page_shots)]
-    return [shot for _, shot in sorted(zip(keys, page_shots), key=lambda pair: pair[0])]
-
-
-def _resolve_shot_coverage(page_shots, source_page, staged_actions=None, dropped=None):
+def _resolve_shot_coverage(page_shots, source_page):
     """Give every ACTION and DIALOGUE block exactly one shot, and drop repeated prose.
 
-    * A line or action sentence a shot takes from a block after its claimed range is
-      removed before ordering, so an early shot cannot deliver a later line or stage
-      a later beat before its own block.
     * A spoken line stays in the FIRST shot whose action already quotes it; later shots
       that quote the same line lose that clause, so the line is delivered exactly once.
     * A line no shot quotes is appended verbatim to the LAST shot that claims its block,
       so overlapping `source_blocks` can never make two shots say the same line.
-    * An action sentence stays in the FIRST shot that stages it: later shots lose that
-      sentence, and a shot left with nothing new is dropped, so an action beat is staged
-      once instead of twice. `staged_actions` carries that ledger across the pages of a
-      section; `dropped`, when given, collects the shots this pass removed.
+    * A shot whose remaining action repeats an earlier shot's action is dropped, so an
+      action block is staged once instead of twice.
 
     Returns the kept shots in source order and the set of covered source-block IDs.
     """
-    # Do this before ordering: a quoted later line is an anchor in
-    # `_shot_anchor_positions`, and it must not drag the early shot down the
-    # page or let that shot claim the later block's delivery.
-    for shot in page_shots:
-        _drop_anticipated_shot_content(shot, source_page)
-    ordered = _order_page_shots(page_shots, source_page)
+    ordered = [shot for _, shot in sorted(
+        enumerate(page_shots), key=lambda pair: (min(pair[1]["_content_ids"] or [0]), pair[0]))]
 
     covered = set()
     for block_id, block in enumerate(source_page, 1):
         if block["type"] != "DIALOGUE":
             continue
-        quoters = [
-            shot for shot in ordered
-            if _quotes_line_exactly(shot.get("action"), block["text"])
-        ]
+        quoters = [shot for shot in ordered if _quotes_line(shot.get("action"), block["text"])]
         if quoters:
             covered.add(block_id)
             for duplicate in quoters[1:]:
@@ -3442,15 +2520,15 @@ def _resolve_shot_coverage(page_shots, source_page, staged_actions=None, dropped
                 claimants[-1]["action"] = f'{claimants[-1]["action"]} {clause}'.strip()
             covered.add(block_id)
 
-    kept, removed = _drop_repeated_shot_actions(ordered, staged_actions)
-    for shot in kept + removed:
-        # A shot with readable action text says which beat it stages; its claimed
-        # IDs only decide coverage when the action is a paraphrase the page text
-        # cannot anchor. Without this a neighbour's claimed ID both hides the
-        # soundtrack beat and leaves the claimed one to be added again.
-        covered.update(_staged_block_ids(shot, source_page))
-    if dropped is not None:
-        dropped.extend(removed)
+    kept, seen = [], set()
+    for shot in ordered:
+        key = _collapse(shot.get("action")).casefold()
+        if not key or key in seen:
+            covered.update(shot["_block_ids"])
+            continue
+        seen.add(key)
+        kept.append(shot)
+        covered.update(shot["_block_ids"])
     return kept, covered
 
 
@@ -3476,77 +2554,23 @@ def _continuity_clause(shot, max_words=28):
     return _short_desc(text, max_words)
 
 
-def _spatial_clause(shot, max_words=90):
-    """Where every subject and prop is at the shot's first and last frame.
-
-    The breakdown records both arrangements for every shot (``start_state`` and
-    ``end_state``), and the shot line states them so H3 animates from one to the
-    other instead of inventing a new staging. A shot written before those fields
-    existed contributes nothing.
-    """
-    def state(key):
-        return _short_desc(_collapse(shot.get(key) or ""), max_words).strip(" .;,")
-
-    start, end = state("start_state"), state("end_state")
-    if not start and not end:
-        return ""
-    parts = []
-    if start:
-        parts.append("at the first frame %s" % _lower_first(start))
-    if end:
-        parts.append("by the last frame %s" % _lower_first(end))
-    return "Spatial continuity: %s." % "; ".join(parts)
-
-
-def _camera_with_position(camera, camera_position):
-    """Join a separate set position to the camera phrase without duplicating a legacy one.
-
-    The breakdown now writes the physical set position in its own field. A shot
-    written before that field existed keeps its camera exactly as written; when
-    the field is present, the position is appended once. A camera that already
-    contains the same position (a legacy breakdown or a model that repeated it)
-    is left alone.
-    """
-    camera = str(camera or "").strip()
-    position = _collapse(camera_position).strip(" .,;:")
-    if not position or not camera or position.casefold() in {
-        "n/a", "na", "none", "null", "unknown", "-", "empty",
-    }:
-        return camera
-    if position.casefold() in camera.casefold():
-        return camera
-    return "%s, %s" % (camera.rstrip(" .,;:"), position.lstrip(" ,;"))
-
-
-def _shot_prompt_line(number, camera, action, continuity="", heading="", spatial="", camera_position=""):
-    """'[Shot N] <scene heading> <camera phrase> as <action>' — one shot-list line in H3 phrasing.
-
-    The scene heading comes first so every shot line names the location and time of day it plays in
-    before the action; a shot with no heading keeps the bare camera and action. The camera phrase
-    takes the breakdown's separate ``camera_position`` when it has one; a legacy shot without the
-    field keeps the camera exactly as written.
-    """
-    head = _collapse(heading).strip(" .")
-    prefix = f"[Shot {number}] " + (f"{head.upper()}. " if head else "")
+def _shot_prompt_line(number, camera, action, continuity=""):
+    """'[Shot N] <camera phrase> as <action>' — one shot-list line in MiniMax-H3 phrasing."""
     body = _lower_first(_collapse(action).strip(" ."))
     cam = _collapse(camera).strip(" .")
-    cam = _camera_with_position(cam, camera_position)
     if not cam:
-        line = f"{prefix}{body}."
+        line = f"[Shot {number}] {body}."
     else:
         cam = _lower_first(cam)
         if re.match(r"^(?:the\s+camera|the\s+shot|camera)\b", cam):
             lead = cam[0].upper() + cam[1:]
-            line = f"{prefix}{lead}. {body[0].upper() + body[1:]}." if body else f"{prefix}{lead}."
+            line = f"[Shot {number}] {lead}. {body[0].upper() + body[1:]}." if body else f"[Shot {number}] {lead}."
         else:
             lead = cam if re.match(r"^(?:a|an|the)\b", cam) else f"{'an' if cam[0].lower() in 'aeiou' else 'a'} {cam}"
-            line = f"{prefix}{lead} as {body}." if body else f"{prefix}{lead}."
+            line = f"[Shot {number}] {lead} as {body}." if body else f"[Shot {number}] {lead}."
     keep = _collapse(continuity).strip(" .;,")
     if keep:
         line += f" Continuity holds: {_lower_first(keep)}."
-    place = _collapse(spatial).strip(" .;,")
-    if place:
-        line += f" {place}."
     return line
 
 
@@ -4104,14 +3128,46 @@ def _assemble_reference_prompt(sections, registry, allowed_kinds, trigger_words=
 # definitions, so identical camera text renders nearly identical frames. The breakdown model
 # writes each `camera` field on its own, so nothing stops it from repeating a setup;
 # _vary_camera() is the deterministic backstop that runs before the shot list is assembled.
-#: The size ladder and its parser live in film_auteur_camera, the one table the
-#: plan, the writer and the client read; _camera_fits_action below is the
-#: writer's own rule for when a size may move.
-#: After this many shots that never changed their angle, the next shot crosses to the other side
-#: of the action line. A scene that only steps its size keeps reading from one axis, which is what
-#: lets a keyframe fall back on the location picture's composition; a reverse angle gives the
-#: prompt a vantage of its own every few shots.
-_CAMERA_SIDE_SHOTS = 3
+_CAMERA_SIZES = ("extreme wide", "wide", "full", "medium wide", "medium",
+                 "medium close", "close", "extreme close")
+_CAMERA_SIZE_PATTERNS = (
+    ("extreme wide", r"extreme[\s-]+wide(?:[\s-]+shot)?|\bE\.?W\.?S\.?\b|aerial\s+(?:shot|view)"),
+    ("extreme close", r"extreme[\s-]+close(?:[\s-]*up)?|\bE\.?C\.?U\.?\b|macro\s+shot"),
+    ("medium close", r"medium[\s-]+close(?:[\s-]*up)?|\bM\.?C\.?U\.?\b"),
+    ("medium wide", r"medium[\s-]+wide(?:[\s-]+shot)?"),
+    ("close", r"close(?:[\s-]*up)?|\bC\.?U\.?\b|tight\s+(?:shot|framing|on)\b|insert\s+shot|detail\s+shot"),
+    ("full", r"full[\s-]+(?:body\s+)?shot|cowboy\s+shot"),
+    ("wide", r"(?:wide|long|establishing)[\s-]+(?:angle\s+)?shot|\bwide\b"),
+    ("medium", r"medium[\s-]+(?:shot|two[\s-]?shot)|\bmid[\s-]+shot\b|\bmedium\b"),
+)
+_CAMERA_ANGLE_PATTERNS = (
+    ("low angle", r"low[\s-]+angle|worm'?s[\s-]*eye|from\s+below|looking\s+up\b"),
+    ("high angle", r"high[\s-]+angle|top[\s-]+down|overhead|from\s+above|looking\s+down\b"),
+    ("over-the-shoulder", r"over[\s-]+the[\s-]+shoulder|\bO\.?T\.?S\.?\b"),
+    ("dutch angle", r"dutch[\s-]+(?:angle|tilt)|canted\s+(?:framing|angle|horizon)"),
+    ("eye-level", r"eye[\s-]*level|at\s+eye\s+height|straight[\s-]+on|dead[\s-]+on"),
+)
+_CAMERA_SIZE_TEXT = {
+    "extreme wide": "extreme wide shot", "wide": "wide shot", "full": "full shot",
+    "medium wide": "medium wide shot", "medium": "medium shot",
+    "medium close": "medium close-up", "close": "close-up", "extreme close": "extreme close-up",
+}
+# Inline wording replaces an existing phrase; the tail wording is appended to a camera line
+# that never named an angle, so both read as normal camera language.
+_CAMERA_ANGLE_TEXT = {"eye-level": "eye-level", "low angle": "low-angle", "high angle": "high-angle",
+                      "over-the-shoulder": "over-the-shoulder", "dutch angle": "Dutch-angle"}
+_CAMERA_ANGLE_TAIL = {"eye-level": "at eye level", "low angle": "from a low angle",
+                      "high angle": "from a high angle", "over-the-shoulder": "over-the-shoulder",
+                      "dutch angle": "at a Dutch angle"}
+# Neutral reframes only: they change the angle without crossing to the other side of the
+# action line, so screen direction never mirrors across the cut.
+_CAMERA_ANGLE_ALTERNATES = {
+    "eye-level": ("low angle", "high angle", "over-the-shoulder"),
+    "low angle": ("eye-level", "high angle", "over-the-shoulder"),
+    "high angle": ("eye-level", "low angle", "over-the-shoulder"),
+    "over-the-shoulder": ("low angle", "eye-level", "high angle"),
+    "dutch angle": ("eye-level", "low angle", "high angle"),
+}
 _CAMERA_TIGHT_WORDS = re.compile(
     r"\b(?:hands?|fingers?|thumbs?|eyes?|eyelids?|face|lips?|mouth|jaw|tears?|smiles?|frowns?|"
     r"knuckles?|grip|ring|coin|needle|blade|screen|photograph|photo|letter|key|bullets?|blood|"
@@ -4120,6 +3176,24 @@ _CAMERA_WIDE_WORDS = re.compile(
     r"\b(?:rooms?|halls?|hallways?|corridors?|streets?|alleys?|fields?|valleys?|desert|cities|city|"
     r"skyline|sky|crowds?|army|forest|hills?|ocean|sea|river|horizon|landscape|warehouse|rooftop|"
     r"buildings?|arena|stadium|stage|walkway|platform|bridges?|squares?|marketplace)\b")
+
+
+def _camera_size(camera):
+    """(canonical shot size, match) for a camera phrase; medium when it names no size."""
+    for name, pattern in _CAMERA_SIZE_PATTERNS:
+        found = re.search(pattern, camera, re.IGNORECASE)
+        if found:
+            return name, found
+    return "medium", None
+
+
+def _camera_angle(camera):
+    """(canonical camera angle, match) for a camera phrase; eye-level when none is named."""
+    for name, pattern in _CAMERA_ANGLE_PATTERNS:
+        found = re.search(pattern, camera, re.IGNORECASE)
+        if found:
+            return name, found
+    return "eye-level", None
 
 
 def _camera_fits_action(shot, size):
@@ -4135,11 +3209,42 @@ def _camera_fits_action(shot, size):
     return True
 
 
+def _camera_step(size, direction):
+    """Next rung on the size ladder, reversing direction at either end."""
+    index = _CAMERA_SIZES.index(size) + direction
+    if 0 <= index < len(_CAMERA_SIZES):
+        return _CAMERA_SIZES[index], direction
+    return _CAMERA_SIZES[_CAMERA_SIZES.index(size) - direction], -direction
+
+
+def _match_case(replacement, original):
+    return replacement[:1].upper() + replacement[1:] if original[:1].isupper() else replacement
+
+
 def _reframe_camera(camera, size_match, angle_match, new_size, new_angle):
     """Rewrite only the size and/or angle wording; motion, amplitude and speed stay intact."""
-    return reframe_camera(
-        camera, size_match, angle_match, new_size, new_angle, _CAMERA_SIZE_TEXT,
-    )
+    text = camera.strip()
+    edits, tails = [], []
+    if new_size:
+        if size_match is not None:
+            edits.append((size_match.span(), _match_case(_CAMERA_SIZE_TEXT[new_size], size_match.group())))
+        else:
+            tails.append(_CAMERA_SIZE_TEXT[new_size])
+    if new_angle:
+        if angle_match is not None:
+            edits.append((angle_match.span(), _match_case(_CAMERA_ANGLE_TEXT[new_angle], angle_match.group())))
+        else:
+            tails.append(_CAMERA_ANGLE_TAIL[new_angle])
+    if not edits and not tails:
+        return camera
+    for (start, end), replacement in sorted(edits, key=lambda edit: edit[0][0], reverse=True):
+        text = text[:start] + replacement + text[end:]
+    body = text.rstrip(" .,;:")
+    if not body:
+        return camera
+    if tails:
+        body = f"{body}, {', '.join(tails)}"
+    return body + "."
 
 
 def _vary_camera(shots, warnings=None):
@@ -4147,60 +3252,35 @@ def _vary_camera(shots, warnings=None):
 
     A cut that keeps the framing and the angle unchanged reads as a jump cut. When two
     neighbours agree on both, one of them moves: the angle when the action fixes the size,
-    otherwise one rung on the size ladder. On top of that, a run of shots that never changes
-    its angle crosses to the other side of the action line every _CAMERA_SIDE_SHOTS shots,
-    so the prompt carries a real reverse angle instead of the same axis at a new size. The
-    rewrite happens in place so the shot list, the story beats and the logs all describe the
-    same framing. Returns the same shot list.
+    otherwise one rung on the size ladder. The rewrite happens in place so the shot list, the
+    story beats and the logs all describe the same framing. Returns the same shot list.
     """
     previous, previous_number, direction = None, None, 1
-    same_angle_run = 0
     for shot in shots:
         camera = _collapse(shot.get("camera") or "")
         if not camera:                      # no camera text: nothing to preserve or repeat
             previous, previous_number = None, None
-            same_angle_run = 0
             continue
         size, size_match = _camera_size(camera)
         angle, angle_match = _camera_angle(camera)
-        new_size = new_angle = None
-        crossed = False
-        if previous is not None:
-            same_angle_run = same_angle_run + 1 if angle == previous[1] else 0
-            if same_angle_run >= _CAMERA_SIDE_SHOTS:
-                # The size may already have moved, but the camera never left this
-                # side of the action line: this is the shot that crosses over.
-                new_angle = (
-                    "reverse angle" if angle != "reverse angle"
-                    else _CAMERA_ANGLE_ALTERNATES["reverse angle"][0]
-                )
-                crossed = True
-            elif (size, angle) == previous:
-                stepped, next_direction = _camera_step(size, direction)
-                if _camera_fits_action(shot, stepped):
-                    new_size, direction = stepped, next_direction
-                else:
-                    new_angle = _CAMERA_ANGLE_ALTERNATES[angle][0]
-        if new_size or new_angle:
+        if previous is not None and (size, angle) == previous:
+            stepped, next_direction = _camera_step(size, direction)
+            new_size = new_angle = None
+            if _camera_fits_action(shot, stepped):
+                new_size, direction = stepped, next_direction
+            else:
+                new_angle = _CAMERA_ANGLE_ALTERNATES[angle][0]
             reframed = _reframe_camera(camera, size_match, angle_match, new_size, new_angle)
             shot["camera"] = reframed
             size, size_match = _camera_size(reframed)
             angle, angle_match = _camera_angle(reframed)
-            if new_angle:
-                same_angle_run = 0
             if warnings is not None:
-                if crossed:
-                    warnings.append(
-                        f"shot {shot.get('shot', '?')} held one angle for {_CAMERA_SIDE_SHOTS} "
-                        f"shots; crossed to the other side of the action line ({angle})"
-                    )
-                else:
-                    warnings.append(
-                        f"shot {shot.get('shot', '?')} repeated the framing of shot {previous_number} "
-                        f"({previous[0]}, {previous[1]}); reframed to {size}, {angle}"
-                    )
+                warnings.append(
+                    f"shot {shot.get('shot', '?')} repeated the framing of shot {previous_number} "
+                    f"({previous[0]}, {previous[1]}); reframed to {size}, {angle}")
         previous, previous_number = (size, angle), shot.get("shot")
     return shots
+
 
 def _continuation_camera(previous_camera):
     """Camera text for a shot the breakdown had to synthesize: step away from its neighbour."""
@@ -4211,63 +3291,6 @@ def _continuation_camera(previous_camera):
     angle, _ = _camera_angle(previous_camera)
     stepped, _ = _camera_step(size, 1)
     return f"Static shot, {_CAMERA_SIZE_TEXT[stepped]}, {_CAMERA_ANGLE_TAIL[angle]}."
-
-
-#: Directions that place something inside one camera's frame. They are the one
-#: part of a placement sentence that belongs to the camera rather than the set,
-#: so they cannot survive a cut to a new angle; the set-relative anchors in the
-#: same sentence can.
-_FRAME_DIRECTION_RE = re.compile(
-    r"(?:,\s*)?\b(?:frame|screen|camera)[\s-]*(?:left|right|centre|center)\b"
-    r"(?:\s+(?:side\s+|third\s+)?of\s+(?:the\s+)?frame\b)?"
-    r"|(?:,\s*)?\b(?:left|right)(?:\s+side)?\s+of\s+(?:the\s+)?frame\b"
-    r"|(?:,\s*)?\b(?:in|on)\s+the\s+(?:left|right)\s+(?:third|side)\b"
-    r"(?:\s+of\s+(?:the\s+)?frame\b)?",
-    re.IGNORECASE,
-)
-
-#: Punctuation left behind when a direction comes out of a sentence.
-_LOOSE_PUNCTUATION_RE = re.compile(r"\s*[,;]\s*(?=[,;.])")
-
-
-def _without_frame_directions(text):
-    """One placement sentence with this camera's own directions taken out.
-
-    Everything else -- the set's anchors, the distances, the postures and the
-    object interactions -- is the blocking itself and stays exactly as written.
-    A sentence that carried nothing but a direction has no blocking to keep, so
-    it is returned unchanged instead of being emptied.
-    """
-    original = str(text or "")
-    cleaned = _FRAME_DIRECTION_RE.sub("", original)
-    cleaned = _LOOSE_PUNCTUATION_RE.sub("", cleaned)
-    cleaned = " ".join(cleaned.split())
-    cleaned = re.sub(r"\s+([,;.])", r"\1", cleaned).strip(" ,;")
-    return cleaned if cleaned else original
-
-
-def _settle_blocking(shots):
-    """Keep the blocking world-space when a shot cuts to a new camera angle.
-
-    A shot line states where everyone and everything stands at its first
-    frame. When this shot's camera angle differs from the shot before it, any
-    frame direction in that text described the old camera's view of the
-    arrangement, not the new one: left as written, it re-imposes the previous
-    composition on a setup that is meant to be seen from somewhere else, which
-    is what makes two shots read as a jump cut. Only those directions come
-    out. The set-relative blocking stays exact, so the same people and props
-    keep their places while the new camera sees them from its own side.
-    """
-    previous_angle = None
-    for shot in shots or []:
-        camera = _collapse(shot.get("camera") or "")
-        angle = _camera_angle(camera)[0] if camera else None
-        start = shot.get("start_state")
-        if (start and previous_angle is not None and angle is not None
-                and angle != previous_angle):
-            shot["start_state"] = _without_frame_directions(start)
-        previous_angle = angle
-    return shots
 
 
 def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE,
@@ -4285,10 +3308,6 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
     # Settle the framing before anything reads it, so two neighbouring shots never share
     # both a shot size and an angle (that is what renders as a jump cut).
     _vary_camera(shots, warnings)
-    # Then settle the blocking: a new camera angle sees the same arrangement
-    # from its own side, so the previous frame's directions cannot stay in this
-    # shot's opening text.
-    _settle_blocking(shots)
     assets = registry.ordered()
     asset_keys = {_akey(a) for a in assets}
     rx, lookup = _compile_matcher(assets)
@@ -4300,8 +3319,7 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
                 if isinstance(asset, dict) and _akey(asset) in asset_keys:
                     used.setdefault(_akey(asset), asset)
         found = {}
-        for text in (shot.get("action") or "", shot.get("camera") or "",
-                     shot.get("camera_position") or ""):
+        for text in (shot.get("action") or "", shot.get("camera") or ""):
             _scan_mentions(text, rx, lookup, found)
         for key, asset in found.items():
             used.setdefault(key, asset)
@@ -4331,12 +3349,8 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
         action = _shot_list_action(shot)
         if not action:
             warnings.append(f"shot {number} has no action text; its line carries only the camera")
-        # The heading keeps the location's own name rather than a <Subject N> label: it is the shot's
-        # place and time of day, and the storyboard reads that name to pick the location picture.
         shot_lines.append(_shot_prompt_line(
-            number, L(_collapse(shot.get("camera") or "")), L(action), L(_continuity_clause(shot)),
-            _collapse(shot.get("heading") or ""), L(_spatial_clause(shot)),
-            L(_collapse(shot.get("camera_position") or ""))))
+            number, L(_collapse(shot.get("camera") or "")), L(action), L(_continuity_clause(shot))))
 
     style_text = _collapse(style)
     if palette:
@@ -4419,6 +3433,181 @@ def _build_palette_entry(palette, trigger_words):
               f"objects, or people: " + "; ".join(parts) + ".")
     style = "Live-action, photorealistic studio color-palette reference chart with flat, even, shadowless lighting."
     return _to_t2va_text(style, " ".join([layout, STILL_FRAME_SENTENCE]), STILL_SOUNDSCAPE, "N/A", trigger_words)
+
+
+CHARACTER_SHEET_CONSTRAINT = (
+    "The image holds exactly four panels divided by exactly three vertical bars, "
+    "with each of the four views shown once and nothing after the fourth panel: "
+    "no fifth panel, no repeated view, no duplicate close-up."
+)
+
+CHARACTER_SHEET_ISOLATION = (
+    "In every one of the four panels the subject stands alone and holds "
+    "nothing: no props, objects, tools, weapons, bags, furniture, vehicles or "
+    "animals appear anywhere in the frame, and no set dressing or background "
+    "clutter surrounds them. The frame holds only the subject and the clothing "
+    "they wear, on a plain studio backdrop, with both hands visible and empty."
+)
+
+_LOCATION_STYLE_PERSON_RE = re.compile(
+    r"\b(?:people|person|humans?|men|women|man|woman|characters?|faces?|"
+    r"hands?|fingers?|arms?|bodies|body|clothing|wardrobe|hair|eyes|shoulders?|"
+    r"hand-?held)\b",
+    re.IGNORECASE,
+)
+
+_LOCATION_STYLE_REPLACEMENTS = (
+    (
+        "Raw handheld documentary footage captured on a small consumer camera or phone.",
+        "Raw documentary footage captured on a small consumer camera.",
+    ),
+    (
+        "A single continuous take held at arm's length with visible hand shake, "
+        "imperfect framing, late reframes and hunt-for-focus",
+        "A single locked-off plate with steady framing and deep focus",
+    ),
+    (
+        "Everything is unstaged and unglamorous: real people with unretouched skin, "
+        "sweat, wrinkles and rumpled everyday clothing, and real rooms",
+        "Everything is unstaged and unglamorous: real rooms",
+    ),
+    (
+        "Every shot reads as captured footage of real people in a real place",
+        "Every frame reads as captured footage of a real place",
+    ),
+    (
+        "Cinema-verite and found-footage variants keep the same unstaged handheld capture.",
+        "Cinema-verite and found-footage variants keep the same unstaged documentary capture.",
+    ),
+)
+
+_LOCATION_STYLE_SKIN_RE = re.compile(
+    r"\bskin\b.*\b(?:pores?|blemishes?|sweat|wrinkles?|texture|subsurface|complexion)\b|"
+    r"\b(?:pores?|blemishes?|sweat|wrinkles?|complexion)\b.*\bskin\b",
+    re.IGNORECASE,
+)
+
+def _location_style_block(style_text):
+    """Keep a location plate's look, but drop people/body wording from its style.
+
+    The style is prepended to the location description, so a phrase like "real
+    people" or "held at arm's length" is a positive person cue even when the
+    description explicitly asks for an empty set.  Sentences that describe a
+    subject are removed; the surviving lighting, palette and camera wording is
+    returned unchanged.
+    """
+    text = _collapse(style_text or "")
+    if not text:
+        return ""
+    for old, new in _LOCATION_STYLE_REPLACEMENTS:
+        text = text.replace(old, new)
+    kept = [
+        sentence for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if not _LOCATION_STYLE_PERSON_RE.search(sentence)
+        and not _LOCATION_STYLE_SKIN_RE.search(sentence)
+    ]
+    return _collapse(" ".join(kept))
+
+def strip_prop_sentences(text, names):
+    """Remove every sentence that names a registered prop.
+
+    A location is generated from its own description, never from a prop
+    picture, so a sentence that names a prop would still put that object in
+    the frame. The whole sentence goes, because its other clauses describe the
+    prop as well as name it. Names may be the registry's uppercase names or
+    their display spellings; ordinary lowercase set dressing is never caught.
+    """
+    source = str(text or "")
+    cleaned = [str(name).strip() for name in (names or []) if str(name).strip()]
+    if not source or not cleaned:
+        return source
+    pattern = re.compile(
+        r"\b(?:%s)\b" % "|".join(
+            re.escape(name) for name in sorted(cleaned, key=len, reverse=True)
+        )
+    )
+    if not pattern.search(source):
+        return source
+    # Work one line at a time: the prompt's section headers and paragraph
+    # breaks are structure, and joining every line would flatten them.
+    lines = []
+    for line in source.splitlines():
+        parts = re.split(r"(?<=[.!?])\s+", line)
+        kept = [
+            part.strip() for part in parts
+            if part.strip() and not pattern.search(part)
+        ]
+        lines.append(" ".join(kept))
+    return "\n".join(lines)
+
+GENDER_LIST = [
+    "Male", "Female", "Transgender", "Non-Binary", "Agender", "Genderfluid",
+    "Bigender", "Trigender", "Pangender", "Genderqueer", "Demiboy", "Demigirl",
+    "Neutrois", "Genderflux", "Other/Unknown"
+]
+
+CRAFT_ATTRIBUTE_UNKNOWN = "Other/Unknown"
+
+def _character_craft_spec():
+    """Every Character Craft field as (name, type, widget options), in widget order.
+
+    This one list feeds both the standalone Character Craft node and the character
+    editor folded into the Screenwriter, so the two can never drift apart.
+    """
+    return (
+        ("Name", "STRING", {"multiline": False, "default": ""}),
+        ("Age", "INT", {"default": 24, "min": 0, "max": 10000, "step": 1}),
+        ("Race", RACE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Gender", GENDER_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Role", ROLE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Eye Color", EYECOLOR_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Skin Tone", SKINTONE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Body Type", BODYTYPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Posture", POSTURE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Face Shape", FACESHAPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Hair Style", HAIRSTYLE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Hair Color", HAIRCOLOR_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Wardrobe", WARDROBE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Life Skill", LIFESKILL_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Life Strength", LIFESTRENGTH_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Hobby", HOBBY_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Musical Interest", MUSICALINTEREST_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Bad Habit", BADHABIT_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Faith", FAITH_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Pet", PET_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Personality Type", PERSONALITYTYPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Phobia", PHOBIA_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Occupation", OCCUPATION_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Income", INCOME_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Sexual Orientation", SEXUALORIENTATION_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Marital Status", MARITALSTATUS_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Relation To Protagonist", RELATIONTOPROTAGONIST_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("First Appearance", FIRSTAPPEARANCE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
+        ("Additional Details", "STRING", {"multiline": True, "default": ""}),
+    )
+
+def _character_craft_fields():
+    """The Character Craft fields as plain data for js/screenplay_editor.js.
+
+    Name and Additional Details are left out: the Screenwriter's character row
+    already has a name field and a description field for exactly those, so the
+    crafted block adds only what the description cannot say.
+    """
+    fields = []
+    for name, kind, options in _character_craft_spec():
+        if name in ("Name", "Additional Details"):
+            continue
+        if isinstance(kind, list):
+            fields.append({"name": name, "kind": "select",
+                           "options": list(kind),
+                           "default": options.get("default", "")})
+        elif kind == "INT":
+            fields.append({"name": name, "kind": "int", "options": [],
+                           "default": options.get("default", 0)})
+        else:
+            fields.append({"name": name, "kind": "text", "options": [],
+                           "default": options.get("default", "")})
+    return fields
 
 
 class ScreenplayFormatterNode:
@@ -5360,9 +4549,6 @@ class ScreenplayFormatterNode:
             )
         return entries
 
-    # ------------------------------------------------------------------
-    # LOCATIONS  (Stage 1 profile -> Stage 2 empty-set prompt; no prop picture is attached)
-    # ------------------------------------------------------------------
     @staticmethod
     def _prop_names(registry):
         """Every spelling a location prompt may use for a prop."""
@@ -5373,6 +4559,9 @@ class ScreenplayFormatterNode:
                     names.append(candidate)
         return names
 
+    # ------------------------------------------------------------------
+    # LOCATIONS  (Stage 1 profile -> Stage 2 full-reference prompt; props named in the prompt are the references)
+    # ------------------------------------------------------------------
     def _prop_listing(self, registry, words=25):
         items = registry.ordered({KIND_PROP})
         if not items:
@@ -5501,55 +4690,12 @@ class ScreenplayFormatterNode:
         except (TypeError, ValueError, OverflowError):
             return max(MIN_SHOT_SECONDS, 8)
 
-    def _raw_action_shot_duration(self, shot):
-        """The action pacing before H3's minimum hides small differences."""
-        words = len(str(shot.get("action", "")).split())
-        return round(words / 2.5) + 3
-
-    def _action_shot_duration(self, shot):
-        return self._clamp_duration(self._raw_action_shot_duration(shot))
-
     def _shot_duration(self, shot):
         d = shot.get("duration")
         if d:
             return self._clamp_duration(d)
-        return self._action_shot_duration(shot)
-
-    def _vary_flat_shot_durations(self, shots):
-        """Pace a flat model duration set from each shot's own action text.
-
-        The breakdown prompt asks for a duration proportional to the action,
-        but a model can return the same value for every shot. The writer and
-        both planners then preserve that explicit array, so the whole timeline
-        comes out one length. Keep a varied model result; when every value is
-        equal, replace it with the action pacing already used for shots that
-        carry no duration.
-        """
-        if len(shots) < 2:
-            return
-        written = [
-            max(MIN_H3_SHOT_SECONDS, self._shot_duration(shot))
-            for shot in shots
-        ]
-        if len(set(written)) > 1:
-            return
-        raw = [max(1, self._raw_action_shot_duration(shot)) for shot in shots]
-        paced = [max(MIN_H3_SHOT_SECONDS, duration) for duration in raw]
-        if len(set(paced)) < 2:
-            # H3's minimum hides short beats of different lengths: two words
-            # and five words both clamp to it. Lift the shortest action to the
-            # minimum and keep every difference above it, so a run of short
-            # shots still has pacing.
-            floor = min(raw)
-            base = max(MIN_H3_SHOT_SECONDS, floor)
-            paced = [base + (duration - floor) for duration in raw]
-        if len(set(paced)) < 2:
-            # Every beat is the same length. Alternate around that length
-            # rather than hand the timeline one repeated clip length.
-            base = paced[0]
-            paced = [base + (index % 2) for index in range(len(shots))]
-        for shot, duration in zip(shots, paced):
-            shot["duration"] = duration
+        words = len(str(shot.get("action", "")).split())
+        return self._clamp_duration(round(words / 2.5) + 3)
 
     def _as_name_list(self, value):
         if value is None:
@@ -5560,8 +4706,7 @@ class ScreenplayFormatterNode:
             return [str(v).strip() for v in value if str(v).strip()]
         return []
 
-    @staticmethod
-    def _screenplay_source_blocks(script):
+    def _screenplay_source_blocks(self, script):
         """Group screenplay lines into typed visual/action and dialogue blocks."""
         lines = script.splitlines()
         blocks = []
@@ -5702,10 +4847,6 @@ class ScreenplayFormatterNode:
                   .replace("@@ASPECT@@", aspect).replace("@@MIN@@", str(MIN_H3_SHOT_SECONDS))
                   .replace("@@CHAR_DEFS@@", json.dumps(char_dict)).replace("@@LOC_DEFS@@", json.dumps(loc_dict)))
         shots = []
-        # One action sentence may be staged by one shot only. The ledger spans the
-        # section's pages and the fallback shots added below, so a later page cannot
-        # restate an action an earlier page already shows.
-        staged_actions = _ActionLedger()
         current_location = None
         for page_no, (source_page, formatted_page_lines) in enumerate(pages, 1):
             _check_processing_interrupted()
@@ -5721,10 +4862,7 @@ class ScreenplayFormatterNode:
                        "Do not make camera cuts just because there is a new dialogue line; keep a short exchange together when it plays in one setup. Make every shot differ from the shot before it in shot size or camera angle; never repeat both. "
                        "Use source_blocks to cover each ACTION and DIALOGUE block exactly; scene headings, character cues, parentheticals and transitions are context, not separate required shots. "
                        "Use around 15-30 words and 1-3 formatted lines as soft targets for action beats, never as truncation limits. "
-                       "Do not truncate, omit, or rewrite spoken dialogue. "
-                       "Do not restate an action, gesture or event staged in another shot: "
-                       "each action beat belongs to exactly one shot, and `action` carries "
-                       "only this shot's new business.\n"
+                       "Do not truncate, omit, or rewrite spoken dialogue.\n"
                        f"PAGE SOURCE BLOCKS (local ID, type, source lines, exact text):\n{source_text}")
             response = self._call_ollama_api(request, model, url, timeout=900)
             page_shots = []
@@ -5755,34 +4893,20 @@ class ScreenplayFormatterNode:
                 if not locations and current_location is not None:
                     locations = [current_location]
                 source_content = " ".join(block["text"] for block in content_blocks)
-                try:
-                    ordinal = int(obj.get("shot") or 0)
-                except (TypeError, ValueError, OverflowError):
-                    ordinal = 0
                 page_shots.append({
                     "source_line": min(block["start_line"] for block in content_blocks),
                     "source_text": source_content,
                     "characters": assets("characters", KIND_CHARACTER), "props": assets("props", KIND_PROP),
                     "locations": locations, "camera": str(obj.get("camera", "")).strip(),
-                    "camera_position": str(obj.get("camera_position") or "").strip(),
                     "duration": obj.get("duration_seconds"),
                     "action": str(obj.get("action", "")).strip() or source_content,
                     "continuity": str(obj.get("continuity", "")).strip(), "_from_llm": True,
-                    "start_state": str(obj.get("start_state", "")).strip(),
-                    "end_state": str(obj.get("end_state", "")).strip(),
                     "_block_ids": block_ids,
                     "_content_ids": [block_id for block_id in block_ids
                                      if source_page[block_id - 1]["type"] in {"ACTION", "DIALOGUE"}],
-                    "_ordinal": ordinal,
                 })
 
-            dropped_actions = []
-            page_shots, covered = _resolve_shot_coverage(
-                page_shots, source_page, staged_actions, dropped_actions,
-            )
-            for dropped_shot in dropped_actions:
-                print("  ├─ [Shot Pipeline] Merged a shot whose action was already "
-                      "staged: %s" % _short_desc(dropped_shot.get("action"), 14))
+            page_shots, covered = _resolve_shot_coverage(page_shots, source_page)
 
             # Preserve every action paragraph and dialogue exchange if the model misses a block.
             for block_id, block in enumerate(source_page, 1):
@@ -5793,40 +4917,22 @@ class ScreenplayFormatterNode:
                 if block_id in covered or block["type"] not in {"ACTION", "DIALOGUE"}:
                     continue
                 # A shot already staged this text even though it did not claim the block ID.
-                if any(_quotes_line_exactly(shot.get("action"), block["text"])
-                       for shot in page_shots):
+                if any(_quotes_line(shot.get("action"), block["text"]) for shot in page_shots):
                     continue
                 text = _synthesized_dialogue(block) if block["type"] == "DIALOGUE" else block["text"]
-                # Only the part of the block no shot has staged yet: the model may
-                # have paraphrased it without claiming the block ID, and adding the
-                # whole paragraph again would stage the same action twice.
-                text = _unstaged_action(text, staged_actions)
                 if not text:
-                    covered.add(block_id)
                     continue
-                # Insert the missed block where it belongs in the page, not at
-                # the end: appending it would put an early beat after every
-                # shot the model did write.
-                block_position = block_id - 1
-                insert_at = len(page_shots)
-                for position, existing in enumerate(page_shots):
-                    existing_anchor = _shot_anchor_position(existing, source_page)
-                    if existing_anchor is None:
-                        existing_anchor = _claimed_position(existing, position)
-                    if existing_anchor > block_position:
-                        insert_at = position
-                        break
-                page_shots.insert(insert_at, {
+                page_shots.append({
                     "source_line": block["start_line"], "source_text": block["text"],
                     "characters": [], "props": [], "locations": [current_location] if current_location else [],
-                    "camera": _continuation_camera(page_shots[insert_at - 1].get("camera")
-                                                   if insert_at else ""),
-                    "camera_position": "",
+                    "camera": _continuation_camera(page_shots[-1].get("camera") if page_shots else ""),
                     "duration": MIN_SHOT_SECONDS,
                     "action": text,
                     "continuity": "FIXED: preserve the current scene state. VARIABLE: show this action beat or dialogue exchange.",
                     "_from_llm": False,
                 })
+
+            page_shots.sort(key=lambda shot: shot["source_line"])
             raw_durations = [max(MIN_H3_SHOT_SECONDS, self._shot_duration(shot)) for shot in page_shots]
             target_seconds = max(target_seconds, sum(raw_durations))
             extra = target_seconds - sum(raw_durations)
@@ -5841,15 +4947,6 @@ class ScreenplayFormatterNode:
                 shot["shot"] = len(shots) + 1
                 shot["duration"] = duration + increment
                 shots.append(shot)
-        # Every shot names the scene it plays in, taken from the screenplay heading above its first
-        # block, so its shot line carries the location and time of day.
-        headings = [(block["start_line"], block["text"].upper())
-                    for block in source_blocks if block["type"] == "SCENE_HEADING"]
-        for shot in shots:
-            line = shot.get("source_line")
-            shot["heading"] = next(
-                (text for start, text in reversed(headings) if line is not None and start <= int(line)), "")
-        self._vary_flat_shot_durations(shots)
         return shots
 
     def _shot_brief(self, s, words=60):
@@ -5892,7 +4989,7 @@ class ScreenplayFormatterNode:
 
     def _shots_from_blocks(self, blocks, aspect, registry):
         shots = []
-        state = {"loc": None, "heading": "", "chars": set(), "desc": [], "dialogue": [], "curr_char": ""}
+        state = {"loc": None, "chars": set(), "desc": [], "dialogue": [], "curr_char": ""}
         char_assets = registry.ordered({KIND_CHARACTER})
         prop_assets = registry.ordered({KIND_PROP})
         loc_assets = registry.ordered({KIND_LOCATION})
@@ -5911,9 +5008,8 @@ class ScreenplayFormatterNode:
                 action = f"{desc} {dialogue}".strip()
             shots.append({
                 "shot": len(shots) + 1, "characters": chars, "props": props, "locations": locs,
-                "camera": self._camera_sentence(desc), "camera_position": "",
-                "duration": None, "action": action, "desc": desc, "dialogue": dialogue, "continuity": "",
-                "heading": state["heading"], "_from_llm": False,
+                "camera": self._camera_sentence(desc),
+                "duration": None, "action": action, "desc": desc, "dialogue": dialogue, "continuity": "", "_from_llm": False,
             })
             state["desc"], state["dialogue"], state["chars"] = [], [], set()
 
@@ -5921,7 +5017,6 @@ class ScreenplayFormatterNode:
             if btype == 'SCENE_HEADING':
                 finalize()
                 heading = text.upper()
-                state["heading"] = heading
                 state["loc"] = None
                 for a in loc_assets:
                     if a["key"] in heading or a["name"] in heading:
@@ -5986,9 +5081,8 @@ class ScreenplayFormatterNode:
                 camera = self._camera_sentence("")
             shots.append({
                 "shot": index, "characters": [actor] if actor else [], "props": [], "locations": [],
-                "camera": camera, "camera_position": "", "duration": seconds,
-                "action": action, "desc": desc, "dialogue": dialogue, "continuity": "",
-                "_from_llm": False,
+                "camera": camera, "duration": seconds, "action": action, "desc": desc,
+                "dialogue": dialogue, "continuity": "", "_from_llm": False,
             })
         return shots
 
@@ -6089,17 +5183,7 @@ class ScreenplayFormatterNode:
             duration = float(audio_timeline[-1]["end"])
             print(f"  ├─ [Audio Timeline] Laying {len(audio_timeline)} timeline beat(s) over {duration:.2f}s of audio...")
             shots = self._timeline_shots(audio_timeline, duration, registry)
-            lengths = [int(shot["duration"]) for shot in shots]
-            # With wired audio the clip owns the total: cover every second of it and round the
-            # frame count up onto H3's 17k+5 grid, so the script never ends before the audio does.
-            target_seconds = _audio_length_seconds(duration)
-            if lengths and sum(lengths) < target_seconds:
-                extra = target_seconds - sum(lengths)
-                lengths[-1] += extra
-                shots[-1]["duration"] = lengths[-1]
-                print(f"  ├─ [Audio Timeline] Extended the last shot by {extra}s so the script "
-                      f"covers all {duration:.2f}s of audio on H3's 17k+5 grid "
-                      f"({target_seconds}s total, {_h3_frames(target_seconds)} frames).")
+            lengths = [shot["duration"] for shot in shots]
             if use_llm:
                 print("  ├─ [Audio Timeline] Shot boundaries follow the audio; the LLM writes the beats inside them.")
             print(f"  └─ [Audio Timeline] {len(shots)} shot(s) totalling {sum(lengths)}s for "
@@ -6113,16 +5197,6 @@ class ScreenplayFormatterNode:
             if not shots:
                 print("  ├─ Running rule-based heuristic shot generator...")
                 shots = self._shots_from_blocks(blocks, aspect, registry)
-                # The same one-staging rule the LLM path enforces: a screenplay
-                # paragraph staged once is not staged again by a later shot.
-                shots, repeated = _drop_repeated_shot_actions(shots)
-                if repeated:
-                    print("  ├─ Dropped %d heuristic shot(s) that only repeated an "
-                          "earlier action." % len(repeated))
-            # The LLM breakdown paces its own flat result, but the heuristic
-            # fallback starts every shot at the minimum. Pace either path here,
-            # before the returned lengths are read.
-            self._vary_flat_shot_durations(shots)
             lengths = [max(MIN_H3_SHOT_SECONDS, self._shot_duration(s)) for s in shots]
         if not shots:
             return "", "", []
@@ -6460,12 +5534,6 @@ RACE_LIST = [
     "Human - White/Caucasian", "Kobold", "Lizardfolk", "Minotaur", "Orc", "Satyr", "Tiefling", "Vampire", "Werewolf", "Other/Unknown"
 ]
 
-GENDER_LIST = [
-    "Male", "Female", "Transgender", "Non-Binary", "Agender", "Genderfluid",
-    "Bigender", "Trigender", "Pangender", "Genderqueer", "Demiboy", "Demigirl",
-    "Neutrois", "Genderflux", "Other/Unknown"
-]
-
 ROLE_LIST = [
     "Protagonist", "Protagonist's Helper", "Sidekick", "Guardian", "Mentor",
     "Catalyst", "Impact", "Antagonist", "Antagonist's Helper", "Skeptic",
@@ -6704,74 +5772,6 @@ FIRSTAPPEARANCE_LIST = [
     "Inciting Incident", "Rising Action", "Climax", "Falling Action",
     "Moment of Final Suspense", "Resolution", "Other/Unknown"
 ]
-
-
-# Every Character Craft dropdown starts on "Other/Unknown" so a new character
-# carries no invented attribute; every list above ends with that entry.
-CRAFT_ATTRIBUTE_UNKNOWN = "Other/Unknown"
-
-
-def _character_craft_spec():
-    """Every Character Craft field as (name, type, widget options), in widget order.
-
-    This one list feeds both the standalone Character Craft node and the character
-    editor folded into the Screenwriter, so the two can never drift apart.
-    """
-    return (
-        ("Name", "STRING", {"multiline": False, "default": ""}),
-        ("Age", "INT", {"default": 24, "min": 0, "max": 10000, "step": 1}),
-        ("Race", RACE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Gender", GENDER_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Role", ROLE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Eye Color", EYECOLOR_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Skin Tone", SKINTONE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Body Type", BODYTYPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Posture", POSTURE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Face Shape", FACESHAPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Hair Style", HAIRSTYLE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Hair Color", HAIRCOLOR_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Wardrobe", WARDROBE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Life Skill", LIFESKILL_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Life Strength", LIFESTRENGTH_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Hobby", HOBBY_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Musical Interest", MUSICALINTEREST_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Bad Habit", BADHABIT_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Faith", FAITH_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Pet", PET_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Personality Type", PERSONALITYTYPE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Phobia", PHOBIA_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Occupation", OCCUPATION_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Income", INCOME_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Sexual Orientation", SEXUALORIENTATION_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Marital Status", MARITALSTATUS_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Relation To Protagonist", RELATIONTOPROTAGONIST_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("First Appearance", FIRSTAPPEARANCE_LIST, {"default": CRAFT_ATTRIBUTE_UNKNOWN}),
-        ("Additional Details", "STRING", {"multiline": True, "default": ""}),
-    )
-
-
-def _character_craft_fields():
-    """The Character Craft fields as plain data for js/screenplay_editor.js.
-
-    Name and Additional Details are left out: the Screenwriter's character row
-    already has a name field and a description field for exactly those, so the
-    crafted block adds only what the description cannot say.
-    """
-    fields = []
-    for name, kind, options in _character_craft_spec():
-        if name in ("Name", "Additional Details"):
-            continue
-        if isinstance(kind, list):
-            fields.append({"name": name, "kind": "select",
-                           "options": list(kind),
-                           "default": options.get("default", "")})
-        elif kind == "INT":
-            fields.append({"name": name, "kind": "int", "options": [],
-                           "default": options.get("default", 0)})
-        else:
-            fields.append({"name": name, "kind": "text", "options": [],
-                           "default": options.get("default", "")})
-    return fields
 
 
 class TriXopeCharacterCraft:

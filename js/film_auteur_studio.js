@@ -111,8 +111,30 @@ const audioLaneTop = (project, index = 0) => LANE_TOP
   + videoTrackCount(project) * (LANE_H + TRACK_GAP)
   + Math.max(0, index) * (AUDIO_LANE_H + 8);
 const timelineCanvasHeight = (project) => audioLaneTop(project, audioTrackCount(project) - 1) + AUDIO_LANE_H + 10;
+// A scene renders one clip on its first row; the rows it covers keep their
+// planned lengths but are unrendered, so they never draw or drag on the
+// timeline. Re-plan drops covered_by and brings them back as placeholders.
 const shotsOnVideoTrack = (shots, index) => (shots || [])
+  .filter((shot) => !shot?.covered_by)
   .filter((shot) => Math.max(0, Math.trunc(Number(shot?.video_track) || 0)) === index);
+
+// A scene's covered rows are unrendered placeholders: the scene's one clip
+// lives on its lead. A merge can carry an older per-shot clip on one of those
+// rows, so clear it here; the export must never pick it up as a second clip.
+const SCENE_MEMBER_MEDIA_FIELDS = [
+  "segment", "segment_url", "thumb", "thumb_image", "frame", "hash",
+  "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
+  "base_duration", "source_duration", "upscaled", "dlss5",
+  "conditioning_prompt",
+];
+function clearCoveredSceneMembers(shots) {
+  for (const shot of shots || []) {
+    if (!shot?.covered_by) continue;
+    shot.status = "placeholder";
+    shot.error = null;
+    for (const field of SCENE_MEMBER_MEDIA_FIELDS) delete shot[field];
+  }
+}
 
 // Color FX: exposure is in stops, the rest are -1..1 around neutral, and every
 // control at zero leaves the picture untouched. The export applies the same
@@ -293,12 +315,28 @@ const TABS = [
 const VIEW_PANES = ["references", "storyboards", "shots"];
 const SETTINGS_TABS = new Set(TABS.map((tab) => tab.id));
 
+// The Screenwriter tab's settings. SCREENPLAY_SETTINGS is the Screenplay
+// Settings card's rows, in draw order; WRITE_SETTINGS is every widget the tab
+// owns, so the tab map and the card cannot drift apart.
+const SCREENPLAY_SETTINGS = [
+  "write_auto_capitalize", "script_override_mode",
+  "write_output_format", "write_aspect_ratio", "write_trigger_words",
+  "write_style_preset", "write_custom_style",
+];
+const WRITE_SETTINGS = [
+  ...SCREENPLAY_SETTINGS,
+  "write_raw_script",
+  "write_story_genre", "write_story_structure", "write_story_flow",
+  "write_story_period", "write_story_premise", "write_story_duration",
+  "write_characters_json", "write_props_json", "write_locations_json",
+];
+
 const TAB_OF = {};
 function assignTab(tab, names) {
   for (const name of names.split(/\s+/)) TAB_OF[name] = tab;
 }
 assignTab("models", "video_model image_model_file h3_clip text_clip video_vae_file image_vae_file audio_vae_file weight_dtype distribution_mode manual_unet_device manual_clip_device manual_vae_device model_attention_backend turbo_lora turbo_lora_strength video_loras_json upscale_lora upscale_lora_strength location_lora location_lora_strength image_loras_json");
-assignTab("write", "script_override_mode write_auto_capitalize write_output_format write_aspect_ratio write_trigger_words write_style_preset write_custom_style write_raw_script write_story_genre write_story_structure write_story_flow write_story_period write_story_premise write_story_duration write_characters_json write_props_json write_locations_json");
+assignTab("write", WRITE_SETTINGS.join(" "));
 assignTab("references", "audio_drive");
 assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha fps");
 assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity sliding_windows window_frames_mode window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
@@ -333,8 +371,8 @@ const PANE_NOTES = {
   models: "Every model this node uses is loaded here; the Universal Loader is no longer part of this workflow. The video model is the base for shots, location reference videos and the upscale pass. The speed/turbo LoRA is applied first; the video LoRAs after it shape the film's look. A 360 location reference video receives only the turbo LoRA and the 360 LoRA, and the upscale pass adds its own LoRA after the video stack. text_clip is the local writer model (Qwen3.8 27B or Gemma 4 12B); Ollama is not used. These choices are saved for this machine and carry over to every project.",
   write: "Write is the H3 Screenwriter inside this node. The story, cast, style and structure here feed the same planning stages the Screenwriter node uses, and the written shot list, beats, lengths and reference lists are stored in the project. Write/Process Screenplay queues only the writing pass and locks its result (screenplay, shot list, beats, story length and shot lengths) into the project; Edit still renders the film. A new project with no script writes automatically on its first queue. Writing again replaces the film: the previous screenplay's timeline, edited shots, rendered clips, references, storyboards and voices are cleared, while exports are kept.",
   script: "The film's prompt and beats. The Write tab stores what its writer produced here; these fields stay editable so a manual screenplay can be planned without writing one. Split with | for independent sections; [Shot N] headers split a section into separately rendered shots. Shot lengths come from the written screenplay.",
-  shots: "Drag a clip along the timeline to move it, or hold Alt and drag to reorder the film; the space a clip leaves stays empty, exports as black frames and silence, and clicking an empty stretch closes it. Drag either end of a clip to trim it or extend it, and the clips after it shift with that edge instead of being resized (the left edge of the first clip is the timeline start). Extending never re-renders the finished shot: only the new seconds are generated, continuing from the clip's edge frame with its references and the same 22-192 frame context window used for shot-to-shot tails (the clip's first frames for a head extension) so lighting, colours, characters, props and locations carry over, and the join keeps the clip's own edge frame. Trimming puts that edge's material back before any new material is generated. Each clip's panel on the Timeline holds its seed, Regenerate (the ↻ button, which rebuilds the entire clip) and New seed; while an extended clip still owes seconds, Extend there generates only those seconds. More in a row's lower-right corner swaps its one-line description for the exact H3 conditioning prompt the shot is fed, its full text and the story beats it renders from, each under its own heading; the edit button edits those beats too. Set transition_mode to crossfade in Sampling for half-second dissolves in single-track exports; multi-track exports hard-cut and show a warning. transition_prompt still guides H3 inside each shot.",
-  references: "Generate references flushes and rebuilds the character, prop and location sets from the H3 Screenwriter lists. While image_model and image_vae are both connected, every still (character/prop reference, transient location still and storyboard keyframe) is rendered by MiniMax H3 Image with the image graph's fixed settings: 21:9 Resolution Fix at 48 MP, 6 steps on simple with BasicGuider, SamplerLCM s_noise 1.10 to 0.90 and noise_clip_std 0, a fresh random seed per still (RandomNoise is set to randomize), VAE decode, Resize And Pad to 7392x3168 on white with area interpolation, then DLSS5 Enhance Images only at 1x (DLAA); the H3 upscaler, tile diffusion and face detailer are skipped. With either socket disconnected, character/prop images use image_model (or model) with image_vae (or video_vae), generate at 1792x768 in 21:9, upscale to 4928x2112, then get DLSS5 1.5x to 7392x3168, the face detailer, and fixed Color FX without Blur or Stylistic Effects; character references always enforce same_face and frontal_only_threshold 0.75. A character sheet that comes back with anything other than four panels and three separators is rendered again with a new seed, up to three attempts, and the last sheet is kept if none has four. Each location first generates a transient still with image_model from its own description and no attached reference, then generates a 10-second video with location_model using that still as both the first and last frame and no reference injection; the still and the video both use the render's own aspect ratio and megapixels. Only the filtered every-6th-frame location reference video is written; the still and other intermediates are discarded. Every character image has an audio_ref choice: a local input audio file or an AI voice locked by H3; Generate references creates and locks the selected AI voice; each locked voice has a player and a ↻ button that regenerates only that character's voice, never its image. audio_drive sits beside the Generate references button; when on it overrides every character voice reference with drive_audio. Generated assets appear here as they finish; click a container to open its bin, then click a thumbnail for fullscreen. Each thumbnail's ↻ button regenerates only that reference with a new seed. Reset beside the button asks first, then deletes every file of the set, including images earlier runs left behind, so the next Generate renders a fresh batch.",
+  shots: "Drag a clip along the timeline to move it, or hold Alt and drag to reorder the film; the space a clip leaves stays empty, exports as black frames and silence, and clicking an empty stretch closes it. Drag either end of a clip to trim it or extend it, and the clips after it shift with that edge instead of being resized (the left edge of the first clip is the timeline start). Extending re-renders the whole clip from the clip's edge frame with its references and the same 22-192 frame context window used for shot-to-shot tails, so lighting, colours, characters, props and locations carry over; the trim stays a timeline edit. Each clip's panel on the Timeline holds its seed, Regenerate (the ↻ button, which rebuilds the entire clip) and New seed; Apply there re-renders the whole clip from its edge. More in a row's lower-right corner swaps its one-line description for the exact H3 conditioning prompt the shot is fed, its full text and the story beats it renders from, each under its own heading; the edit button edits those beats too. Set transition_mode to crossfade in Sampling for half-second dissolves in single-track exports; multi-track exports hard-cut and show a warning. transition_prompt still guides H3 inside each shot.",
+  references: "Generate references flushes and rebuilds the character, prop and location sets from the H3 Screenwriter lists. While image_model and image_vae are both connected, every still (character/prop reference, transient location still and storyboard keyframe) is rendered by MiniMax H3 Image with the image graph's fixed settings: 21:9 Resolution Fix at 48 MP, 6 steps on simple with BasicGuider, SamplerLCM s_noise 1.10 to 0.90 and noise_clip_std 0, a fresh random seed per still (RandomNoise is set to randomize), VAE decode, Resize And Pad to 7392x3168 on white with area interpolation, then DLSS5 Enhance Images only at 1x (DLAA); the H3 upscaler, tile diffusion and face detailer are skipped. With either socket disconnected, character/prop images use image_model (or model) with image_vae (or video_vae), generate at 1792x768 in 21:9, upscale to 4928x2112, then get DLSS5 1.5x to 7392x3168 and the face detailer, with Color FX only when it is enabled, without Blur or Stylistic Effects; character references always enforce same_face and frontal_only_threshold 0.75. A character sheet that comes back with anything other than four panels and three separators is rendered again with a new seed, up to three attempts, and the last sheet is kept if none has four. Each location first generates a transient still with image_model from its own description and no attached reference, then generates a 10-second video with location_model using that still as both the first and last frame and no reference injection; the still and the video both use the render's own aspect ratio and megapixels. Only the filtered every-6th-frame location reference video is written; the still and other intermediates are discarded. Every character image has an audio_ref choice: a local input audio file or an AI voice locked by H3; Generate references creates and locks the selected AI voice; each locked voice has a player and a ↻ button that regenerates only that character's voice, never its image. audio_drive sits beside the Generate references button; when on it overrides every character voice reference with drive_audio. Generated assets appear here as they finish; click a container to open its bin, then click a thumbnail for fullscreen. Each thumbnail's ↻ button regenerates only that reference with a new seed. Reset beside the button asks first, then deletes every file of the set, including images earlier runs left behind, so the next Generate renders a fresh batch.",
   storyboards: "Generate storyboards flushes and rebuilds every shot keyframe. Every shot is rendered as its own storyboard image and nothing is composed: it is generated at exactly 10752x4608, reduced to exactly 7392x3168, then DLSS5 runs at 1x (DLAA) and the face detailer takes that frame as it is, so there is no upscale stage and no sheet. Each storyboard prompt carries the film's style, palette and camera anchors, the still of the place it is in, and its own cast and setting by name and by count, never the film's whole character or location list, names the reference pictures it attaches, and tells H3 they are references, never shots: a cast picture is a turnaround to draw from, never a sheet to reproduce, and never a row of figures or a plain studio backdrop. The cast and setting lines quote only a person's identity and wardrobe and a place's materials, never the reference picture's own panel layout, studio backdrop, neutral pose, locked-off camera or empty-set sentence, because those words once won over the shot and every storyboard came back as a character sheet. A shot that names no place stays in the place the storyboard before it was in. Each storyboard is drawn at its own camera setup, walked one storyboard at a time through a rotation of wide, medium, pushed-in, high and low angles, off-centre reframes, reverse angles and detail shots, so two storyboards in one place never share a framing. The first storyboard in a place has nothing there before it, so its distance, height and side are stated outright, never as a move off a frame that was never drawn; only from the second one onward is it told to move off the storyboard before it. A shot line that writes its own angle or move keeps it, exactly as the script asked: the prompt states that camera and uses the beat only for what the line leaves free, so a written distance is never pushed in or pulled back while the height, the axis and the side move, and a written angle keeps its angle while the distance and the side move, so a line that fixes both still moves the side and nine shots written 'Wide shot' are nine cameras, not one camera nine times. The camera is the first thing the prompt states and its last line again, and, from the second storyboard in a place onward, both forms forbid the storyboard before it by distance, height, side and axis, while the place plate is described as a sample of materials and light, never a camera position. From the second storyboard in a location, the previous storyboard there is attached as a place plate: its widest band that holds no detected person, so architecture and light carry across a cut and no face, body or costume does, and a plate is only used when the detector finds at least as many faces as that storyboard names. Every storyboard is then grade-locked to the storyboard before it: a deterministic whole-frame match measuring one mean and one spread per channel and applying one gain and one offset everywhere, so exposure, white balance, key light and wardrobe palette carry from storyboard to storyboard while nothing of the earlier picture keeps its position -- a spatial low-frequency match used to ghost the previous storyboard's sky, lawn or pavement into the new frame and drain the colour it actually had; the first of a batch is locked to the storyboard before it. Each finished keyframe is fitted to exactly 7392x3168 and locked back to the frame the grade was matched on, because the 1x DLSS size selection is only a label. Each storyboard is checked with the face detailer's detector; one showing more faces than the characters its own line names is rendered again with the next seed and a correction line that names the faces it drew and the people it was given, once more, and its last render is kept. Storyboards are rendered by MiniMax H3 Image when image_model and image_vae are both connected, at exactly 10752x4608 with no DLSS frame; otherwise by image_model at 21:9 and the same pixel budget, then fitted to that size. A storyboard is reused while its batch prompts, its attached pictures, its place plate and its attempt are unchanged, so editing one shot's description or regenerating a reference re-renders that batch's storyboards. The keyframe is used in that shot's final H3 render. Generated storyboards are kept in the project and reload with the workflow. Keyframes appear here as they finish; click the container to open its bin, then click a thumbnail for fullscreen. Each thumbnail's ↻ button regenerates that shot's storyboard batch with a new seed. Reset beside the button asks first, then deletes every storyboard file, including ones earlier runs left behind, and the shots render again from the fresh keyframes.",
   upscale: "Upscale Mode picks the passes each shot runs before the face, DLSS5 and Color FX stages. Off decodes at the base render size and scale_to_megapixels is ignored. Latent takes the shot's H3 latent to scale_to_megapixels with the learned resizer and refines the decoded frames with the tile-diffusion controls below. Pixel resizes and refines in pixel space, using Pixel Upscale Model when one is chosen instead of None. Both runs the latent pass first and then a second pixel pass, and only then the face, DLSS5 and Color FX stages. Latent needs a latent_upscale_model; with None it decodes at the base render size, and Both falls back to the pixel pass alone.",
   face: "Per-shot face detailer, run after each shot's upscale.",
@@ -832,28 +870,191 @@ function socketOutputText(node, name, index) {
   return outputs ? String(outputs[index] ?? "") : "";
 }
 
-function planShots(node, { fromProject = true } = {}) {
+// Consecutive planned shots grouped into the scenes they play in. Mirrors
+// film_auteur_studio_plan.scene_groups: a new section, another place or a
+// deliberate clock jump starts a scene; a shot with no heading stays in its run.
+function planSceneGroups(shots) {
+  const groups = [];
+  let current = [];
+  let place = "";
+  let section = null;
+  for (const shot of shots || []) {
+    if (!shot || typeof shot !== "object") continue;
+    const ownSection = shot.section;
+    const ownPlace = scenePlaceForShot(shot);
+    const starts = current.length && (
+      ownSection !== section
+      || (ownPlace && place && ownPlace !== place)
+      || sceneTimeJump(shot)
+    );
+    if (starts) {
+      groups.push(current);
+      current = [];
+    }
+    current.push(shot);
+    section = ownSection;
+    if (ownPlace) place = ownPlace;
+  }
+  if (current.length) groups.push(current);
+  return groups;
+}
+
+// One scene's prompt, merged from its member shot lines: the scene heading
+// is stated once, every shot's action follows it, and the definitions, style,
+// soundscape and music after the shot lines stay stated once. Mirrors
+// film_auteur_studio_plan.scene_prompt, so the writer's scene prompt is the
+// same on either side of the queue.
+function mergeScenePrompt(prompt, sceneShots) {
+  const text = String(prompt ?? "");
+  const numbers = [];
+  for (const shot of sceneShots || []) {
+    const index = Number(shot?.index);
+    if (Number.isFinite(index)) numbers.push(Math.trunc(index));
+  }
+  const unique = [...new Set(numbers)];
+  if (unique.length <= 1) return text;
+  const integrated = /^[ \t]*integrated_multimodal_description[ \t]*:[ \t]*/im.exec(text);
+  if (!integrated) return text;
+  const integratedEnd = integrated.index + integrated[0].length;
+  const sectionHeader = /^[ \t]*(subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music)[ \t]*:/im;
+  const tail = sectionHeader.exec(text.slice(integratedEnd));
+  const sectionEnd = tail ? integratedEnd + tail.index : text.length;
+  const sectionText = text.slice(integratedEnd, sectionEnd);
+  const headers = [...sectionText.matchAll(/\[\s*shot\s+(\d+)\s*\]/gi)];
+  if (!headers.length) return text;
+  const blocks = new Map();
+  for (let index = 0; index < headers.length; index += 1) {
+    const header = headers[index];
+    const stop = index + 1 < headers.length ? headers[index + 1].index : sectionText.length;
+    const number = Number(header[1]);
+    if (!blocks.has(number)) blocks.set(number, sectionText.slice(header.index, stop).trim());
+  }
+  let heading = "";
+  for (const shot of sceneShots || []) {
+    heading = sceneHeadingForShot(shot);
+    if (heading) break;
+  }
+  const actions = [];
+  for (const number of unique) {
+    const block = blocks.get(number);
+    if (!block) continue;
+    let body = block.replace(/\[\s*shot\s+\d+\s*\]/i, "").trim();
+    // A scene heading is read only at the start of the line, the same rule
+    // film_auteur_studio_plan.scene_prompt applies; a heading after "as" is
+    // part of the action, not the line's slug.
+    const found = SCENE_SLUG.test(body)
+      ? { index: 0, text: sceneHeadingAt(body, 0) }
+      : null;
+    if (found?.text.trim()) {
+      const lineHeading = found.text.trim();
+      if (lineHeading && (!heading || lineHeading.toLowerCase() === heading.toLowerCase())) {
+        if (!heading) heading = lineHeading;
+        body = body.slice(found.index + found.text.length).trim();
+        if (body.startsWith(".")) body = body.slice(1).trimStart();
+      }
+    }
+    const member = (sceneShots || []).find((shot) => Number(shot?.index) === number);
+    const camera = String(member?.camera || "").trim();
+    if (camera) {
+      // The plan settles every shot's camera; the scene prompt uses that
+      // camera, never the writer's pre-plan phrase still in the line.
+      const cameraMatch = /^(?<camera>[^.]{1,120}?)\s+as\s+(?<action>.+)$/is.exec(body);
+      if (cameraMatch) body = `${camera} as ${cameraMatch.groups.action}`;
+    }
+    if (body) actions.push(body);
+  }
+  if (!actions.length) return text;
+  const merged = `${heading} ${actions.join(" ")}`.trim();
+  const head = text.slice(0, integratedEnd).replace(/\s+$/, "");
+  const rest = text.slice(sectionEnd).replace(/^\s+/, "");
+  return `${head}\n${merged}${rest ? `\n${rest}` : ""}`.trim();
+}
+
+// Scene mode plans one row per scene. The row is the scene's first shot (its
+// id, section and opening text) and spans every member's length; the members
+// and their cut offsets travel with it, so a render still has every beat line
+// without the timeline carrying a placeholder per shot. The row also carries
+// the writer's complete scene prompt, merged now rather than at render time.
+function collapseScenePlan(shots) {
+  const collapsed = [];
+  let number = 0;
+  for (const group of planSceneGroups(shots)) {
+    number += 1;
+    const row = { ...group[0], scene_index: number, label: `Scene ${number}` };
+    if (group.length > 1) {
+      const durations = group.map((shot) =>
+        round3(Math.max(0.5, Number(shot.duration) || 0)));
+      row.duration = round3(durations.reduce((sum, seconds) => sum + seconds, 0));
+      row.scene_shots = group.map((shot, index) => {
+        const member = { ...shot, duration: durations[index] };
+        // The section's whole text already lives on the scene row; keeping a
+        // copy per member would repeat a screenplay section shot by shot.
+        delete member.prompt;
+        return member;
+      });
+      if (String(row.prompt ?? "").trim()) {
+        row.prompt = mergeScenePrompt(row.prompt, row.scene_shots);
+        row.scene_prompt = true;
+      }
+      row.scene_cuts = [];
+      let cut = 0;
+      for (const seconds of durations.slice(0, -1)) {
+        cut = round3(cut + seconds);
+        row.scene_cuts.push(cut);
+      }
+      row.lengthsExplicit = group.every((shot) => Boolean(shot.lengthsExplicit));
+    }
+    collapsed.push(row);
+  }
+  return collapsed;
+}
+
+// Scene mode is removed. Old records may still carry its scope or a
+// scene-level list, but every plan and re-plan is per-shot from here on.
+function writerShotScope(project) {
+  return "";
+}
+
+function applyWriterShotScope(node, project) {
+  const scope = writerShotScope(project);
+  if (!scope) return "";
+  const item = widget(node, "shot_scope");
+  if (item) item.value = scope;
+  syncControls(node);
+  return scope;
+}
+
+function planShots(node, { fromProject = true, projectOnly = false, lengthByIndex = null } = {}) {
   // The project's locked write record is the screenplay the open film was built
   // from. Re-plan must resize those clips from it: the Script widgets are hidden
   // and no longer carry the writer's shot list, beats or lengths. Plans that ask
   // what the widgets alone describe pass fromProject: false.
   const project = node?._h3t?.project;
   const write = project?.write && typeof project.write === "object" ? project.write : null;
+  // A scene-mode writer stores the complete per-scene prompt in shot_list and
+  // the per-shot list it planned from beside it; the plan still needs every
+  // shot line, so the per-shot record wins here.
   const storedPrompt = fromProject
-    ? String(write?.shot_list || "").trim() || String(project?.prompt || "").trim()
+    ? String(write?.shot_list_by_shot || "").trim()
+      || String(write?.shot_list || "").trim()
+      || String(project?.prompt || "").trim()
     : "";
   const storedBeats = fromProject
-    ? String(write?.story_beats || "").trim() || String(project?.story_beats || "").trim()
+    ? String(write?.story_beats_by_shot || "").trim()
+      || String(write?.story_beats || "").trim()
+      || String(project?.story_beats || "").trim()
     : "";
-  const prompt = socketOutputText(node, "prompt", 1).trim()
+  // projectOnly plans the project's own text: an opened project must not be
+  // re-planned from whatever a wired writer or the widgets still carry.
+  const prompt = (projectOnly ? "" : socketOutputText(node, "prompt", 1).trim())
     || storedPrompt
-    || String(widget(node, "prompt_text")?.value ?? "");
-  const beatText = socketOutputText(node, "story_beats", 2).trim()
+    || (projectOnly ? "" : String(widget(node, "prompt_text")?.value ?? ""));
+  const beatText = (projectOnly ? "" : socketOutputText(node, "story_beats", 2).trim())
     || storedBeats
-    || String(widget(node, "story_beats_text")?.value ?? "");
-  const lengths = readShotLengths(node)
+    || (projectOnly ? "" : String(widget(node, "story_beats_text")?.value ?? ""));
+  const lengths = (projectOnly ? null : readShotLengths(node))
     || (fromProject ? shotLengthNumbers(write?.shot_lengths) : null);
-  const storyLength = readStoryLength(node)
+  const storyLength = (projectOnly ? null : readStoryLength(node))
     ?? (fromProject && Number(write?.story_length) > 0 ? Number(write.story_length) : null);
   const defaultSeconds = Math.max(0.5, Number(widget(node, "length_seconds")?.value ?? 5) || 5);
   const sections = splitSections(prompt);
@@ -900,6 +1101,10 @@ function planShots(node, { fromProject = true } = {}) {
   });
   const totalCount = counts.reduce((total, count) => total + count, 0);
   const perShotLength = storyLength && totalCount ? storyLength / totalCount : null;
+  // An opened project can carry its planned lengths only as the shots'
+  // durations. They fill positions no explicit writer length covers, by the
+  // shot's film-wide index, without overriding the writer.
+  const hasPlanLengths = Boolean(lengths) || perShotLength !== null;
   const shots = [];
   let index = 0;
   let lengthIndex = 0;
@@ -924,6 +1129,12 @@ function planShots(node, { fromProject = true } = {}) {
     }
     for (let local = 0; local < count; local += 1) {
       index += 1;
+      const savedSeconds = !hasPlanLengths && lengthByIndex
+        ? Number(lengthByIndex[index])
+        : NaN;
+      const seconds = Number.isFinite(savedSeconds) && savedSeconds > 0
+        ? savedSeconds
+        : (Number(durations[local]) || defaultSeconds);
       shots.push({
         id: `shot_${String(index).padStart(3, "0")}`,
         index,
@@ -931,7 +1142,7 @@ function planShots(node, { fromProject = true } = {}) {
         label: `Shot ${index}`,
         prompt: section.trim(),
         camera_position: "",
-        duration: round3(Math.max(0.5, Number(durations[local]) || defaultSeconds)),
+        duration: round3(Math.max(0.5, seconds)),
         lengthsExplicit: explicit,
         status: "placeholder",
       });
@@ -952,13 +1163,35 @@ function planShots(node, { fromProject = true } = {}) {
     }
   }
   varyShotCameras(shots);
+  // Scene mode gives each scene one timeline row, before anything renders: the
+  // scene block and its internal cuts are the plan, not a result of the first
+  // run. Per-shot mode keeps one row per planned shot.
+  const scope = (fromProject ? writerShotScope(project) : "")
+    || String(widget(node, "shot_scope")?.value || "shot").trim().toLowerCase();
+  const planned = scope === "scene" ? collapseScenePlan(shots) : shots;
+  if (scope === "scene") {
+    // A scene-mode writer stores one complete prompt per scene; use that text
+    // as the row's prompt instead of merging the lines a second time. A
+    // legacy per-shot writer has one section for the whole film, so its count
+    // does not match and the merged fallback above stands.
+    const sceneText = fromProject && write?.shot_list_by_shot
+      ? String(write?.shot_list || "").trim()
+      : "";
+    const sceneSections = splitSections(sceneText);
+    if (sceneText.trim() && sceneSections.length === planned.length) {
+      planned.forEach((row, index) => {
+        row.prompt = sceneSections[index];
+        row.scene_prompt = true;
+      });
+    }
+  }
   if (planWarnings.length) {
     for (const message of planWarnings) {
       console.warn(`[FilmAuteurStudio] plan: ${message}`);
     }
-    shots.planWarnings = planWarnings;
+    planned.planWarnings = planWarnings;
   }
-  return shots;
+  return planned;
 }
 
 function readProject(node) {
@@ -1164,6 +1397,7 @@ function layOutTracks(shots) {
   const list = Array.isArray(shots) ? shots : [];
   const tracks = new Map();
   for (const shot of list) {
+    if (shot?.covered_by) continue;
     const track = Math.max(0, Math.trunc(Number(shot?.video_track) || 0));
     if (!tracks.has(track)) tracks.set(track, []);
     tracks.get(track).push(shot);
@@ -1188,6 +1422,80 @@ function layOutTracks(shots) {
 // or the editors' automatic re-plan never forgets where a clip sits, how long
 // it is, or what has been rendered for it. The Re-plan button is the one path
 // that takes the newly planned length instead (see mergeProject's freshLengths).
+// A plan row that stands for a whole scene carries its member shots and their
+// cut offsets. One row per shot does not. The difference is the plan's shape,
+// and switching it changes what one row renders.
+function isPlannedScene(shot) {
+  return Boolean(shot && Array.isArray(shot.scene_shots) && shot.scene_shots.length);
+}
+
+// A legacy scene render still has one row per shot, but its lead spans the
+// scene (scene_lead_duration) and its later rows are covered by it. That is a
+// different unit from a plain shot even though the rows look like shots.
+function planRowShape(shot) {
+  if (isPlannedScene(shot)) return "scene";
+  if (!shot || typeof shot !== "object") return "shot";
+  if (Number(shot.scene_lead_duration) > 0 || shot.covered_by) return "legacy-scene";
+  return "shot";
+}
+
+// A legacy scene render put one clip on the scene's first row and left the
+// rows it covered as placeholders (scene_lead_duration is the lead's own
+// planned length). If a re-plan collapses exactly those rows into one scene,
+// that clip already is this scene's clip and moves onto the new row. Any other
+// shape difference belongs to a unit the plan no longer has.
+function carryLegacySceneMedia(old, previous, scene) {
+  if (!old || !scene || !isPlannedScene(scene)) return null;
+  if (!(Number(old.scene_lead_duration) > 0)) return null;
+  if (old.status !== "rendered" && !old.segment) return null;
+  const members = scene.scene_shots.map((member) => member?.id).filter(Boolean);
+  if (!members.length) return null;
+  const covered = [...(previous?.values?.() || [])]
+    .filter((shot) => shot && shot.covered_by === old.id && !shot.segment)
+    .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
+  const previousMembers = [old.id, ...covered.map((shot) => shot.id)];
+  if (previousMembers.length !== members.length) return null;
+  if (previousMembers.some((id, index) => id !== members[index])) return null;
+  // Each member's own planned length decides where the clip's cuts are; a
+  // scene with the same total but different cuts is a different take.
+  const previousDurations = [
+    Number(old.scene_lead_duration) || 0,
+    ...covered.map((shot) => Number(shot.duration) || 0),
+  ];
+  const planDurations = scene.scene_shots.map((member) => Number(member.duration) || 0);
+  if (previousDurations.length !== planDurations.length) return null;
+  if (previousDurations.some((seconds, index) =>
+    Math.abs(seconds - planDurations[index]) > 0.001)) return null;
+  const oldSpan = Number(old.duration) || 0;
+  const planSpan = Number(scene.duration) || 0;
+  if (Math.abs(oldSpan - planSpan) > 0.001) return null;
+  const carried = {};
+  for (const field of SCENE_SHAPE_CLIP_FIELDS) {
+    if (field in old) carried[field] = old[field];
+  }
+  return carried;
+}
+
+// Fields that describe media rather than the plan. A shape switch drops them
+// from the new row: a scene clip and a shot clip are not interchangeable, and
+// keeping the old one would mark the new unit rendered with the wrong media.
+const SCENE_SHAPE_CLIP_FIELDS = [
+  "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
+  "keyframe", "hash", "upscaled", "dlss5", "audio_file", "audio_url",
+  "audio_samples", "audio_sample_rate", "audio_attempt", "source_duration",
+  "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
+  "error", "conditioning_prompt", "preview_prompt", "start", "end",
+  "scene_prompt", "scene_beats",
+];
+
+// The plan's shape and the scene bookkeeping that belongs to it. Only the
+// editor's plan decides these; a publish from the same record must not
+// re-expand or re-collapse the rows under it.
+const PLAN_SHAPE_FIELDS = [
+  "scene_shots", "scene_cuts", "scene_index", "label", "scene_prompt",
+  "scene_beats",
+];
+
 const MERGED_SHOT_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe",
   "hash", "upscaled", "dlss5",
@@ -1201,6 +1509,10 @@ const MERGED_SHOT_FIELDS = [
   "description", "start_state", "end_state", "conditioning_prompt", "preview_prompt",
   // The clip's own grade, opacity and audio gain.
   "opacity", "color_fx", "volume",
+  // A scene pass writes one clip on its first row and leaves the rows it
+  // covers unrendered; scene_lead_duration is that row's own planned length,
+  // which keeps a re-render from counting the scene's length twice.
+  "covered_by", "scene_lead_duration", "scene_prompt", "scene_beats",
 ];
 
 // Re-plan puts the timeline back the way the prompt plans it: clips follow the
@@ -1217,6 +1529,7 @@ function layOutInPlanOrder(shots) {
   for (const lane of byTrack.values()) {
     let cursor = 0;
     for (const shot of lane) {
+      if (shot?.covered_by) continue;
       shot.start = round3(cursor);
       cursor = round3(cursor + (Number(shot.duration) || 0));
       shot.end = cursor;
@@ -1243,7 +1556,11 @@ function mergeProject(state, shots, fps, freshLengths = false) {
   // shots are the timeline then; planning nothing never deletes them.
   const saved = Array.isArray(state?.shots) ? state.shots.filter((shot) => shot && shot.id) : [];
   const planned = (Array.isArray(shots) && shots.length ? shots : saved)
-    .filter((shot) => shot && !deleted.has(shot.id));
+    .filter((shot) => shot && !deleted.has(shot.id))
+    // A scene that contains a deleted shot cannot be shown without reviving
+    // it. The tombstone stands until Re-plan clears it; the scene returns then.
+    .filter((shot) => !deleted.size || !isPlannedScene(shot)
+      || !shot.scene_shots.some((member) => deleted.has(member?.id)));
   const byId = new Map(planned.map((shot) => [shot.id, shot]));
   const ordered = [];
   // Re-plan is the plan's own order: every clip goes back to the shot number
@@ -1272,6 +1589,10 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     // so the plan has to come from the project itself.
     prompt: typeof state?.prompt === "string" ? state.prompt : "",
     story_beats: typeof state?.story_beats === "string" ? state.story_beats : "",
+    // The writer's list and its scope are project state: a re-plan must keep
+    // the record that decides the next plan's unit.
+    ...(state?.write && typeof state.write === "object"
+      ? { write: { ...state.write } } : {}),
     settings_open: state?.settings_open !== false,
     // Where the editor was left: the view, its settings tab and the folded
     // cards. All of it is view state, so it never creates an undo step.
@@ -1284,15 +1605,64 @@ function mergeProject(state, shots, fps, freshLengths = false) {
   const merged = ordered.map((shot) => {
     const old = previous.get(shot.id) || {};
     const entry = { ...shot };
+    const scene = planRowShape(shot);
+    const wasScene = planRowShape(old);
+    const shapeChanged = scene !== wasScene;
     for (const field of MERGED_SHOT_FIELDS) {
       if (freshLengths && field === "duration" && shot.lengthsExplicit) continue;
+      // A shape change makes the old length and old clip the old unit's; the
+      // new plan's own values stand instead.
+      if (shapeChanged
+          && (field === "duration" || field === "covered_by"
+              || field === "scene_lead_duration"
+              || SCENE_SHAPE_CLIP_FIELDS.includes(field))) continue;
+      // A re-plan takes the plan's rows back: the scene's covered rows and
+      // the lead's scene length belong to the previous scene render.
+      if (freshLengths
+          && (field === "covered_by" || field === "scene_lead_duration")) continue;
       if (field in old) entry[field] = old[field];
+    }
+    if (shapeChanged) {
+      // The plan's own scene bookkeeping (a published legacy lead, or the
+      // scene row itself) stands. A legacy scene render whose members are
+      // exactly this scene's members keeps its clip; otherwise the plan's own
+      // unrendered values stand.
+      const carried = scene === "scene"
+        ? carryLegacySceneMedia(old, previous, shot) : null;
+      if (carried) Object.assign(entry, carried);
+    }
+    if (!shapeChanged && freshLengths && old.scene_lead_duration && !shot.lengthsExplicit) {
+      // Without explicit plan lengths the saved clip length is kept, so the
+      // lead goes back to its own slot instead of the scene's full length.
+      entry.duration = Number(old.scene_lead_duration) || entry.duration;
     }
     delete entry.lengthsExplicit;
     entry.video_track = shotVideoTrack(entry, project);
     entry.audio_track = shotAudioTrack(entry, project);
     return entry;
   });
+  // A covered row only belongs to a lead that actually spans a scene; an
+  // inconsistent flag must not hide a row under a lead that never expanded.
+  const sceneLeads = new Set(
+    merged.filter((shot) => shot?.scene_lead_duration).map((shot) => shot.id),
+  );
+  for (const shot of merged) {
+    if (shot?.covered_by && !sceneLeads.has(shot.covered_by)) delete shot.covered_by;
+  }
+  clearCoveredSceneMembers(merged);
+  // A scene pass writes one clip on its lead row. The timeline owns clip
+  // lengths, so the published lead keeps its planned duration through the
+  // merge; expand it over the scene here, where the covered rows are known.
+  for (const shot of merged) {
+    if (!shot.scene_lead_duration) continue;
+    let span = Number(shot.scene_lead_duration) || 0;
+    for (const member of merged) {
+      if (member.covered_by === shot.id) span += Number(member.duration) || 0;
+    }
+    shot.duration = round3(span);
+    shot.start = round3(Number(shot.start) || 0);
+    shot.end = round3(shot.start + span);
+  }
   let total;
   if (freshLengths) {
     total = layOutInPlanOrder(merged);
@@ -1338,6 +1708,50 @@ function rebuildProject(node, keepState = true, freshLengths = false) {
   state.selected = state.project.selected;
   state.zoom = state.project.zoom;
   return state.project;
+}
+
+// The lengths an old project's rows still carry: a legacy lead's own pass
+// length and each covered row's length, keyed by the film-wide shot index.
+function plannedLengthByIndex(project) {
+  const byIndex = {};
+  let any = false;
+  for (const shot of project?.shots || []) {
+    if (!shot || typeof shot !== "object") continue;
+    const index = Number(shot.index);
+    if (!Number.isFinite(index) || index <= 0) continue;
+    const lead = Number(shot.scene_lead_duration);
+    const seconds = lead > 0 ? lead : Number(shot.duration);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      byIndex[Math.trunc(index)] = seconds;
+      any = true;
+    }
+  }
+  return any ? byIndex : null;
+}
+
+// A project saved before scene mode planned one row per shot. The tab's mode
+// says what one row is now, so opening it reconciles the plan once: a legacy
+// scene render whose members still match keeps its clip (mergeProject carries
+// it), and everything else becomes the scene row the timeline should show
+// before the next render.
+function collapseLoadedScenePlan(project, node) {
+  if (!project || !Array.isArray(project.shots) || !project.shots.length) return project;
+  const scope = writerShotScope(project)
+    || String(widget(node, "shot_scope")?.value || "shot").trim().toLowerCase();
+  if (scope !== "scene") return project;
+  if (project.shots.some((shot) => isPlannedScene(shot) || shot?.scene_index != null)) {
+    return project;
+  }
+  // Only the project's own text may re-plan it: a project saved without one
+  // must not be collapsed from whatever script the node's widgets still hold.
+  if (!String(project.write?.shot_list || project.prompt || "").trim()) return project;
+  const planned = planShots(node, {
+    projectOnly: true,
+    lengthByIndex: plannedLengthByIndex(project),
+  });
+  if (!planned.some(isPlannedScene)) return project;
+  const fps = Number(widget(node, "fps")?.value ?? 24) || 24;
+  return mergeProject(project, planned, fps);
 }
 
 // Undo/redo keeps every edit for the life of the editor: no fixed depth is
@@ -1448,6 +1862,13 @@ const EDITOR_SHOT_FIELDS = [
 ];
 
 function planTimingValue(shot, field) {
+  // A scene lead's duration spans the whole scene. The length a plan and a
+  // publish can compare is the lead's own planned length, so a publish that
+  // writes the scene span is still recognised as the same shot.
+  if (field === "duration") {
+    const sceneLead = Number(shot?.scene_lead_duration);
+    if (Number.isFinite(sceneLead) && sceneLead > 0) return round3(sceneLead);
+  }
   const value = shot?.[field];
   if (field === "seed") {
     return value == null || value === "" ? null : Number(value);
@@ -1484,12 +1905,33 @@ function samePlanTiming(editor, published) {
 // line, its length, its trims, its seed and its clip all belong to that old
 // plan, so the editor's own shot keeps every one of them. A publish with a
 // newer write record never reaches this function's pinning path.
-function mergePublishedShot(editor, published) {
+function mergePublishedShot(editor, published, { adoptShape = false } = {}) {
   if (!editor) return published;
-  const pinned = samePlanTiming(editor, published)
+  // Adopting a shape means the publish was planned in the mode the tab is now
+  // set to and the editor's row still has the other one: its plan, length and
+  // rendered clip are the newer description of this row. Only edits and where
+  // the row sits stay the editor's.
+  const pinned = adoptShape
     ? [...PLACEMENT_SHOT_FIELDS, ...EDITOR_SHOT_FIELDS]
-    : [...PLAN_TEXT_FIELDS, ...PLAN_TIMING_FIELDS, ...CLIP_SHOT_FIELDS, ...EDITOR_SHOT_FIELDS];
+    : samePlanTiming(editor, published)
+      ? [...PLACEMENT_SHOT_FIELDS, ...EDITOR_SHOT_FIELDS]
+      : [...PLAN_TEXT_FIELDS, ...PLAN_TIMING_FIELDS, ...CLIP_SHOT_FIELDS,
+         ...EDITOR_SHOT_FIELDS, "scene_lead_duration", "covered_by"];
   const entry = { ...published };
+  // The editor's plan decides one row per shot or one row per scene, and the
+  // cuts inside a scene; a publish from the same record must not change the
+  // shape the timeline is already showing. A plain shot row's label is plan
+  // text like any other and still follows the publish.
+  if (!adoptShape) {
+    const sceneRow = isPlannedScene(editor) || isPlannedScene(published)
+      || planRowShape(editor) === "legacy-scene"
+      || planRowShape(published) === "legacy-scene"
+      || editor?.scene_index != null || published?.scene_index != null;
+    for (const field of sceneRow ? PLAN_SHAPE_FIELDS : ["scene_index"]) {
+      if (field in editor) entry[field] = editor[field];
+      else delete entry[field];
+    }
+  }
   for (const field of pinned) {
     if (field in editor) entry[field] = editor[field];
     else delete entry[field];
@@ -1579,6 +2021,9 @@ function packRetimedTracks(shots, editorShots, publishedShots) {
   if (!retimed.size) return;
   const lanes = new Map();
   for (const shot of shots) {
+    // Covered scene rows take no timeline space; packing them would leave
+    // their hidden lengths behind as a hole in the lane.
+    if (shot?.covered_by) continue;
     const track = Math.max(0, Math.trunc(Number(shot.video_track) || 0));
     if (!lanes.has(track)) lanes.set(track, []);
     lanes.get(track).push(shot);
@@ -1630,13 +2075,47 @@ function samePlanRecord(editor, published) {
     === JSON.stringify(canonicalValue(published.write));
 }
 
-function mergePublishedShots(previous, published) {
+// One row per shot or one row per scene: which unit a plan's rows describe.
+function planShape(shots) {
+  const rows = shots || [];
+  if (rows.some(isPlannedScene)) return "scene";
+  if (rows.some((shot) => planRowShape(shot) === "legacy-scene")) return "legacy-scene";
+  return "shot";
+}
+
+function mergePublishedShots(previous, published, wantedScene = null) {
   const byId = new Map();
   for (const shot of previous?.shots || []) {
     if (shot && shot.id) byId.set(shot.id, shot);
   }
   const editorOwnsPlan = samePlanRecord(previous, published);
-  const shots = (published.shots || []).map((shot) => {
+  const editorShots = Array.isArray(previous?.shots) ? previous.shots : [];
+  const publishedShots = Array.isArray(published.shots) ? published.shots : [];
+  // A node without the scope widget (an older workflow) has no declared mode
+  // to decide a shape change with, so the publish merges row by row as it
+  // always did.
+  if (editorOwnsPlan && wantedScene !== null) {
+    const editorShape = planShape(editorShots);
+    const publishedShape = planShape(publishedShots);
+    const wantedShape = wantedScene === null ? null : (wantedScene ? "scene" : "shot");
+    if (editorShape !== publishedShape) {
+      if (wantedShape === publishedShape) {
+        // The server planned in the mode the tab is set to, and the editor's
+        // project still has the other shape (an older project loaded without a
+        // re-plan): the publish's shape is the newer plan for these rows.
+        return {
+          shots: publishedShots.map((shot) =>
+            mergePublishedShot(byId.get(shot?.id), shot, { adoptShape: true })),
+          editorOwnsPlan,
+        };
+      }
+      // The publish describes the other shape, so its rows and clips belong to
+      // that older unit. The editor's plan is the shape the tab is set to (or
+      // the tab is unknown), so its rows stand.
+      return { shots: editorShots.map((shot) => ({ ...shot })), editorOwnsPlan };
+    }
+  }
+  const shots = publishedShots.map((shot) => {
     const editor = byId.get(shot?.id);
     return editorOwnsPlan ? mergePublishedShot(editor, shot) : shot;
   });
@@ -1661,7 +2140,18 @@ function applyPublishedProjectState(node, project) {
   // wholesale even when the writer produced the same text, and nothing from
   // the film it replaced survives.
   const regenerated = Boolean(project.script_regenerated);
-  let { shots, editorOwnsPlan } = mergePublishedShots(previous, project);
+  // The tab's current mode is the shape the editor wants one row to describe.
+  // A publish planned in that mode can replace a row that still has the other
+  // shape; one planned in the other mode cannot. A node without the widget
+  // has no declared mode, so null keeps the old row-by-row merge.
+  const scopeWidget = widget(node, "shot_scope");
+  const writtenScope = applyWriterShotScope(node, project);
+  const wantedScene = writtenScope
+    ? writtenScope === "scene"
+    : scopeWidget
+      ? String(scopeWidget.value || "shot").trim().toLowerCase() === "scene"
+      : null;
+  let { shots, editorOwnsPlan } = mergePublishedShots(previous, project, wantedScene);
   // A writer run can replace the plan without the transient marker (for
   // example a project processed from an existing screenplay). A changed write
   // record still says this publish is a new film, not a render update.
@@ -1688,6 +2178,16 @@ function applyPublishedProjectState(node, project) {
     shots = shots.filter((shot) => !deleted.has(shot?.id));
     next.shots = shots;
   }
+  // A stale scene publish must not cover rows whose lead was pinned back to
+  // the editor's plan: only a lead that kept its scene bookkeeping owns the
+  // rows that point at it.
+  const sceneLeads = new Set(
+    shots.filter((shot) => shot?.scene_lead_duration).map((shot) => shot.id),
+  );
+  for (const shot of shots) {
+    if (shot?.covered_by && !sceneLeads.has(shot.covered_by)) delete shot.covered_by;
+  }
+  clearCoveredSceneMembers(shots);
   if (regenerated) {
     // The old cards and the export link describe the film being replaced;
     // the references publish that follows fills the cards from the new
@@ -1731,6 +2231,16 @@ function applyPublishedProjectState(node, project) {
     );
   }
   if (!regenerated && deleted.size) {
+    // A deleted scene lead takes its scene span with it: the rows it covered
+    // come back as ordinary placeholders instead of staying hidden.
+    const survivingLeads = new Set(
+      next.shots.filter((shot) => shot?.scene_lead_duration).map((shot) => shot.id),
+    );
+    for (const shot of next.shots) {
+      if (shot?.covered_by && !survivingLeads.has(shot.covered_by)) {
+        delete shot.covered_by;
+      }
+    }
     // The ownership branch above rebuilds the order for the editor's plan; a
     // publish that carries a new plan still has to drop the deleted ids.
     next.order = next.shots.map((shot) => shot.id).filter(Boolean);
@@ -2129,8 +2639,7 @@ function writeCard(title) {
 }
 
 // Screenplay Settings and Story Builder fold away, and the state follows the
-// node instance
-// while the pane is rebuilt.
+// node instance while the pane is rebuilt.
 function makeCollapsible(card, node, key) {
   // The fold rule is scoped to this class: plain cards have no head to reopen them.
   card.classList.add("h3t-collapsible");
@@ -2221,7 +2730,26 @@ function buildCastEditor(node, kind) {
   const listBox = el("div", "h3t-write-list");
   card.appendChild(listBox);
   let rendered = null;
-  const fields = readJsonList(node, "write_craft_fields");
+  let fields = readJsonList(node, "write_craft_fields");
+  if (!fields.length) {
+    // A workflow saved before the fields were populated restores its old empty
+    // widget over the new default. Hydrate the widget once from the schema so
+    // the Character Craft fields persist with the next save.
+    try {
+      const parsed = JSON.parse(String(declaredInputOptions(
+        node, "write_craft_fields")?.default || "[]"));
+      if (Array.isArray(parsed)) fields = parsed;
+    } catch (error) {
+      fields = [];
+    }
+    if (fields.length) {
+      const fieldWidget = widget(node, "write_craft_fields");
+      if (fieldWidget) {
+        fieldWidget.value = JSON.stringify(fields);
+        fieldWidget.callback?.(fieldWidget.value, app.canvas, node);
+      }
+    }
+  }
   const choices = readJsonList(node, "write_setting_choices");
 
   const chipBox = el("div", "h3t-write-chips");
@@ -2640,6 +3168,14 @@ function requestWrite(node) {
   });
 }
 
+// The Screenplay Settings card alone, so the Write tab test can build it
+// without the rest of the pane (the assets and the writer box need a project).
+function screenplaySettingsCard(node) {
+  const card = writeCard("Screenplay Settings");
+  card.appendChild(writeRows(node, SCREENPLAY_SETTINGS));
+  return card;
+}
+
 function buildWritePane(node) {
   const state = node?._h3t;
   const pane = state?.writePane;
@@ -2669,12 +3205,7 @@ function buildWritePane(node) {
 
 
   const settingsGrid = el("div", "h3t-write-grid");
-  const settingsCard = writeCard("Screenplay Settings");
-  settingsCard.appendChild(writeRows(node, [
-    "write_auto_capitalize", "script_override_mode",
-    "write_output_format", "write_aspect_ratio", "write_trigger_words",
-    "write_style_preset", "write_custom_style",
-  ]));
+  const settingsCard = screenplaySettingsCard(node);
   const storyCard = writeCard("Story Builder");
   storyCard.appendChild(writeRows(node, [
     "write_story_genre", "write_story_structure", "write_story_flow",
@@ -2739,9 +3270,18 @@ function buildWritePane(node) {
 // The input's declared type, from the same node schema the frontend builds the
 // widgets from. The widget's own options cannot answer this: a float may carry
 // any step, or none at all.
-function declaredInputType(node, name) {
+function declaredInputSpec(node, name) {
   const data = node?.constructor?.nodeData || node?.nodeData || {};
-  const spec = data?.input?.required?.[name] ?? data?.input?.optional?.[name];
+  return data?.input?.required?.[name] ?? data?.input?.optional?.[name];
+}
+
+function declaredInputOptions(node, name) {
+  const spec = declaredInputSpec(node, name);
+  return Array.isArray(spec) ? spec[1] : spec;
+}
+
+function declaredInputType(node, name) {
+  const spec = declaredInputSpec(node, name);
   const type = Array.isArray(spec) ? spec[0] : spec?.type;
   return typeof type === "string" ? type.toUpperCase() : "";
 }
@@ -3471,6 +4011,14 @@ function shotLocalNumber(shot, shots) {
   let local = 0;
   for (const item of shots || []) {
     if (item.section !== shot.section) continue;
+    if (isPlannedScene(item)) {
+      // A scene row stands for all of its members, so it advances the
+      // section's numbering by its member count, not by one.
+      const at = item.scene_shots.findIndex((member) => member?.id === shot.id);
+      if (at >= 0) return local + at + 1;
+      local += item.scene_shots.length;
+      continue;
+    }
     local += 1;
     if (item.id === shot.id) return local;
   }
@@ -4217,9 +4765,9 @@ function renderInspector(node) {
   };
 
   if (shot) {
-    // The clip panel owns the shot's seed, its full regenerate, its extension
-    // and a fresh seed. Regenerate rebuilds the whole clip from that seed; Extend
-    // continues from an edge and generates only the seconds it owes.
+    // The clip panel owns the shot's seed, its full regenerate, its edge
+    // apply and a fresh seed. Regenerate rebuilds the whole clip from that
+    // seed; Apply re-renders the whole clip from its edge.
     const clip = el("div", "h3t-inspector-section");
     const seedRow = el("div", "h3t-inspector-seed");
     seedRow.appendChild(el("label", "", "Seed"));
@@ -4272,12 +4820,12 @@ function renderInspector(node) {
     // Only the seconds an edge gained: the clip's own material is never
     // rendered again, so the extension continues from its edge. The button
     // stays in place and greys out while there is nothing to add.
-    const apply = el("button", "h3t-shot-apply", "Extend");
+    const apply = el("button", "h3t-shot-apply", "Apply");
     apply.type = "button";
     apply.disabled = pending <= 0.0005;
     apply.title = pending > 0.0005
-      ? `Generate only the ${pending.toFixed(2)}s this clip was extended by, continuing from its edge instead of rendering it again`
-      : "Drag a clip's edge to add seconds, then press Extend";
+      ? `Re-render this clip from its edge, keeping the ${pending.toFixed(2)}s it was extended by instead of generating a separate continuation`
+      : "Drag a clip's edge to change its length, then press Extend; the whole clip is re-rendered from the new edge";
     apply.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -4297,8 +4845,8 @@ function renderInspector(node) {
     clip.appendChild(el(
       "div", "h3t-inspector-hint",
       pending > 0.0005
-        ? `This clip is ${pending.toFixed(2)}s longer than its rendered material. Extend generates only those seconds, continuing from the clip's edge.`
-        : "Regenerate rebuilds the entire clip. To add seconds, drag a clip's edge, then press Extend.",
+        ? `This clip is ${pending.toFixed(2)}s longer than its rendered material. Extend re-renders the whole clip from its edge; no separate continuation is generated.`
+        : "Regenerate rebuilds the entire clip. To change its length, drag a clip's edge, then press Extend.",
     ));
     host.appendChild(clip);
 
@@ -4582,7 +5130,7 @@ function renderShotsPane(node) {
       main.appendChild(el("span", "h3t-shot-edited", "edited"));
     }
     // The clip panel on the Timeline owns the seed, Regenerate, New seed and
-    // Extend; this list keeps the description editor and its row.
+    // Apply; this list keeps the description editor and its row.
     const buttons = el("div", "h3t-shot-buttons");
     const edit = el("button", "h3t-shot-rerender", "✎");
     edit.type = "button";
@@ -4643,7 +5191,7 @@ function shotDescriptionBlock(node, shot, shots, display = null) {
     if (shotPendingExtension(shot) > 0.0005) {
       host.appendChild(el(
         "div", "h3t-shot-desc-note",
-        "Extend feeds this prompt plus a continuation cue for the seconds this clip still owes.",
+        "Extend re-renders the whole clip from its edge with this prompt fed exactly as written.",
       ));
     }
     host.appendChild(el("div", "h3t-shot-desc-head", "Full description"));
@@ -4651,7 +5199,10 @@ function shotDescriptionBlock(node, shot, shots, display = null) {
       "p", "h3t-shot-desc-text",
       shotFullDescription(shot, shots) || "Nothing is written for this shot yet.",
     ));
-    const beats = shotBeatsText(storyBeatSource(node), shot.index);
+    // A scene row carries the writer's combined block instead of a per-shot
+    // block; read that first so the scene shows every beat inside it.
+    const beats = String(shot.scene_beats || "").trim()
+      || shotBeatsText(storyBeatSource(node), shot.index);
     host.appendChild(el("div", "h3t-shot-desc-head", "Story beats"));
     host.appendChild(el(
       "p", "h3t-shot-desc-text h3t-shot-beats",
@@ -4871,7 +5422,12 @@ function effectiveShotSeed(node, shot) {
     if (Number.isFinite(custom)) return Math.max(0, Math.trunc(custom));
   }
   const base = Number(widget(node, "seed")?.value ?? 0) || 0;
-  return Math.max(0, Math.trunc(base) + (Number(shot?.index) || 1) - 1);
+  // One seed per scene: every shot in a scene samples with the scene's first
+  // shot number, so a cut inside the scene does not restart its look.
+  const shots = node?._h3t?.project?.shots || [];
+  const group = planSceneGroups(shots).find((members) => members.includes(shot));
+  const lead = group?.[0] || shot;
+  return Math.max(0, Math.trunc(base) + (Number(lead?.index) || 1) - 1);
 }
 
 function newShotSeed() {
@@ -5569,8 +6125,8 @@ function drawAdjustmentLane(node, ctx, width) {
 
 // The seconds a clip's edges gained past its rendered material are drawn as a
 // hatched band, so an extended clip never reads as finished material: the band
-// is the part H3 still has to generate, and Extend in the clip's panel fills
-// it.
+// marks the seconds the timeline gained, and Apply re-renders the whole clip
+// from its edge.
 function drawShotExtension(ctx, node, shot, left, top, width, height) {
   const head = Math.max(0, Number(shot?.extend_head) || 0);
   const tail = Math.max(0, Number(shot?.extend_tail) || 0);
@@ -5717,6 +6273,29 @@ function drawTimeline(node) {
         if (shotIndex > 0) ctx.fillRect(left + 1, shotTop + 2, 3, shotHeight - 4);
         ctx.fillRect(right - 4, shotTop + 2, 3, shotHeight - 4);
       }
+      // A scene block keeps its internal beat cuts visible before a render: the
+      // plan says where the members meet, so the timeline can show them now.
+      const sceneCuts = Array.isArray(shot.scene_cuts) ? shot.scene_cuts : [];
+      if (sceneCuts.length && blockWidth > 10) {
+        ctx.save();
+        ctx.strokeStyle = selected ? "rgba(169,224,184,.85)" : "rgba(220,235,255,.5)";
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 2]);
+        for (const offset of sceneCuts) {
+          const cutAt = shotSceneCutTime(shot, offset);
+          if (cutAt === null) continue;
+          const cutX = Math.round(xForTime(node, cutAt)) + 0.5;
+          if (cutX <= left + 2 || cutX >= right - 2) continue;
+          ctx.beginPath();
+          ctx.moveTo(cutX, shotTop + 3);
+          ctx.lineTo(cutX, shotTop + shotHeight - 3);
+          ctx.stroke();
+          ctx.fillRect(cutX - 2.5, shotTop + 1, 4, 3);
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
       if (blockWidth > 26) {
         ctx.save();
         ctx.beginPath();
@@ -5724,7 +6303,11 @@ function drawTimeline(node) {
         ctx.clip();
         ctx.fillStyle = palette.text;
         ctx.font = "600 11px system-ui, sans-serif";
-        const label = blockWidth > 78 ? `${shot.label} · ${Number(shot.duration).toFixed(1)}s` : String(shot.index);
+        const cutsLabel = sceneCuts.length
+          ? ` · ${sceneCuts.length} cut${sceneCuts.length === 1 ? "" : "s"}` : "";
+        const label = blockWidth > 78
+          ? `${shot.label} · ${Number(shot.duration).toFixed(1)}s${blockWidth > 150 ? cutsLabel : ""}`
+          : String(shot.index);
         ctx.fillText(label, left + 7, shotTop + 16);
         if (blockWidth > 90 && shot.prompt) {
           ctx.fillStyle = status === "placeholder" ? "#78849a" : "#9fb3a8";
@@ -5921,21 +6504,53 @@ function monitorMediaUrl(shot) {
   return `${url}${url.includes("?") ? "&" : "?"}rev=${encodeURIComponent(stamp)}`;
 }
 
+// The source-time window a clip exposes: its rendered media, less the material
+// trimmed off each end. The timeline slot can be longer than this while an
+// extension is still owed; the monitor samples the window across the slot then.
+function shotSourceWindow(shot) {
+  const duration = Math.max(0.001, Number(shot?.duration) || 0);
+  const trimIn = Math.max(0, Number(shot?.trim_in) || 0);
+  const trimOut = Math.max(0, Number(shot?.trim_out) || 0);
+  const media = Number(shot?.source_duration) || 0;
+  return {
+    duration,
+    trimIn,
+    trimOut,
+    media,
+    windowSeconds: media > 0 ? Math.max(0, media - trimIn - trimOut) : 0,
+  };
+}
+
 // Where in a clip's file the playhead sits: the file keeps its media between
 // trim_in and source_duration - trim_out. A slot longer than that material (a
 // head or tail extension still to generate) samples the short window across the
 // slot and holds the last frame, exactly as the export does.
 function shotSourceTime(shot, seconds) {
-  const duration = Math.max(0.001, Number(shot?.duration) || 0);
+  const { duration, trimIn, media, windowSeconds } = shotSourceWindow(shot);
   const local = clamp(Number(seconds) - (Number(shot?.start) || 0), 0, duration);
-  const trimIn = Math.max(0, Number(shot?.trim_in) || 0);
-  const media = Number(shot?.source_duration) || 0;
   if (!(media > 0)) return round3(trimIn + local);
-  const windowSeconds = Math.max(
-    0, media - trimIn - Math.max(0, Number(shot?.trim_out) || 0),
-  );
   if (windowSeconds >= duration - 0.02) return round3(trimIn + local);
   return round3(trimIn + Math.min(windowSeconds, (local / duration) * windowSeconds));
+}
+
+// A scene cut is stored in the plan's source seconds, not in the trimmed slot's
+// seconds. Put it back on the timeline through the clip's own source-time
+// window: trims move it toward the head, and an extension stretches the visible
+// media across the longer slot instead of shifting the cut by extend_head. A
+// cut outside the visible media is hidden. A placeholder has no media yet, so
+// its plan offsets are already timeline offsets.
+function shotSceneCutTime(shot, sourceSeconds) {
+  const start = Number(shot?.start) || 0;
+  const source = Number(sourceSeconds) || 0;
+  const { duration, trimIn, trimOut, media, windowSeconds } = shotSourceWindow(shot);
+  if (!(media > 0)) return start + source;
+  if (source < trimIn - 0.0005 || source > media - trimOut + 0.0005) return null;
+  if (!(windowSeconds > 0.0005)) return null;
+  const local = windowSeconds >= duration - 0.02
+    ? source - trimIn
+    : (source - trimIn) * duration / windowSeconds;
+  if (local <= 0.02 || local >= duration - 0.02) return null;
+  return start + local;
 }
 
 // One clip per element, two elements in rotation: the shot after the playhead is
@@ -6979,11 +7594,11 @@ function fitTimelineAfterLayout(node) {
   state.fitOnRender = true;
 }
 
-function schedulePlan(node) {
+function schedulePlan(node, freshLengths = false) {
   const state = node._h3t;
   clearTimeout(state.planTimer);
   state.planTimer = setTimeout(() => {
-    rebuildProject(node, true);
+    rebuildProject(node, true, freshLengths);
     writeProject(node);
     renderAll(node);
   }, 250);
@@ -7663,6 +8278,9 @@ function adoptProject(node, payload, options = {}) {
   // The project file is authoritative: its settings come back before the plan
   // is rebuilt, so the timeline matches the folder that was opened.
   applyProjectSettings(node, payload.settings);
+  // The writer's recorded list decides the tab's unit; a project opened
+  // without one keeps whatever settings the folder carries.
+  applyWriterShotScope(node, state.project);
   state.assetNamesMigrated = true;
   // A loaded project whose timeline is empty is planned from the node's prompt
   // so the file opens with its shot lines. A project that was just created keeps
@@ -7680,6 +8298,16 @@ function adoptProject(node, payload, options = {}) {
       state.zoom = state.project.zoom;
     } else {
       rebuildProject(node, true);
+    }
+  } else {
+    // The project has its own timeline, but a scene-mode project saved before
+    // scenes collapsed still has one row per shot. Reconcile it now, before
+    // the timeline is drawn and the next run is queued.
+    const collapsed = collapseLoadedScenePlan(state.project, node);
+    if (collapsed !== state.project) {
+      state.project = collapsed;
+      state.selected = state.project.selected;
+      state.zoom = state.project.zoom;
     }
   }
   resetHistory(node);
@@ -8685,11 +9313,16 @@ function buildUI(node) {
     const loaded = readProject(node);
     if (loaded && Array.isArray(loaded.shots)) {
       state.project = loaded;
-      state.selected = loaded.selected || null;
-      state.zoom = clamp(Number(loaded.zoom) || DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM);
-      state.loaded = Boolean(String(loaded.project_path || "").trim()) || projectHasWork(loaded);
+      // A workflow's project is loaded after its widgets, so the tab's mode is
+      // known here: reconcile a pre-collapse scene project before the first
+      // paint, exactly as opening its folder does.
+      const reconciled = collapseLoadedScenePlan(loaded, node);
+      state.project = reconciled;
+      state.selected = reconciled.selected || null;
+      state.zoom = clamp(Number(reconciled.zoom) || DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM);
+      state.loaded = Boolean(String(reconciled.project_path || "").trim()) || projectHasWork(reconciled);
       // The view, its tab and the card folds come back with the project.
-      restoreViewState(node, loaded);
+      restoreViewState(node, reconciled);
       resetHistory(node);
     } else {
       state.loaded = false;
@@ -8895,13 +9528,16 @@ function installCollapse(node) {
 // Hook up.
 
 function hookPlanning(node) {
-  for (const name of ["prompt_text", "story_beats_text", "shot_lengths", "length_seconds", "fps"]) {
+  for (const name of ["prompt_text", "story_beats_text", "shot_lengths", "length_seconds", "fps", "shot_scope"]) {
     const item = widget(node, name);
     if (!item || item._h3tHooked) continue;
     const original = item.callback;
     item.callback = function onPlanInput() {
       const result = original?.apply(this, arguments);
-      schedulePlan(node);
+      // Shot or scene is the unit one timeline row describes. Changing it
+      // changes the plan's shape, so the rows are rebuilt from the prompt
+      // instead of keeping the old unit's lengths.
+      schedulePlan(node, name === "shot_scope");
       return result;
     };
     item._h3tHooked = true;
@@ -8917,6 +9553,16 @@ function hookSettingWrites(node) {
     const original = item.callback;
     item.callback = function onSettingChanged() {
       const result = original?.apply(this, arguments);
+      // A change to the unit is an explicit override of the writer's record:
+      // store it there, so planning and rendering read the same value the tab
+      // shows instead of silently ignoring the edit.
+      if (item.name === "shot_scope") {
+        const state = node._h3t;
+        const scope = String(item.value || "").trim().toLowerCase();
+        if (state?.project?.write && (scope === "shot" || scope === "scene")) {
+          state.project.write.shot_scope = scope;
+        }
+      }
       // The Models tab saves globally; everything else belongs to the project.
       if (isModelSetting(item.name)) scheduleModelSettingsSave(node);
       else scheduleProjectFileSave(node);
@@ -9043,6 +9689,8 @@ export {
   deleteShot,
   laneGapClick,
   buildControl,
+  buildPane,
+  buildWritePane,
   buildReferenceNotice,
   closeLightbox,
   collectModelSettings,
@@ -9060,6 +9708,9 @@ export {
   needsCrossfadeWarning,
   PAD,
   planShots,
+  collapseScenePlan,
+  mergeScenePrompt,
+  planSceneGroups,
   plannedPromptSignature,
   RULER_H,
   shotsNeedPlannedPrompts,
@@ -9067,6 +9718,7 @@ export {
   loadModelSettings,
   loadProject,
   locationSettingChoices,
+  collapseLoadedScenePlan,
   mergeProject,
   mergePublishedAssets,
   moveShotTo,
@@ -9110,6 +9762,8 @@ export {
   scheduleProjectFileSave,
   setManagerError,
   setPlayhead,
+  SCREENPLAY_SETTINGS,
+  screenplaySettingsCard,
   setProjectFileState,
   shotAtTime,
   shotEdgeNote,
@@ -9122,6 +9776,7 @@ export {
   adjustmentAt,
   normalizeAdjustment,
   updateHeader,
+  widgetTab,
   workflowId,
   writePreviewHtml,
   writePreviewScript,
