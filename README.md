@@ -86,6 +86,8 @@ keeps its plan, its settings and everything it generated.
 #### Film Auteur Studio
 
 Seven views in the node head, and every one of them remembers its state in the project.
+The **⛶** beside **Re-plan** (the same icon as the monitor's fullscreen button) fills the
+whole ComfyUI window with the studio; press it again or Escape to return it to the node.
 Each view name has a circled **i** on its right that opens that tab's own instructions;
 click outside, press Escape, or choose **Got it** to close them:
 
