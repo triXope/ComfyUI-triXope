@@ -20,6 +20,8 @@ import torch.nn.functional as F
 
 from comfy.nested_tensor import NestedTensor
 
+from .core import FRAME_PER_TOKEN, video_frames_for_latents
+
 FPS = 24
 AUDIO_LATENT_FPS = 40
 FRAMES_PER_GROUP = 17
@@ -69,11 +71,8 @@ def on_grid(latent_t):
     return snap_latents(latent_t) == latent_t
 
 
-# Frames covered by each latent step, indexed by step % 5. Mirrors FRAME_PER_TOKEN in
-# comfy/ldm/minimax/model.py: every fifth step spans ONE frame and the rest span four.
-FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
-
-
+# Frames covered by each latent step, indexed by step % 5. The one H3 copy lives
+# with the step math in core.py, so this module cannot drift from it.
 def frame_at_latent(k):
     """First pixel frame of latent step `k`, for ANY k.
 
@@ -86,8 +85,7 @@ def frame_at_latent(k):
     k = int(k)
     if k <= 0:
         return 0
-    full, rem = divmod(k, len(FRAME_PER_TOKEN))
-    return full * sum(FRAME_PER_TOKEN) + sum(FRAME_PER_TOKEN[:rem])
+    return video_frames_for_latents(k)
 
 
 

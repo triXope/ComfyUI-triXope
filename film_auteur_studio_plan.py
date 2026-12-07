@@ -97,6 +97,38 @@ def _timeline_int(value, fallback=0):
         return fallback
 
 
+def _project_transitions(project):
+    """The project's effect transitions, de-duplicated by clip pair."""
+    raw = project.get("transitions") if isinstance(project, dict) else None
+    seen = set()
+    kept = []
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        left = str(entry.get("from") or "").strip()
+        right = str(entry.get("to") or "").strip()
+        text = str(entry.get("mode") or entry.get("type") or "").strip().lower()
+        text = " ".join(text.replace("-", " ").replace("_", " ").split())
+        if text in ("crossfade", "cross fade"):
+            mode = "cross dissolve"
+        elif text in ("dip to colour", "dip colour"):
+            mode = "dip to color"
+        elif text in ("morphcut", "morph"):
+            mode = "morph cut"
+        elif text in ("cross dissolve", "dip to color", "morph cut"):
+            mode = text
+        else:
+            continue
+        if not left or not right or left == right:
+            continue
+        pair = (left, right)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        kept.append({"from": left, "to": right, "mode": mode})
+    return kept
+
+
 def _timeline_items(value):
     """A list or tuple as a list; any other saved value is an empty list."""
     return list(value) if isinstance(value, (list, tuple)) else []
@@ -186,7 +218,7 @@ def _clause_heads_camera(clause):
 # Fields the timeline owns for a shot. Re-planning keeps them so a re-queue does
 # not forget which shots are already rendered, how they are graded, or the text
 # the user rewrote for them.
-_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx",
+_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "latent_file", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx", "effects",
                     "volume", "preview_prompt", "scene_prompt", "scene_beats")
 
 #: Fields that describe media, not the plan. One row per shot and one row per
@@ -194,7 +226,8 @@ _KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image",
 #: clip instead of marking the new unit rendered with it.
 _SCENE_SHAPE_CLIP_FIELDS = (
     "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
-    "keyframe", "hash", "upscaled", "dlss5", "audio_file", "audio_url",
+    "keyframe", "hash", "upscaled", "dlss5", "latent_file",
+    "audio_file", "audio_url",
     "audio_samples", "audio_sample_rate", "audio_attempt", "source_duration",
     "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
     "error", "conditioning_prompt", "preview_prompt", "start", "end",
@@ -312,6 +345,38 @@ def has_color_fx(value):
     return any(abs(amount) > 1e-6 for amount in normalize_color_fx(value).values())
 
 
+#: Optical effects a clip carries on top of its grade: black-and-white film
+#: grain, animated vertical scan lines, gate weave, colour fringing, a blurred
+#: border and a vignette. Each is off at zero, so an untouched clip is passed
+#: through unchanged. ``scan_lines`` is a count, not a fraction.
+SHOT_EFFECT_KEYS = (
+    "grain", "scan_lines", "gate_weave", "aberration", "edge_blur", "vignette",
+)
+_SHOT_EFFECT_LIMITS = {
+    "grain": (0.0, 1.0),
+    "scan_lines": (0.0, 24.0),
+    "gate_weave": (0.0, 1.0),
+    "aberration": (0.0, 1.0),
+    "edge_blur": (0.0, 1.0),
+    "vignette": (0.0, 1.0),
+}
+
+
+def normalize_shot_effects(value):
+    """One clip's optical effects, every control inside its range and off."""
+    value = value if isinstance(value, dict) else {}
+    effects = {
+        key: _fx_value(value.get(key), *_SHOT_EFFECT_LIMITS[key])
+        for key in SHOT_EFFECT_KEYS
+    }
+    effects["scan_lines"] = float(int(round(effects["scan_lines"])))
+    return effects
+
+
+def has_shot_effects(value):
+    return any(abs(amount) > 1e-6 for amount in normalize_shot_effects(value).values())
+
+
 def shot_opacity(shot):
     """A clip's opacity, 1.0 when it was never set."""
     try:
@@ -357,14 +422,15 @@ def normalize_adjustment(entry):
         "end": round(max(start + 0.1, end), 3),
         "strength": round(max(0.0, min(1.0, strength)), 3),
         "color_fx": normalize_color_fx(entry.get("color_fx")),
+        "effects": normalize_shot_effects(entry.get("effects")),
     }
 
 
 def adjustment_at(project, seconds):
-    """(grade, strength) of the adjustment layer over this moment, or None.
+    """(grade, strength, effects) of the adjustment layer here, or None.
 
-    The layer sits above every video track, so its grade applies to whatever the
-    tracks below composited to, never to one clip of them.
+    The layer sits above every video track, so its grade and effects apply
+    to whatever the tracks below composited to, never to one clip of them.
     """
     moment = _timeline_number(seconds, None)
     if moment is None:
@@ -377,9 +443,11 @@ def adjustment_at(project, seconds):
         span = normalize_adjustment(entry)
         if moment + 0.0005 < span["start"] or moment >= span["end"] - 0.0005:
             continue
-        if span["strength"] <= 0.001 or not has_color_fx(span["color_fx"]):
+        if span["strength"] <= 0.001 or not (
+            has_color_fx(span["color_fx"]) or has_shot_effects(span["effects"])
+        ):
             continue
-        best = (span["color_fx"], span["strength"])
+        best = (span["color_fx"], span["strength"], span["effects"])
     return best
 
 
@@ -1657,6 +1725,9 @@ def merge_project(state, shots, fps, name=""):
         entry["start"] = round(
             max(0.0, _timeline_number(entry.get("start"), 0.0)), 3,
         )
+        # A trimmed clip keeps the full-source latent it was saved with:
+        # the Timeline's Upscale slices it to the clip's trim window, so a
+        # merged project does not lose the latent the clip still uses.
         # The editor's merge flag, not project data.
         entry.pop("lengthsExplicit", None)
         merged.append(entry)
@@ -1741,6 +1812,21 @@ def merge_project(state, shots, fps, name=""):
     # editor must not drop the shot list whose scope decides the next plan.
     if isinstance(state.get("write"), dict):
         project["write"] = dict(state["write"])
+    # The colour a dip-to-color transition fades through belongs to the film
+    # too: a merge from the editor must not drop the colour the picker saved,
+    # or every dip would fall back to black after one queue.
+    dip_color = str(state.get("dip_color") or "").strip()
+    if (len(dip_color) == 7 and dip_color.startswith("#")
+            and all(char in "0123456789abcdefABCDEF" for char in dip_color[1:])):
+        project["dip_color"] = dip_color
+    # Effect transitions are attached to a pair of clips, not to the H3
+    # transition mode. They are timeline edits, so a merge must carry them
+    # exactly like clips, adjustments and the dip colour.
+    transitions = state.get("transitions")
+    if isinstance(transitions, list):
+        kept = _project_transitions({"transitions": transitions})
+        if kept:
+            project["transitions"] = kept
     return project
 
 

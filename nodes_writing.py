@@ -1974,6 +1974,23 @@ CORE RULES FOR THE BODY:
 OUTPUT EXECUTION: Output only the entries, no greetings, notes or summaries.
 """
 
+CHARACTER_VOICE_PROMPT = """You are an expert Voice Director and Casting Director for AI speech synthesis. You are given character profiles from a screenplay: age, build, ethnicity, physical bearing, wardrobe and any role or personality notes. From those descriptions alone, write the SOUND of each character's speaking voice for a short spoken reference take.
+
+HOW YOUR OUTPUT IS USED: each `Voice:` line is handed to the voice model as that character's vocal identity, alongside the portrait prompt that feeds their face and wardrobe. The take is one casual greeting spoken to a friend, so the voice must sound like it belongs to that body and that person, not like a narrator reading copy.
+
+CORE RULES FOR EACH VOICE:
+1. Describe only audible qualities: pitch and range, timbre and resonance, breathiness or rasp, nasality, pace and rhythm, articulation, accent or dialect, volume and projection, apparent age and gender presentation, and the emotional temperature the character brings to a casual greeting. Never describe appearance, wardrobe, backstory, plot or dialogue.
+2. Ground every choice in the profile: age, build, background and temperament shape the sound (a frail elder is not a booming baritone; a guarded drifter does not chirp). Where the profile leaves a gap, infer what fits the character, the era and the tone.
+3. Write one or two sentences, 20-60 words, in plain present-tense prose: no quotation marks, no labels, no lists and no instructions such as "make it" or "should sound".
+4. Never use a pipe character inside a description.
+
+MANDATORY ENTRY FORMAT:
+Name: [EXACT CHARACTER NAME] - [voice description] |
+Each entry terminates with a single pipe. Never use a pipe inside an entry.
+
+OUTPUT EXECUTION: Output only the entries, no greetings, notes or summaries.
+"""
+
 # ---------------------------------------------------------------- prop_list
 PROP_STAGE1_PROMPT = """You are an expert Prop Master and Screenplay Analyst. Your task is to analyze screenplays or scripts provided by the user and extract complete, fully detailed descriptions for every crucial object, prop, or key item that plays a significant role in the narrative.
 
@@ -2765,6 +2782,14 @@ def _clean_block(text):
     t = re.sub(r"[ \t]+\n", "\n", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
+
+
+def _clean_voice_description(text):
+    """One line of audible-only prose, safe as a ``Voice:`` entry line."""
+    t = " ".join(_clean_block(text).split())
+    if len(t) > 400:
+        t = t[:400].rsplit(" ", 1)[0].rstrip(" ,;:.") + "."
+    return t
 
 
 def _parse_sections(text):
@@ -4488,6 +4513,18 @@ class ScreenplayFormatterNode:
                 f"{style_line}CHARACTER PROFILES:\n{profile_text}", model, url)
             bodies = {_norm(n): b for n, b in _parse_header_entries(res2, ["Name"])}
 
+        voices = {}
+        if use_llm and profiles:
+            print("  ├─ [Character Pipeline] Running Stage 3: Voice Sound Profiles...")
+            voice_profiles = "\n\n".join(f"Name: {n} - {d} |" for n, d in profiles)
+            res3 = self._call_ollama_api(
+                f"{CHARACTER_VOICE_PROMPT}\n\nCHARACTER PROFILES:\n{voice_profiles}",
+                model, url)
+            voices = {
+                _norm(n): _clean_voice_description(v)
+                for n, v in _parse_header_entries(res3, ["Name"])
+            }
+
         entries = []
         for name, desc in profiles:
             asset = registry.add(KIND_CHARACTER, name, desc, display=name)
@@ -4498,8 +4535,11 @@ class ScreenplayFormatterNode:
                 if use_llm and stage1_text:
                     print(f"  ├─ ⚠️ No Stage 2 body for {asset['name']}; using template body.")
                 body = self._character_body_fallback(desc)
+            voice = voices.get(asset["name"], "")
+            voice_line = f"Voice: {voice}\n" if voice else ""
             entries.append(
                 f"Name: {asset['display']}\n"
+                f"{voice_line}"
                 f"{_build_character_entry(body, tw, style_text)}"
             )
         return entries
@@ -4706,7 +4746,8 @@ class ScreenplayFormatterNode:
             return [str(v).strip() for v in value if str(v).strip()]
         return []
 
-    def _screenplay_source_blocks(self, script):
+    @staticmethod
+    def _screenplay_source_blocks(script):
         """Group screenplay lines into typed visual/action and dialogue blocks."""
         lines = script.splitlines()
         blocks = []

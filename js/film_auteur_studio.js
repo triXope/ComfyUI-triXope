@@ -3,8 +3,8 @@
 // The DOM widget fills the node: project header, monitor + transport, a canvas
 // timeline of shots, tabs over the Film Auteur H3 and H3 Upscaler settings that
 // drive rendering, and References/Storyboards tabs for the generated assets
-// (click a container to open its thumbnail bin, then click a thumbnail to view
-// it fullscreen). The header's Project Manager creates, opens and deletes the
+// (one card per asset, with a placeholder until it is generated and its name
+// below; click a card to view it fullscreen). The header's Project Manager creates, opens and deletes the
 // projects; a project only opens once one is loaded.
 //
 // Every native widget is hidden and drawn as a DOM control in its tab, so the
@@ -24,7 +24,7 @@ const NODE_TYPE = "triXope FilmAuteurStudio";
 // Says which build the browser actually loaded: a stale cache or a second copy
 // of the pack in custom_nodes shows up here as an older marker (or none), which
 // is a different problem from the editor itself misbehaving.
-const BUILD = "2026-11-20.status-top-center";
+const BUILD = "2026-12-07.source-picker";
 // Only the browser needs this line: node tooling imports the module to read
 // its exported helpers and expects a clean stdout, so it stays silent there.
 if (typeof process === "undefined") {
@@ -39,8 +39,9 @@ const DOM_NAME = "film_auteur_studio_editor";
 const HIDDEN_WIDGETS = new Set([
   "project_json", "ui_action", "write_craft_fields", "write_setting_choices",
   // The script comes in through the script_override socket; this widget stays
-  // only as the stored fallback the Screenwriter reads.
-  "script_override_text",
+  // only as the stored fallback the Screenwriter reads. The source files behind
+  // the folder buttons are copied into the project folder and saved with it.
+  "script_override_text", "script_text_file", "script_audio_file",
   // Written by the screenwriter, never typed: the prompt, the beats and the
   // film length come back from the writing pass.
   "prompt_text", "story_beats_text", "length_seconds",
@@ -49,12 +50,25 @@ const HIDDEN_WIDGETS = new Set([
   // Retired slot: the writing pass keeps its cache in the project's write
   // record, and with no tab it would otherwise be drawn on Advanced.
   "write_stored_generation",
+  // Retired: Film Auteur Studio applies no colour-continuity guard. The slot
+  // stays in the node so existing workflows keep their saved widget order, and
+  // it is hidden so the Color FX tab never offers a control that does nothing.
+  "color_guard",
+  // The old Audio Drive boolean is behind the dropdown now; the file is the
+  // project's copy of the audio chosen with Load from file.
+  "audio_drive", "audio_drive_file",
+]);
+// Hidden values that still belong in h3_project.json: the source files chosen
+// with a folder button. Other hidden widgets are workflow-only or global.
+const PROJECT_CARRIED_HIDDEN = new Set([
+  "script_text_file", "script_audio_file", "audio_drive_file",
 ]);
 // Inside the Upscale tab these are the H3 Upscaler's own seed controls, so
 // they read like the original node instead of "Upscale Seed".
 const LABELS = {
   script_override_mode: "Script Override",
   script_override_text: "Script override text",
+  audio_drive_mode: "Audio Drive",
   write_raw_script: "Raw script",
   prompt_text: "prompt",
   story_beats_text: "story_beats",
@@ -68,6 +82,13 @@ const LABELS = {
   write_story_premise: "Premise",
   write_story_duration: "Target Duration (minutes)",
 };
+// The real controls and their help copy read these names from here, so a
+// renamed action cannot leave the instructions describing a button that is gone.
+const CONTROL_LABELS = Object.freeze({
+  generateReferences: "Generate References",
+  generateStoryboards: "Generate Storyboards",
+  buildPrompts: "Build prompts",
+});
 const PAD = 14;
 const RULER_H = 24;
 // The adjustment layer is a lane of its own above every video track: it holds
@@ -124,7 +145,7 @@ const shotsOnVideoTrack = (shots, index) => (shots || [])
 const SCENE_MEMBER_MEDIA_FIELDS = [
   "segment", "segment_url", "thumb", "thumb_image", "frame", "hash",
   "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
-  "base_duration", "source_duration", "upscaled", "dlss5",
+  "base_duration", "source_duration", "upscaled", "dlss5", "latent_file",
   "conditioning_prompt",
 ];
 function clearCoveredSceneMembers(shots) {
@@ -170,6 +191,37 @@ function hasColorFx(fx) {
   return COLOR_FX_KEYS.some((key) => Math.abs(values[key]) > 1e-6);
 }
 
+// Effects sit on top of the grade and are deliberately separate from it: film
+// grain, vertical scan lines, gate weave, colour fringing, a blurred border and
+// a vignette. Every control is off at zero, and scan_lines is a count, not a
+// fraction. The export bakes the same six into each clip's frames.
+const SHOT_EFFECT_KEYS = [
+  "grain", "scan_lines", "gate_weave", "aberration", "edge_blur", "vignette",
+];
+const SHOT_EFFECT_LIMITS = {
+  grain: [0, 1],
+  scan_lines: [0, 24],
+  gate_weave: [0, 1],
+  aberration: [0, 1],
+  edge_blur: [0, 1],
+  vignette: [0, 1],
+};
+
+function shotEffects(value) {
+  const source = value && typeof value === "object" ? value : {};
+  const values = {};
+  for (const key of SHOT_EFFECT_KEYS) {
+    values[key] = clampFx(source[key], SHOT_EFFECT_LIMITS[key][0], SHOT_EFFECT_LIMITS[key][1]);
+  }
+  values.scan_lines = Math.round(values.scan_lines);
+  return values;
+}
+
+function hasShotEffects(effects) {
+  const values = shotEffects(effects);
+  return SHOT_EFFECT_KEYS.some((key) => Math.abs(values[key]) > 1e-6);
+}
+
 const shotOpacity = (shot) => {
   const value = Number(shot?.opacity);
   return Number.isFinite(value) ? round3(clamp(value, 0, 1)) : 1;
@@ -196,6 +248,7 @@ function normalizeAdjustment(entry) {
     end: round3(end),
     strength: round3(Number.isFinite(strength) ? clamp(strength, 0, 1) : 1),
     color_fx: shotColorFx(source.color_fx),
+    effects: shotEffects(source.effects),
   };
 }
 
@@ -205,11 +258,84 @@ function projectAdjustments(project) {
     .map(normalizeAdjustment);
 }
 
+// normalizeAdjustment returns a copy, which is right for reading a span's
+// values but wrong for the panel that edits it: changes to a copy never reach
+// the project, so its sliders would preview and save nothing. The panel edits
+// the stored entry itself, normalized in place.
+function editableAdjustment(project, id) {
+  const entries = Array.isArray(project?.adjustments) ? project.adjustments : [];
+  const key = String(id || "");
+  const entry = entries.find((item) => (
+    item && typeof item === "object" && String(item.id || "").trim() === key
+  ));
+  if (!entry) return null;
+  Object.assign(entry, normalizeAdjustment(entry));
+  return entry;
+}
+
+// Effect transitions belong to the cut between two clips. They are deliberately
+// separate from transition_mode, which is H3's setting for joining the windows
+// inside one sampled shot.
+function normalizeTransitionMode(value) {
+  const text = String(value || "").trim().toLowerCase()
+    .replace(/[-_]+/g, " ").replace(/\s+/g, " ");
+  if (text === "crossfade" || text === "cross dissolve" || text === "cross fade") {
+    return "cross dissolve";
+  }
+  if (text === "dip to color" || text === "dip to colour"
+      || text === "dip color" || text === "dip colour") {
+    return "dip to color";
+  }
+  if (text === "morph cut" || text === "morphcut" || text === "morph") {
+    return "morph cut";
+  }
+  return "";
+}
+
+function projectTransitions(project) {
+  const source = Array.isArray(project?.transitions) ? project.transitions : [];
+  const seen = new Set();
+  const kept = [];
+  for (const entry of source) {
+    if (!entry || typeof entry !== "object") continue;
+    const from = String(entry.from || "").trim();
+    const to = String(entry.to || "").trim();
+    const mode = normalizeTransitionMode(entry.mode || entry.type);
+    if (!from || !to || from === to || !mode) continue;
+    const pair = `${from}\u0000${to}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    kept.push({ from, to, mode });
+  }
+  return kept;
+}
+
+function transitionForCut(project, from, to) {
+  return projectTransitions(project).find((entry) => (
+    entry.from === String(from || "") && entry.to === String(to || "")
+  )) || null;
+}
+
+function touchingCuts(shots) {
+  const list = Array.isArray(shots) ? shots : [];
+  const cuts = [];
+  for (let index = 0; index < list.length - 1; index += 1) {
+    const left = list[index];
+    const right = list[index + 1];
+    const end = Number(left?.end) || 0;
+    const start = Number(right?.start) || 0;
+    if (Math.abs(start - end) > 0.0005) continue;
+    cuts.push({ left, right, time: round3(end), index });
+  }
+  return cuts;
+}
+
 function adjustmentAt(project, seconds) {
   let found = null;
   for (const entry of projectAdjustments(project)) {
     if (seconds + 0.0005 < entry.start || seconds >= entry.end - 0.0005) continue;
-    if (entry.strength <= 0.001 || !hasColorFx(entry.color_fx)) continue;
+    if (entry.strength <= 0.001
+        || (!hasColorFx(entry.color_fx) && !hasShotEffects(entry.effects))) continue;
     found = entry;
   }
   return found;
@@ -233,7 +359,7 @@ function fxFilter(fx, scale = 1) {
 // cool cast and a green or magenta cast are mixed into one overlay that sits
 // inside the monitor, above the video layers, exactly where the adjustment
 // layer applies in the export.
-function tintWash(clipFx, adjustment) {
+function tintWash(clipFx, adjustment, includeClip = true) {
   let red = 0;
   let green = 0;
   let blue = 0;
@@ -258,7 +384,10 @@ function tintWash(clipFx, adjustment) {
       weight += amount;
     }
   };
-  add(shotColorFx(clipFx), 1);
+  // The server frames already carry the clip's own tint. A morph overlay
+  // adds only the adjustment layer's wash, so the clip tint is not applied
+  // twice and the other clip does not hand its tint to this one.
+  if (includeClip) add(shotColorFx(clipFx), 1);
   if (adjustment) add(adjustment.color_fx, adjustment.strength);
   if (weight <= 0.001) return { color: "transparent", opacity: 0 };
   return {
@@ -271,31 +400,215 @@ function applyMonitorFx(node, shot) {
   const state = node._h3t;
   if (!state) return;
   const grade = shotColorFx(shot?.color_fx);
+  const gradeFilter = fxFilter(grade);
+  // Colour fringing is the one effect CSS cannot draw as an overlay: the video
+  // splits its own channels through the inline SVG filter beside the node.
+  const split = shotEffects(shot?.effects).aberration > 0.001;
   for (const video of state.screenVideos || []) {
-    video.style.filter = fxFilter(grade);
+    video.style.filter = split ? `${gradeFilter} url(#h3t-screen-ca)`.trim() : gradeFilter;
     video.style.opacity = shot ? String(shotOpacity(shot)) : "1";
   }
   const adjustment = adjustmentAt(state.project, Number(state.project?.playhead) || 0);
+  const adjustmentFx = shotEffects(adjustment?.effects);
+  const adjustmentScale = adjustment ? adjustment.strength : 0;
   if (state.screenStack) {
-    state.screenStack.style.filter = adjustment
+    const adjustmentGrade = adjustment
       ? fxFilter(adjustment.color_fx, adjustment.strength)
       : "";
+    // The adjustment layer's fringing covers the composite of every video
+    // track, so it rides on the stack instead of on one clip's video element.
+    const fringing = adjustmentFx.aberration * adjustmentScale > 0.001
+      ? " url(#h3t-screen-ca-adjust)" : "";
+    state.screenStack.style.filter = `${adjustmentGrade}${fringing}`.trim();
   }
   if (state.screenTint) {
-    const wash = tintWash(grade, adjustment);
+    const wash = tintWash(
+      grade, adjustment, state.screenMorph?.dataset.open !== "1",
+    );
     state.screenTint.style.background = wash.color;
     state.screenTint.style.opacity = String(wash.opacity);
   }
+  applyMonitorShotEffects(state, shot);
+  applyMonitorAdjustmentEffects(state, adjustment, adjustmentScale);
+}
+
+// A ready morph shows the node's own frames, which already carry each clip's
+// grade, effects and opacity. Drawing the monitor's effect layers over them
+// would apply the effects a second time, so they step aside exactly as the
+// clip's tint does.
+function monitorMorphBakesEffects(state) {
+  return state?.morph?.status === "ready"
+    && state.screenMorph?.dataset.open === "1";
+}
+
+// Scan lines are drawn one lane at a time rather than as one repeating
+// gradient. A single gradient translated by its own period looks frozen, so
+// every lane gets its own period, start point and direction: neighbouring
+// lines stream past each other left and right, entering one edge and leaving
+// the other, and the comb is visibly in motion like the grain and gate weave.
+function scanLineLanes(count) {
+  const lines = Math.max(0, Math.round(Number(count) || 0));
+  return Array.from({ length: lines }, (_, index) => {
+    const period = 1.7 + 0.6 * ((index * 5) % 7) / 6;
+    return {
+      period,
+      reverse: index % 2 === 1,
+      // A negative delay drops each lane somewhere along its own sweep, so the
+      // first paint already has lines spread across the frame.
+      delay: -period * (((index + 0.5) * 0.6180339887498949) % 1),
+    };
+  });
+}
+
+// The monitor previews the effects with layers of their own: an edge layer that
+// blurs its backdrop through a rounded mask, a vignette gradient, a monochrome
+// grain tile and lane-by-lane vertical scan lines. Gate weave shunts the whole
+// picture with a CSS animation so the layers move with it.
+function paintMonitorEffectLayers(layers, fx) {
+  if (layers.edge) {
+    const amount = fx.edge_blur;
+    layers.edge.dataset.on = amount > 0.001 ? "1" : "0";
+    if (amount > 0.001) {
+      const start = (Math.max(0, 1 - amount) * 100).toFixed(1);
+      const mask = `radial-gradient(ellipse at center, transparent 0 ${start}%, #000 100%)`;
+      const blur = `blur(${(2 + 10 * amount).toFixed(1)}px)`;
+      layers.edge.style.backdropFilter = blur;
+      layers.edge.style.webkitBackdropFilter = blur;
+      layers.edge.style.webkitMaskImage = mask;
+      layers.edge.style.maskImage = mask;
+    }
+  }
+  if (layers.vignette) {
+    const amount = fx.vignette;
+    layers.vignette.dataset.on = amount > 0.001 ? "1" : "0";
+    if (amount > 0.001) {
+      const start = (Math.max(0, 1 - amount) * 100).toFixed(1);
+      const dark = (0.3 + 0.68 * amount).toFixed(3);
+      layers.vignette.style.background =
+        `radial-gradient(ellipse at center, rgba(0,0,0,0) 0 ${start}%, rgba(0,0,0,${dark}) 100%)`;
+    }
+  }
+  if (layers.grain) {
+    layers.grain.dataset.on = fx.grain > 0.001 ? "1" : "0";
+    layers.grain.style.opacity = fx.grain > 0.001
+      ? String(0.18 + 0.55 * fx.grain) : "0";
+  }
+  if (layers.scan) {
+    const count = Math.round(fx.scan_lines);
+    layers.scan.dataset.on = count > 0 ? "1" : "0";
+    if (count > 0 && layers.scan.dataset.count !== String(count)) {
+      layers.scan.textContent = "";
+      layers.scan.dataset.count = String(count);
+      for (const lane of scanLineLanes(count)) {
+        const line = document.createElement("i");
+        line.style.animationName = lane.reverse
+          ? "h3t-scan-sweep-reverse" : "h3t-scan-sweep";
+        line.style.animationDuration = `${lane.period.toFixed(2)}s`;
+        line.style.animationDelay = `${lane.delay.toFixed(2)}s`;
+        layers.scan.appendChild(line);
+      }
+    }
+  }
+}
+
+function setMonitorWeave(element, amount) {
+  if (!element) return;
+  if (amount > 0.001) {
+    element.dataset.weave = "1";
+    element.style.setProperty("--h3t-weave", `${(1 + amount * 9).toFixed(2)}px`);
+    element.style.setProperty(
+      "--h3t-weave-duration", `${(0.85 - 0.55 * amount).toFixed(2)}s`,
+    );
+  } else {
+    delete element.dataset.weave;
+    element.style.removeProperty("--h3t-weave");
+    element.style.removeProperty("--h3t-weave-duration");
+  }
+}
+
+function setMonitorAberration(red, blue, amount) {
+  if (!red || !blue) return;
+  const spread = amount > 0.001 ? Math.max(1, Math.round(amount * 12)) : 0;
+  red.setAttribute("dx", String(spread));
+  blue.setAttribute("dx", String(-spread));
+}
+
+function applyMonitorShotEffects(state, shot) {
+  if (!state) return;
+  const fx = shotEffects(shot?.effects);
+  const baked = monitorMorphBakesEffects(state);
+  const signature = `${baked ? "morph" : "clip"}|${JSON.stringify(fx)}`;
+  if (state.effectPreview === signature) return;
+  state.effectPreview = signature;
+  const layers = {
+    edge: state.screenEdgeBlur,
+    vignette: state.screenVignette,
+    grain: state.screenGrain,
+    scan: state.screenScanLines,
+  };
+  if (baked) {
+    // A ready morph shows the node's frames, which already carry the clip's
+    // effects, so the monitor's layers step aside.
+    for (const layer of Object.values(layers)) {
+      if (layer) layer.dataset.on = "0";
+    }
+    setMonitorWeave(state.screenStack, 0);
+    return;
+  }
+  paintMonitorEffectLayers(layers, fx);
+  setMonitorWeave(state.screenStack, fx.gate_weave);
+  setMonitorAberration(state.screenCaFilterRed, state.screenCaFilterBlue, fx.aberration);
+}
+
+// The adjustment layer carries effects of its own, drawn on a second set of
+// layers above the stack so they cover every clip below rather than one of
+// them. Its strength dials them along with its grade, and a ready morph keeps
+// them: the node's morph frames carry only the clips' own effects.
+function applyMonitorAdjustmentEffects(state, adjustment, scale = 1) {
+  if (!state) return;
+  const values = shotEffects(adjustment?.effects);
+  const amount = adjustment ? scale : 0;
+  const fx = {
+    grain: values.grain * amount,
+    scan_lines: Math.round(values.scan_lines * amount),
+    gate_weave: values.gate_weave * amount,
+    aberration: values.aberration * amount,
+    edge_blur: values.edge_blur * amount,
+    vignette: values.vignette * amount,
+  };
+  const signature = JSON.stringify(fx);
+  if (state.adjustEffectPreview === signature) return;
+  state.adjustEffectPreview = signature;
+  paintMonitorEffectLayers({
+    edge: state.screenAdjustEdgeBlur,
+    vignette: state.screenAdjustVignette,
+    grain: state.screenAdjustGrain,
+    scan: state.screenAdjustScanLines,
+  }, fx);
+  setMonitorWeave(state.screenAdjustWeave, fx.gate_weave);
+  setMonitorAberration(state.screenCaAdjustRed, state.screenCaAdjustBlue, fx.aberration);
+}
+
+function applyMonitorTint(node, shot, includeClip) {
+  const state = node?._h3t;
+  if (!state?.screenTint) return;
+  const adjustment = adjustmentAt(state.project, Number(state.project?.playhead) || 0);
+  const wash = tintWash(
+    shotColorFx(shot?.color_fx), adjustment, includeClip,
+  );
+  state.screenTint.style.background = wash.color;
+  state.screenTint.style.opacity = String(wash.opacity);
 }
 
 // The single-track export is the only path with a defined overlap timeline, so
-// crossfade is deliberately not applied to multi-track composites.
-function needsCrossfadeWarning(project, mode) {
-  if (!project || String(mode || "").toLowerCase() !== "crossfade") return false;
-  if (videoTrackCount(project) > 1 || audioTrackCount(project) > 1) return true;
-  return (project.shots || []).some((shot) => (
-    shotVideoTrack(shot, project) > 0 || shotAudioTrack(shot, project) > 0
-  ));
+// effect transitions are deliberately not applied to multi-track composites.
+// An empty declared V2/A2 is not a composite: the clips still share one lane.
+function needsTransitionWarning(project) {
+  if (!projectTransitions(project).length) return false;
+  const shots = Array.isArray(project?.shots) ? project.shots : [];
+  const video = new Set(shots.map((shot) => shotVideoTrack(shot, project)));
+  const audio = new Set(shots.map((shot) => shotAudioTrack(shot, project)));
+  return video.size > 1 || audio.size > 1;
 }
 
 const TABS = [
@@ -312,7 +625,7 @@ const TABS = [
 
 // These were settings tabs; they are top-level views now, so their panes are
 // built next to the settings panes but have no button in the settings tab bar.
-const VIEW_PANES = ["references", "storyboards", "shots"];
+const VIEW_PANES = ["references", "storyboards", "blocking", "shots"];
 const SETTINGS_TABS = new Set(TABS.map((tab) => tab.id));
 
 // The Screenwriter tab's settings. SCREENPLAY_SETTINGS is the Screenplay
@@ -321,7 +634,7 @@ const SETTINGS_TABS = new Set(TABS.map((tab) => tab.id));
 const SCREENPLAY_SETTINGS = [
   "write_auto_capitalize", "script_override_mode",
   "write_output_format", "write_aspect_ratio", "write_trigger_words",
-  "write_style_preset", "write_custom_style",
+  "write_style_preset", "write_custom_style", "shot_scope",
 ];
 const WRITE_SETTINGS = [
   ...SCREENPLAY_SETTINGS,
@@ -337,13 +650,13 @@ function assignTab(tab, names) {
 }
 assignTab("models", "video_model image_model_file h3_clip text_clip video_vae_file image_vae_file audio_vae_file weight_dtype distribution_mode manual_unet_device manual_clip_device manual_vae_device model_attention_backend turbo_lora turbo_lora_strength video_loras_json upscale_lora upscale_lora_strength location_lora location_lora_strength image_loras_json");
 assignTab("write", WRITE_SETTINGS.join(" "));
-assignTab("references", "audio_drive");
+assignTab("references", "audio_drive audio_drive_mode");
 assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha fps");
 assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity sliding_windows window_frames_mode window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
 assignTab("upscale", "upscale_mode latent_upscale_model pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
 assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard");
 assignTab("dlss", "enable_dlss5 upscaling_mode nr_preset nr_style nr_intensity local_tone_strength local_structure_strength skin_structure_strength automatic_mask dlss_model_preset motion scene_change_threshold warmup_frames runtime_dir verify_neural_rendering");
-assignTab("colorfx", "enable_colorfx enable_color_correction enable_lut_processing enable_enhancements enable_blur_effects enable_stylistic_effects tone_lock chroma_lock hdr_intensity shadow_intensity highlight_intensity gamma brightness contrast saturation enhance_color lut_name lut_strength lut_log_process sharpness edge_enhance_strength detail_enhance_strength blur_radius gaussian_blur_radius radial_blur_strength radial_blur_center_x radial_blur_center_y radial_blur_focus_spread radial_blur_steps chromatic_aberration_r_x chromatic_aberration_r_y chromatic_aberration_b_x chromatic_aberration_b_y chromatic_blur_amount simple_film_grain_intensity simple_film_grain_monochrome scanline_intensity vignette_intensity vignette_center_x vignette_center_y soft_light_opacity soft_light_blur_radius color_guard");
+assignTab("colorfx", "enable_colorfx enable_color_correction enable_lut_processing enable_enhancements enable_blur_effects enable_stylistic_effects tone_lock chroma_lock hdr_intensity shadow_intensity highlight_intensity gamma brightness contrast saturation enhance_color lut_name lut_strength lut_log_process sharpness edge_enhance_strength detail_enhance_strength blur_radius gaussian_blur_radius radial_blur_strength radial_blur_center_x radial_blur_center_y radial_blur_focus_spread radial_blur_steps chromatic_aberration_r_x chromatic_aberration_r_y chromatic_aberration_b_x chromatic_aberration_b_y chromatic_blur_amount simple_film_grain_intensity simple_film_grain_monochrome scanline_intensity vignette_intensity vignette_center_x vignette_center_y soft_light_opacity soft_light_blur_radius");
 assignTab("output", "segment_crf");
 
 // The Models tab belongs to the machine, not to one film: its choices are kept
@@ -367,17 +680,203 @@ const SECTION_START = {
   chromatic_aberration_r_x: "Stylistic Effects",
 };
 
-const PANE_NOTES = {
-  models: "Every model this node uses is loaded here; the Universal Loader is no longer part of this workflow. The video model is the base for shots, location reference videos and the upscale pass. The speed/turbo LoRA is applied first; the video LoRAs after it shape the film's look. A 360 location reference video receives only the turbo LoRA and the 360 LoRA, and the upscale pass adds its own LoRA after the video stack. text_clip is the local writer model (Qwen3.8 27B or Gemma 4 12B); Ollama is not used. These choices are saved for this machine and carry over to every project.",
-  write: "Write is the H3 Screenwriter inside this node. The story, cast, style and structure here feed the same planning stages the Screenwriter node uses, and the written shot list, beats, lengths and reference lists are stored in the project. Write/Process Screenplay queues only the writing pass and locks its result (screenplay, shot list, beats, story length and shot lengths) into the project; Edit still renders the film. A new project with no script writes automatically on its first queue. Writing again replaces the film: the previous screenplay's timeline, edited shots, rendered clips, references, storyboards and voices are cleared, while exports are kept.",
-  script: "The film's prompt and beats. The Write tab stores what its writer produced here; these fields stay editable so a manual screenplay can be planned without writing one. Split with | for independent sections; [Shot N] headers split a section into separately rendered shots. Shot lengths come from the written screenplay.",
-  shots: "Drag a clip along the timeline to move it, or hold Alt and drag to reorder the film; the space a clip leaves stays empty, exports as black frames and silence, and clicking an empty stretch closes it. Drag either end of a clip to trim it or extend it, and the clips after it shift with that edge instead of being resized (the left edge of the first clip is the timeline start). Extending re-renders the whole clip from the clip's edge frame with its references and the same 22-192 frame context window used for shot-to-shot tails, so lighting, colours, characters, props and locations carry over; the trim stays a timeline edit. Each clip's panel on the Timeline holds its seed, Regenerate (the ↻ button, which rebuilds the entire clip) and New seed; Apply there re-renders the whole clip from its edge. More in a row's lower-right corner swaps its one-line description for the exact H3 conditioning prompt the shot is fed, its full text and the story beats it renders from, each under its own heading; the edit button edits those beats too. Set transition_mode to crossfade in Sampling for half-second dissolves in single-track exports; multi-track exports hard-cut and show a warning. transition_prompt still guides H3 inside each shot.",
-  references: "Generate references flushes and rebuilds the character, prop and location sets from the H3 Screenwriter lists. While image_model and image_vae are both connected, every still (character/prop reference, transient location still and storyboard keyframe) is rendered by MiniMax H3 Image with the image graph's fixed settings: 21:9 Resolution Fix at 48 MP, 6 steps on simple with BasicGuider, SamplerLCM s_noise 1.10 to 0.90 and noise_clip_std 0, a fresh random seed per still (RandomNoise is set to randomize), VAE decode, Resize And Pad to 7392x3168 on white with area interpolation, then DLSS5 Enhance Images only at 1x (DLAA); the H3 upscaler, tile diffusion and face detailer are skipped. With either socket disconnected, character/prop images use image_model (or model) with image_vae (or video_vae), generate at 1792x768 in 21:9, upscale to 4928x2112, then get DLSS5 1.5x to 7392x3168 and the face detailer, with Color FX only when it is enabled, without Blur or Stylistic Effects; character references always enforce same_face and frontal_only_threshold 0.75. A character sheet that comes back with anything other than four panels and three separators is rendered again with a new seed, up to three attempts, and the last sheet is kept if none has four. Each location first generates a transient still with image_model from its own description and no attached reference, then generates a 10-second video with location_model using that still as both the first and last frame and no reference injection; the still and the video both use the render's own aspect ratio and megapixels. Only the filtered every-6th-frame location reference video is written; the still and other intermediates are discarded. Every character image has an audio_ref choice: a local input audio file or an AI voice locked by H3; Generate references creates and locks the selected AI voice; each locked voice has a player and a ↻ button that regenerates only that character's voice, never its image. audio_drive sits beside the Generate references button; when on it overrides every character voice reference with drive_audio. Generated assets appear here as they finish; click a container to open its bin, then click a thumbnail for fullscreen. Each thumbnail's ↻ button regenerates only that reference with a new seed. Reset beside the button asks first, then deletes every file of the set, including images earlier runs left behind, so the next Generate renders a fresh batch.",
-  storyboards: "Generate storyboards flushes and rebuilds every shot keyframe. Every shot is rendered as its own storyboard image and nothing is composed: it is generated at exactly 10752x4608, reduced to exactly 7392x3168, then DLSS5 runs at 1x (DLAA) and the face detailer takes that frame as it is, so there is no upscale stage and no sheet. Each storyboard prompt carries the film's style, palette and camera anchors, the still of the place it is in, and its own cast and setting by name and by count, never the film's whole character or location list, names the reference pictures it attaches, and tells H3 they are references, never shots: a cast picture is a turnaround to draw from, never a sheet to reproduce, and never a row of figures or a plain studio backdrop. The cast and setting lines quote only a person's identity and wardrobe and a place's materials, never the reference picture's own panel layout, studio backdrop, neutral pose, locked-off camera or empty-set sentence, because those words once won over the shot and every storyboard came back as a character sheet. A shot that names no place stays in the place the storyboard before it was in. Each storyboard is drawn at its own camera setup, walked one storyboard at a time through a rotation of wide, medium, pushed-in, high and low angles, off-centre reframes, reverse angles and detail shots, so two storyboards in one place never share a framing. The first storyboard in a place has nothing there before it, so its distance, height and side are stated outright, never as a move off a frame that was never drawn; only from the second one onward is it told to move off the storyboard before it. A shot line that writes its own angle or move keeps it, exactly as the script asked: the prompt states that camera and uses the beat only for what the line leaves free, so a written distance is never pushed in or pulled back while the height, the axis and the side move, and a written angle keeps its angle while the distance and the side move, so a line that fixes both still moves the side and nine shots written 'Wide shot' are nine cameras, not one camera nine times. The camera is the first thing the prompt states and its last line again, and, from the second storyboard in a place onward, both forms forbid the storyboard before it by distance, height, side and axis, while the place plate is described as a sample of materials and light, never a camera position. From the second storyboard in a location, the previous storyboard there is attached as a place plate: its widest band that holds no detected person, so architecture and light carry across a cut and no face, body or costume does, and a plate is only used when the detector finds at least as many faces as that storyboard names. Every storyboard is then grade-locked to the storyboard before it: a deterministic whole-frame match measuring one mean and one spread per channel and applying one gain and one offset everywhere, so exposure, white balance, key light and wardrobe palette carry from storyboard to storyboard while nothing of the earlier picture keeps its position -- a spatial low-frequency match used to ghost the previous storyboard's sky, lawn or pavement into the new frame and drain the colour it actually had; the first of a batch is locked to the storyboard before it. Each finished keyframe is fitted to exactly 7392x3168 and locked back to the frame the grade was matched on, because the 1x DLSS size selection is only a label. Each storyboard is checked with the face detailer's detector; one showing more faces than the characters its own line names is rendered again with the next seed and a correction line that names the faces it drew and the people it was given, once more, and its last render is kept. Storyboards are rendered by MiniMax H3 Image when image_model and image_vae are both connected, at exactly 10752x4608 with no DLSS frame; otherwise by image_model at 21:9 and the same pixel budget, then fitted to that size. A storyboard is reused while its batch prompts, its attached pictures, its place plate and its attempt are unchanged, so editing one shot's description or regenerating a reference re-renders that batch's storyboards. The keyframe is used in that shot's final H3 render. Generated storyboards are kept in the project and reload with the workflow. Keyframes appear here as they finish; click the container to open its bin, then click a thumbnail for fullscreen. Each thumbnail's ↻ button regenerates that shot's storyboard batch with a new seed. Reset beside the button asks first, then deletes every storyboard file, including ones earlier runs left behind, and the shots render again from the fresh keyframes.",
-  upscale: "Upscale Mode picks the passes each shot runs before the face, DLSS5 and Color FX stages. Off decodes at the base render size and scale_to_megapixels is ignored. Latent takes the shot's H3 latent to scale_to_megapixels with the learned resizer and refines the decoded frames with the tile-diffusion controls below. Pixel resizes and refines in pixel space, using Pixel Upscale Model when one is chosen instead of None. Both runs the latent pass first and then a second pixel pass, and only then the face, DLSS5 and Color FX stages. Latent needs a latent_upscale_model; with None it decodes at the base render size, and Both falls back to the pixel pass alone.",
-  face: "Per-shot face detailer, run after each shot's upscale.",
-  dlss: "Runs after the upscale, on each shot's decoded frames.",
-  colorfx: "Final grading pass, in this order.",
+const TAB_HELP = {
+  settings: {
+    title: "Settings",
+    summary: "Every setting for this film is grouped into the sub-tabs below.",
+    points: [
+      "Models holds model files, loading and LoRAs; the other sub-tabs hold render, sampling, post and export settings.",
+      "Each sub-tab has its own (i) button with instructions for just the controls inside it.",
+      "Model choices are saved for this machine; every other setting belongs to the open project.",
+    ],
+  },
+  write: {
+    title: "Screenwriter",
+    summary: "Write the screenplay here, then build the film from it.",
+    points: [
+      "Write or paste the script in the editor, then press Write/Process Screenplay to lock the script, shot list, beats and lengths into the project.",
+      "📁 beside Script Override loads a text or audio file into the project folder: text fills the override, audio is transcribed into a screenplay.",
+      "When a film already exists, Write/Process Screenplay asks first: writing again clears the previous screenplay's timeline, edited shots, rendered clips, references, storyboards and voices (exports are kept).",
+      "Story Builder, Screenplay Settings and the character, prop and location Assets shape that writing pass; the chips above each list insert that cue into the script.",
+      "The writer's cast, prop and location lists are saved with the project.",
+      "The preview formats the script as you type; it does not render clips.",
+    ],
+  },
+  references: {
+    title: "Assets",
+    summary: "Every character, prop and location in this film appears here.",
+    points: [
+      `${CONTROL_LABELS.generateReferences} builds assets for the writer's lists; anything not built yet stays as a placeholder.`,
+      `Assets Reset, beside ${CONTROL_LABELS.generateReferences}, asks first before wiping every generated reference and locked AI voice from ComfyUI and disk; the screenplay, shot list and timeline stay, and the next ${CONTROL_LABELS.generateReferences} run renders a fresh batch.`,
+      "Click a finished thumbnail to view it fullscreen, or ↻ to regenerate just that asset with a new seed.",
+      "Each generated character's voice selector sits in that character's card, under its thumbnail and name.",
+      "Load local voice file... in that selector opens a file browser; the server copies the chosen audio into ComfyUI's input folder and uses it as that character's reference.",
+      "The Audio Drive dropdown can stay Off, follow the audio loaded for Script Override, or load its own audio file; each chosen file is copied into the project folder, and the track replaces every character's locked voice and drives the performance.",
+      "The writer's character, prop and location lists are the source for these cards.",
+      "📁 on a thumbnail or placeholder loads any stored image for that asset; the server copies it into the project folder, and that card keeps your image until you press its ↻ or Reset.",
+      "A place used at more than one time of day fills every one of its plates when you load an image onto its untimed placeholder; a plate that shows an hour replaces only that hour.",
+    ],
+  },
+  storyboards: {
+    title: "Storyboards",
+    summary: "One card per shot, in Shot List order.",
+    points: [
+      `${CONTROL_LABELS.generateStoryboards} renders the missing shot keyframes; ↻ regenerates one shot's storyboard.`,
+      `Storyboards Reset, beside ${CONTROL_LABELS.generateStoryboards}, asks first before wiping every generated storyboard keyframe from ComfyUI and disk; the screenplay, shot list and timeline stay, and the next ${CONTROL_LABELS.generateStoryboards} run renders fresh keyframes.`,
+      "Click a finished storyboard to view it fullscreen.",
+      "Shots without a storyboard yet stay as placeholders with the shot name below.",
+      "📁 on a card or placeholder loads any stored image as that shot's keyframe; the server copies it into the project folder, and the card keeps your image until you press its ↻ or Reset.",
+    ],
+  },
+  blocking: {
+    title: "Blocking",
+    summary: "Blocking is not available yet.",
+    points: ["Coming Soon!"],
+  },
+  shots: {
+    title: "Shot List",
+    summary: "Every shot in the film, in timeline order.",
+    points: [
+      `Shot List ${CONTROL_LABELS.buildPrompts} records each shot's exact H3 conditioning prompt again, including an edited shot's text, and renders nothing.`,
+      "Click a shot row to select it and move the playhead.",
+      "More reveals the exact H3 conditioning prompt, full text and story beats for that row.",
+      "The ✎ button edits that shot's description, its story beats and where everyone and everything stands at its first and last frame.",
+      "✕ removes that shot from the Shot List and Timeline after asking; Re-plan returns it as a placeholder.",
+      "When the film has more than one video or audio track, a row's pickers choose the track that shot is composited and mixed on.",
+      "A shot without a rendered clip appears here with its placeholder details.",
+    ],
+  },
+  edit: {
+    title: "Timeline",
+    summary: "Everything on the monitor, clip panel, transport, transition menu, tracks and timeline.",
+    points: [
+      "Click a video clip to select it and move the playhead.",
+      "Click an audio clip to select it and open its panel without moving the playhead.",
+      "Click an adjustment layer's lane to select it and open its panel.",
+      "Click a gap to close it and move the clips after it back.",
+      "Click any other empty space to clear the selection and close the clip panel.",
+      "The clip panel edits a video clip's opacity and live Color FX.",
+      "Its Effects section adds film grain, vertical scan lines, gate weave, colour aberration, edge blur and a vignette to that clip; the monitor previews them and the export bakes them in.",
+      "It also edits a video clip's seed, ↻ Regenerate and New seed, and Extend to generate just the seconds its edge gained as a continuation of the clip's own material, with the shot's action line dropped so H3 carries the edge forward (a changed prompt or setting rebuilds the whole clip instead).",
+      "The panel edits an audio clip's gain; the monitor plays above 100% too.",
+      "It edits an adjustment layer's strength, grade and effects.",
+      "Delete asks first, then removes the selected clip from the Timeline and Shot List. This cannot be undone.",
+      "The Finishing section on a rendered clip offers Upscale and DLSS5; each disappears once applied, and an older clip with no pass record says (unknown).",
+      "Queue all renders every dirty shot and reuses finished shots.",
+      "Cancel stops the queue and keeps the finished shots.",
+      "Re-plan asks first, then restores every clip's planned order and length, closes every gap and returns deleted clips as placeholders.",
+      "Space plays or pauses, and S cuts the clip under the playhead.",
+      "⏮ ◀ ▶ ▶| ⏭ jump to the start, step a frame, play and step on to the end; the timecode shows the position, total length and shot.",
+      "The scissors ✂ cut the clip at the playhead.",
+      "Find cuts scans every rendered clip and splits it at each hard cut.",
+      "Right-click a cut where two video clips touch to open the transition menu; both must be rendered before a transition can be chosen.",
+      "Choose Crossfade to blend the two clips evenly.",
+      "Choose Dip to color to fade through the colour set by Sampling's Dip color.",
+      "Choose Morph cut to freeze the outgoing tail and incoming head, analyse their flow once, and blend every frame between them; a talking head is aligned separately in its own feathered layer.",
+      "Choose Remove transition to delete the saved transition at that cut.",
+      "Choose Close (or click outside the menu) to leave the cut unchanged.",
+      "Effect transitions need one video track and one audio track; extra used tracks hard-cut instead, and the warning above the timeline says so.",
+      "Drag a clip to slide it, leaving a space that exports as black and silence.",
+      "Drag a clip up or down onto another video track to move it there.",
+      "Alt-drag a clip to reorder it.",
+      "Drag an edge to trim or extend; later clips shift, and an extended span stays hatched until Extend generates just those seconds as a continuation of the clip's edge.",
+      "Use + V / − V for video tracks and + A / − A for audio tracks.",
+      "Use + ADJ / − ADJ for adjustment layers; an adjustment layer sits above the video tracks and applies its grade and effects to everything below it.",
+      "Wheel zooms, Fit fits the whole film, and − and + zoom.",
+      "Fullscreen expands the monitor; Undo and Redo (Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z) cover timeline edits.",
+      "Export joins every rendered shot and its audio into one MP4 with each cut's transition; a partial film exports as long as one shot is rendered.",
+      "Download export appears when an export is ready and opens the finished MP4.",
+      "Drag the playhead or the ruler to scrub.",
+    ],
+  },
+  models: {
+    title: "Models",
+    summary: "Choose the models this film uses. These choices are shared by every project on this machine.",
+    points: [
+      "Model files sets the video, image, writer and VAE models.",
+      "Loading sets precision, distribution and device placement.",
+      "LoRAs stacks the turbo, look, upscale, 360 and image LoRAs in the order shown.",
+      "Weight Dtype sets the loaded precision, Model Attention Backend pins the attention kernel, and Distribution Mode's Manual Override uses the three manual device pickers.",
+    ],
+  },
+  render: {
+    title: "Render",
+    summary: "Set the picture size, reference stills and frame rate for every shot.",
+    points: [
+      "Aspect ratio, megapixels and reference still size decide the frame size.",
+      "Mode chooses what every shot is fed: auto, text, reference, keyframes or all.",
+      "Reference alpha applies to generated reference stills.",
+      "FPS sets the timeline playback rate.",
+    ],
+  },
+  sampling: {
+    title: "Sampling",
+    summary: "Sampling and shot continuity controls for every shot render.",
+    points: [
+      "Seed, steps, sampler, scheduler and denoise set how each shot is sampled.",
+      "Shot-to-shot context, frame windows and voice continuity decide what a shot carries from earlier shots.",
+      "Transition Mode controls how H3 joins windows inside a shot: auto, continue, cut, or prompt.",
+      "Transition Prompt is the instruction read when Transition Mode is prompt, and Control After Generate changes the seed after each queued run (fixed, increment, decrement or randomize).",
+      "Enforce Cuts adds a hard-cut note to every shot after the first in its section.",
+      "Effect transitions between finished clips are added by right-clicking a cut on the Timeline; Dip color sets the colour a dip fades through.",
+    ],
+  },
+  upscale: {
+    title: "Upscale",
+    summary: "Run an optional upscale pass after each shot render.",
+    points: [
+      "Upscale Mode chooses latent passes, pixel passes, or both for normal shot renders.",
+      "The Upscale button on a finished shot ignores that mode: it runs latent when a latent model and the clip's saved base latent are available, otherwise pixel, and honours every other setting here (its configured denoise needs an H3 CLIP model selected under Models to rebuild the shot's prompt).",
+      "The model and tile controls refine the picture without changing the shot's timing.",
+      "seed, Upscale Steps, Upscale Sampler Name, Upscale Scheduler and Upscale Denoise set the tile-diffusion sampling; control_after_generate changes that seed after each run.",
+      "Blend and locks set how much of the clean upscale the diffusion result is mixed with and how much source edge and detail correction is kept.",
+    ],
+  },
+  face: {
+    title: "Face Detailer",
+    summary: "Refine faces after the shot's upscale pass.",
+    points: [
+      "Enable the detailer and choose its detector, model and confidence.",
+      "Face size, padding, denoise and reference controls apply only to detected faces.",
+      "Manual Face Boxes take priority over the detectors, Sam3 Prompt tells the SAM3 detector what to find, and the reference controls keep a supplied face.",
+      "Identity Guard stops a multi-shot render that uses references when a character list is present but no character reference was generated, and warns when references exist without a reference face while the detailer is off.",
+    ],
+  },
+  dlss: {
+    title: "DLSS5",
+    summary: "Run a DLSS5 enhancement pass after upscaling.",
+    points: [
+      "Enable DLSS5 for normal shot renders and choose its upscaling mode, neural-rendering preset and strength.",
+      "The DLSS5 button on a finished shot uses every setting here even when Enable DLSS5 is off.",
+      "Local tone and structure strengths refine the picture without changing the shot's timing.",
+      "Nr Style, Automatic Mask, Dlss Model Preset and Motion are also passed to the DLSS 5 pass.",
+      "Scene Change Threshold, Warmup Frames, Runtime Dir and Verify Neural Rendering are passed to the DLSS 5 pass: Runtime Dir locates the runtime, and Verify Neural Rendering checks the feature after it runs.",
+    ],
+  },
+  colorfx: {
+    title: "Color FX",
+    summary: "Apply the final grade after the render and post passes.",
+    points: [
+      "Enhancements set tone, chroma, HDR, color, LUT and sharpness.",
+      "Blur and stylistic effects add finishing touches before export.",
+      "Tone Lock and Chroma Lock pull the final picture's tone and colour back toward the clean pre-diffusion upscale when Enable Colorfx and Enable Color Correction are on.",
+    ],
+  },
+  output: {
+    title: "Output",
+    summary: "Set the compression quality of the exported film.",
+    points: [
+      "Segment CRF controls how much compression the export applies; a lower value keeps more detail.",
+    ],
+  },
+  advanced: {
+    title: "Advanced",
+    summary: "Safety and runtime controls for this render.",
+    points: [
+      "Shot Guard refuses to sample a shot whose H3 frame count exceeds Max Shot Frames or the current free-VRAM budget for the output size.",
+      "Flush Models, Flush Cache and Flush Vram unload models, free ComfyUI's cached memory and empty the CUDA allocator cache after each finished shot.",
+    ],
+  },
 };
 
 const REFERENCE_SLOTS = [
@@ -496,10 +995,29 @@ const CSS = `
 .h3t-screen{position:relative;height:${MONITOR_HEIGHT}px;background:#08090b;display:flex;align-items:center;justify-content:center;overflow:hidden}
 .h3t-screen-video{max-width:100%;max-height:100%;object-fit:contain;display:none;background:#000}
 .h3t-screen-video[data-on="1"]{display:block}
+.h3t-screen-morph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;overflow:hidden;background:#000}
+.h3t-screen-morph[data-open="1"]{display:flex}
+.h3t-screen-morph img{position:absolute;max-width:100%;max-height:100%;object-fit:contain;display:none}
+.h3t-screen-morph img[data-on="1"]{display:block}
 .h3t-screen-audio{display:none}
 .h3t-stage{display:flex;flex:1 1 auto;min-height:0;min-width:0}
 .h3t-screen-stack{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000}
+.h3t-screen-adjust{position:absolute;inset:0;overflow:hidden}
+.h3t-screen-adjust[data-weave="1"]{animation:h3t-gate-weave var(--h3t-weave-duration,.6s) steps(4,end) infinite}
+.h3t-screen-adj-fx{position:absolute;inset:0;pointer-events:none}
 .h3t-screen-tint{position:absolute;inset:0;pointer-events:none;mix-blend-mode:soft-light;opacity:0;background:transparent}
+.h3t-screen-fx{position:absolute;inset:0;pointer-events:none;opacity:0}
+.h3t-screen-fx[data-on="1"]{opacity:1}
+.h3t-screen-fx[data-fx="edge"]{backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);-webkit-mask-image:radial-gradient(ellipse at center,transparent 70%,#000 100%);mask-image:radial-gradient(ellipse at center,transparent 70%,#000 100%)}
+.h3t-screen-fx[data-fx="grain"]{mix-blend-mode:overlay;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");background-size:120px 120px;animation:h3t-grain .6s steps(3,end) infinite}
+.h3t-screen-fx[data-fx="scan"]{mix-blend-mode:soft-light;overflow:hidden}
+.h3t-screen-fx[data-fx="scan"] i{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.42);animation-timing-function:linear;animation-iteration-count:infinite}
+@keyframes h3t-grain{0%{background-position:0 0}33%{background-position:-40px 26px}66%{background-position:34px -32px}100%{background-position:0 0}}
+@keyframes h3t-scan-sweep{from{left:-2%}to{left:102%}}
+@keyframes h3t-scan-sweep-reverse{from{left:102%}to{left:-2%}}
+.h3t-screen-stack[data-weave="1"]{animation:h3t-gate-weave var(--h3t-weave-duration,.6s) steps(4,end) infinite}
+@keyframes h3t-gate-weave{0%{transform:translate3d(0,0,0)}20%{transform:translate3d(calc(var(--h3t-weave,6px) * -1),0,0)}40%{transform:translate3d(var(--h3t-weave,6px),1px,0)}60%{transform:translate3d(calc(var(--h3t-weave,6px) * -0.5),-1px,0)}80%{transform:translate3d(var(--h3t-weave,6px),0,0)}100%{transform:translate3d(0,0,0)}}
+.h3t-screen-filters{position:absolute;width:0;height:0;overflow:hidden}
 .h3t-inspector{flex:0 0 244px;display:none;flex-direction:column;gap:7px;padding:8px;border-right:1px solid #222833;background:#0d1015;overflow:auto;min-height:0}
 .h3t-inspector[data-open="1"]{display:flex}
 .h3t-inspector-head{display:flex;align-items:center;gap:6px;border-bottom:1px solid #242c38;padding-bottom:5px}
@@ -529,6 +1047,9 @@ const CSS = `
 .h3t-screen-empty b{color:#8f99a9;font-size:12px;font-weight:600}
 .h3t-screen-tag{position:absolute;left:8px;top:7px;background:rgba(12,14,18,.78);border:1px solid #2c3441;border-radius:4px;padding:2px 7px;color:#b9c3d2;font-size:10px}
 .h3t-screen-tag:empty{display:none}
+.h3t-screen-tag[data-note="morph-preparing"],.h3t-screen-tag[data-note="morph-approximate"]{max-width:calc(100% - 16px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3t-screen-tag[data-note="morph-preparing"]{color:#aebbd0;border-color:#3a4759;background:rgba(12,14,18,.78)}
+.h3t-screen-tag[data-note="morph-approximate"]{background:#3a2a12;border-color:#8a6a35;color:#f2cf8e}
 .h3t-screen:fullscreen{height:100vh;width:100vw;background:#000}
 .h3t-transport{display:flex;align-items:center;gap:10px;padding:5px 8px;border-top:1px solid #222833;flex-wrap:wrap}
 .h3t-transport-left,.h3t-transport-right{display:flex;align-items:center;gap:5px;min-width:0}
@@ -543,13 +1064,25 @@ const CSS = `
 .h3t-scroll::-webkit-scrollbar-track{background:#0b0d11}
 .h3t-scroll::-webkit-scrollbar-thumb{background:#3a4556;border-radius:5px}
 .h3t-canvas{display:block;min-width:100%;height:${CANVAS_H}px;cursor:crosshair;touch-action:none}
-.h3t-undo,.h3t-redo,.h3t-export-btn{background:#252a31;border:1px solid #454b55;border-radius:5px;color:#e7e9ed;padding:5px 9px;cursor:pointer;font:600 11.5px/1 inherit}
-.h3t-undo:hover:not(:disabled),.h3t-redo:hover:not(:disabled),.h3t-export-btn:hover:not(:disabled){background:#303740;border-color:#5a6473}
-.h3t-undo:disabled,.h3t-redo:disabled{cursor:default}
+.h3t-undo,.h3t-redo,.h3t-export-btn,.h3t-cut-playhead,.h3t-find-cuts{background:#252a31;border:1px solid #454b55;border-radius:5px;color:#e7e9ed;padding:5px 9px;cursor:pointer;font:600 11.5px/1 inherit}
+.h3t-cut-playhead{padding:5px 10px;font-size:13px}
+.h3t-undo:hover:not(:disabled),.h3t-redo:hover:not(:disabled),.h3t-export-btn:hover:not(:disabled),.h3t-cut-playhead:hover:not(:disabled),.h3t-find-cuts:hover:not(:disabled){background:#303740;border-color:#5a6473}
+.h3t-undo:disabled,.h3t-redo:disabled,.h3t-cut-playhead:disabled,.h3t-find-cuts:disabled{cursor:default;opacity:.45}
 .h3t-export-btn[data-ready="1"]{background:#1f7a4d;border-color:#35a86a;color:#ecfff4}
 .h3t-export-btn[data-ready="1"]:hover{background:#268a58;border-color:#46c07c}
 .h3t-export-btn:disabled{opacity:.5;cursor:default}
 .h3t-warn{padding:4px 8px;border-top:1px solid #3a2d16;background:#2a2113;color:#e6c26a;font-size:11px;line-height:1.4}
+.h3t-transition-menu{position:fixed;z-index:96;display:none;flex-direction:column;min-width:184px;background:#171c23;border:1px solid #3a4759;border-radius:7px;box-shadow:0 14px 38px rgba(0,0,0,.62);padding:5px;box-sizing:border-box}
+.h3t-transition-menu[data-open="1"]{display:flex}
+.h3t-transition-title{padding:5px 8px 6px;border-bottom:1px solid #2a3340;color:#dbe3ee;font-size:10.5px;font-weight:600;line-height:1.35}
+.h3t-transition-menu button{display:block;width:100%;background:transparent;border:0;border-radius:4px;color:#cbd6e6;padding:6px 8px;text-align:left;font:500 11px/1.2 system-ui,sans-serif;cursor:pointer}
+.h3t-transition-menu button:hover:not(:disabled),.h3t-transition-menu button:focus-visible{background:#26354a;color:#eef5ff;outline:none}
+.h3t-transition-menu button:disabled{color:#647184;cursor:default}
+.h3t-transition-menu button[data-transition="remove"]{color:#d8a6a6}
+.h3t-transition-menu button[data-active="1"]{background:#243b31;color:#c8f0d6}
+.h3t-transition-menu button[data-active="1"]::after{content:" ✓";color:#8fdfae}
+.h3t-transition-menu button[data-transition="remove"]:hover{background:#3a2528;color:#ffd9d9}
+.h3t-transition-menu [data-role="transition-continue"]{border-top:1px solid #2a3340;border-radius:0 0 4px 4px;margin-top:2px;padding-top:7px}
 .h3t-tracks{display:flex;align-items:center;gap:4px;margin-left:6px}
 .h3t-tracks button{padding:4px 6px;font-size:11px}
 .h3t-foot{display:flex;align-items:center;gap:12px;padding:4px 9px;border-top:1px solid #222833;color:#8b96a7;font-size:10.5px;white-space:nowrap;overflow:hidden}
@@ -557,13 +1090,34 @@ const CSS = `
 .h3t-hint{margin-left:auto;color:#66707f;overflow:hidden;text-overflow:ellipsis}
 .h3t-settings{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;gap:8px}
 .h3t-tabs{display:flex;gap:4px;flex-wrap:wrap;flex:0 0 auto;border-bottom:1px solid #262d38;padding-bottom:6px}
-.h3t-tab{background:transparent;border:1px solid transparent;border-radius:5px;color:#8f99a9;padding:4px 10px;font:500 11.5px/1 inherit;cursor:pointer}
-.h3t-tab:hover{color:#cfd6e2;background:#1c222b}
-.h3t-tab[data-active="1"]{background:#232c38;border-color:#3a4759;color:#e8eef8}
+.h3t-tab{background:transparent;border:0;border-radius:0;color:inherit;padding:0;font:500 11.5px/1 inherit;cursor:pointer}
+.h3t-tab-wrap,.h3t-view-wrap{display:inline-flex;align-items:center;gap:4px;min-width:0;border:1px solid transparent;border-radius:5px;background:transparent;color:#8f99a9;cursor:pointer}
+.h3t-tab-wrap{padding:4px 8px}
+.h3t-view-wrap{padding:5px 10px}
+.h3t-tab-info{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;margin-left:0;padding:0;border:1px solid #52627a;border-radius:50%;background:#161c25;color:#a9bdd8;font:700 9px/1 Georgia,"Times New Roman",serif;cursor:pointer;vertical-align:middle;flex:0 0 auto}
+.h3t-tab-info:hover,.h3t-tab-info:focus-visible{background:#26354a;border-color:#7f9fce;color:#eaf3ff;outline:none}
+.h3t-help{position:absolute;inset:0;z-index:86;display:none;align-items:center;justify-content:center;background:rgba(6,8,11,.78);padding:18px;box-sizing:border-box}
+.h3t-help[data-open="1"]{display:flex}
+.h3t-help-card{width:min(460px,100%);max-height:calc(100% - 36px);display:flex;flex-direction:column;background:#171c23;border:1px solid #3a4759;border-radius:9px;box-shadow:0 18px 52px rgba(0,0,0,.6);overflow:hidden}
+.h3t-help-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #2a3340}
+.h3t-help-kicker{color:#7f93ad;font-size:9px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.h3t-help-title{color:#e8eef8;font-size:13px;font-weight:700}
+.h3t-help-close{margin-left:auto;width:24px;height:24px;padding:0;border:1px solid #333c4a;border-radius:5px;background:#232933;color:#cfd6e2;font-size:12px;cursor:pointer}
+.h3t-help-close:hover,.h3t-help-close:focus-visible{background:#2b3340;border-color:#465366;outline:none}
+.h3t-help-body{overflow:auto;padding:12px 14px;color:#bcc7d7;font-size:11.5px;line-height:1.55}
+.h3t-help-body p{margin:0 0 8px;color:#d3dce9}
+.h3t-help-body ul{margin:0;padding-left:17px}
+.h3t-help-body li{margin:0 0 5px}
+.h3t-help-body li:last-child{margin-bottom:0}
+.h3t-help-foot{display:flex;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid #2a3340}
+.h3t-help-scope{flex:1 1 auto;color:#78879b;font-size:10px}
+.h3t-help-done{background:#2a3a50;border:1px solid #4b6488;border-radius:5px;color:#e7eef9;padding:5px 10px;font:600 11px/1 inherit;cursor:pointer}
+.h3t-help-done:hover{background:#344863;border-color:#607ca6}
+.h3t-tab-wrap:hover,.h3t-tab-wrap:focus-within,.h3t-view-wrap:hover,.h3t-view-wrap:focus-within{background:#1c222b;color:#cfd6e2}
+.h3t-tab-wrap[data-active="1"]{background:#232c38;border-color:#3a4759;color:#e8eef8}
+.h3t-view-wrap[data-active="1"]{background:#1f2937;border-color:#4b6488;color:#e8eef8}
 .h3t-views{display:flex;flex-wrap:wrap;align-items:center;gap:4px;row-gap:4px;flex:0 0 auto;min-width:0;border-bottom:1px solid #262d38;padding-bottom:6px}
-.h3t-view{flex:0 0 auto;white-space:nowrap;background:transparent;border:1px solid transparent;border-radius:5px;color:#8f99a9;padding:5px 14px;font:600 12px/1 inherit;cursor:pointer}
-.h3t-view:hover{color:#cfd6e2;background:#1c222b}
-.h3t-view[data-active="1"]{background:#1f2937;border-color:#4b6488;color:#e8eef8}
+.h3t-view{flex:0 0 auto;white-space:nowrap;background:transparent;border:0;border-radius:0;color:inherit;padding:0;font:600 12px/1 inherit;cursor:pointer}
 .h3t-generate-view{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;min-height:0}
 .h3t-root[data-view="write"] .h3t-generate-view,
 .h3t-root[data-view="write"] .h3t-settings{display:none}
@@ -578,10 +1132,13 @@ const CSS = `
 .h3t-root[data-view="references"] .h3t-generate-view,
 .h3t-root[data-view="storyboards"] .h3t-write-pane,
 .h3t-root[data-view="storyboards"] .h3t-generate-view,
+.h3t-root[data-view="blocking"] .h3t-write-pane,
+.h3t-root[data-view="blocking"] .h3t-generate-view,
 .h3t-root[data-view="shots"] .h3t-write-pane,
 .h3t-root[data-view="shots"] .h3t-generate-view{display:none}
 .h3t-root[data-view="references"] .h3t-tabs,
 .h3t-root[data-view="storyboards"] .h3t-tabs,
+.h3t-root[data-view="blocking"] .h3t-tabs,
 .h3t-root[data-view="shots"] .h3t-tabs{display:none}
 .h3t-write-pane{flex:2 1 0;min-height:0;display:flex;flex-direction:column;gap:8px;overflow:auto;padding:2px}
 .h3t-write-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr));gap:10px;align-items:start;flex:0 0 auto}
@@ -611,6 +1168,8 @@ const CSS = `
 .h3t-write-preview{background:#303030;border:1px solid #232b36;border-radius:6px;padding:6px;flex:1 1 auto;min-height:120px;overflow:auto}
 .h3t-panes{flex:1 1 auto;min-height:0;overflow:auto;padding:4px 2px 8px}
 .h3t-pane{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px 18px;align-content:start}
+.h3t-pane[data-tab="blocking"]{grid-template-columns:1fr;place-content:center;justify-items:center;min-height:220px;padding:24px;box-sizing:border-box}
+.h3t-coming-soon{color:#8f9fb5;font:600 18px/1.2 system-ui,sans-serif;letter-spacing:.04em}
 .h3t-row{display:flex;flex-direction:column;gap:3px;min-width:0;flex:0 0 auto}
 .h3t-row.wide{grid-column:1/-1}
 .h3t-label{color:#9aa5b6;font-size:11px}
@@ -633,7 +1192,6 @@ const CSS = `
 .h3t-chip:hover{background:#2c3d52}
 .h3t-select{cursor:pointer}
 .h3t-check{width:16px;height:16px;accent-color:#6f8fd8;margin:2px 0}
-.h3t-note{grid-column:1/-1;color:#93a0b3;background:#1a2029;border:1px solid #2b3542;border-left:3px solid #5d7fb5;border-radius:5px;padding:7px 9px;font-size:11px;line-height:1.45;flex:0 0 auto}
 .h3t-generate{grid-column:1/-1;display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#18202a;border:1px solid #2b3542;border-radius:6px;padding:7px 9px;flex:0 0 auto}
 .h3t-gen-btn{background:#2a3a50;border:1px solid #4b6488;color:#e7eef9;border-radius:5px;padding:6px 12px;font:600 11.5px/1 inherit;cursor:pointer}
 .h3t-gen-btn:hover:not(:disabled){background:#344a67;border-color:#6f8fd8}
@@ -642,18 +1200,24 @@ const CSS = `
 .h3t-gen-reset:hover:not(:disabled){background:#4d303c;border-color:#b06a7d}
 .h3t-gen-reset:disabled{opacity:.5;cursor:default}
 .h3t-gen-status{color:#8492a5;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.h3t-audio-drive{display:flex;align-items:center;gap:6px;color:#c1cbd9;font-size:11px;cursor:pointer;white-space:nowrap}
+.h3t-audio-drive{display:flex;align-items:center;gap:6px;color:#c1cbd9;font-size:11px;white-space:nowrap}
 .h3t-audio-drive input{accent-color:#6f8fd8;margin:0}
-.h3t-voices{display:flex;flex-direction:column;gap:5px;border-top:1px solid #28313d;padding:7px 8px;background:#171c23}
-.h3t-voice{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 6px;align-items:center}
-.h3t-voice-name{grid-column:1/-1;color:#c8d2e0;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3t-audio-drive select{background:#1b2028;border:1px solid #2e3644;border-radius:4px;color:#e4e9f1;padding:3px 5px;font:10.5px/1.2 system-ui,sans-serif;min-width:0}
+.h3t-source-row{display:flex;align-items:stretch;gap:5px;min-width:0}
+.h3t-source-row .h3t-select{flex:1 1 auto;min-width:0}
+.h3t-source-upload{flex:0 0 auto;width:28px;min-height:26px;padding:0;border:1px solid #3b4657;border-radius:4px;background:#1b232e;color:#cfd6e2;font-size:13px;line-height:1;cursor:pointer}
+.h3t-source-upload:hover{background:#2a3a55;border-color:#5877a8;color:#fff}
+.h3t-source-upload:disabled{opacity:.4;cursor:default}
+.h3t-voice{display:flex;flex-direction:column;gap:4px;padding:6px 0 7px;background:#171c23;border-top:1px solid #28313d;cursor:default}
+/* No horizontal padding: the selector's 100% is the thumbnail's width. */
 .h3t-voice select{background:#1b2028;border:1px solid #2e3644;border-radius:4px;color:#e4e9f1;padding:3px 5px;font:10.5px/1.2 system-ui,sans-serif;min-width:0;width:100%;box-sizing:border-box}
-.h3t-voice-hint{color:#7d8a9c;font-size:9.5px;white-space:nowrap;padding:0 8px}
-.h3t-voice-actions{display:flex;align-items:center;justify-content:flex-end}
+.h3t-voice-status{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:22px;padding:0 8px}
+.h3t-voice-hint{color:#7d8a9c;font-size:9.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.h3t-voice-actions{display:flex;align-items:center;justify-content:flex-end;flex:0 0 auto}
 .h3t-voice-regen{background:#283646;border:1px solid #43566e;color:#cfdff2;border-radius:4px;padding:3px 6px;font:11px/1 system-ui,sans-serif;cursor:pointer}
 .h3t-voice-regen:hover:not(:disabled){background:#354a60;border-color:#6f8fd8}
 .h3t-voice-regen:disabled{opacity:.35;cursor:default}
-.h3t-voice-audio{width:100%;height:24px;box-sizing:border-box;margin:0;display:block;background:#0f1319;border-radius:4px}
+.h3t-voice-audio{width:calc(100% - 16px);height:24px;box-sizing:border-box;margin:0 8px 1px;display:block;background:#0f1319;border-radius:4px}
 .h3t-section{grid-column:1/-1;color:#aab6c8;font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;border-bottom:1px solid #29313d;padding:6px 0 4px;margin-top:2px}
 .h3t-shots{grid-column:1/-1;display:flex;flex-direction:column;gap:5px}
 .h3t-shot{display:flex;gap:6px;align-items:stretch;text-align:left;background:#1a1f27;border:1px solid #2b3340;border-radius:6px;color:#cfd6e2;padding:7px 9px;width:100%;box-sizing:border-box}
@@ -703,49 +1267,37 @@ const CSS = `
 .h3t-shots-prompts{flex:0 0 auto;background:#202834;border:1px solid #334052;border-radius:5px;color:#9fb1c8;padding:6px 10px;font:600 10.5px/1 inherit;cursor:pointer;white-space:nowrap}
 .h3t-shots-prompts:hover:not(:disabled){border-color:#6f8fd8;color:#dce8fa}
 .h3t-shots-prompts:disabled{opacity:.45;cursor:default}
-.h3t-refs{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(170px,100%),1fr));gap:10px}
-.h3t-ref{position:relative;display:flex;flex-direction:column;background:#1a1f27;border:1px solid #2b3340;border-radius:7px;overflow:hidden;cursor:default}
+.h3t-refs{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(170px,100%),1fr));gap:10px;min-width:0}
+.h3t-ref-group{grid-column:1/-1;display:flex;flex-direction:column;gap:7px;min-width:0}
+.h3t-ref-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;padding:1px 1px 0}
+.h3t-ref-head b{color:#c9d5e5;font:700 11px/1.2 inherit;letter-spacing:.06em;text-transform:uppercase}
+.h3t-ref{position:relative;display:flex;flex-direction:column;min-width:0;background:#1a1f27;border:1px solid #2b3340;border-radius:7px;overflow:hidden;cursor:default}
 .h3t-ref[data-clickable="1"]{cursor:zoom-in}
 .h3t-ref[data-clickable="1"]:hover{border-color:#4c6a9e}
-.h3t-ref-thumb{height:110px;background:#0c0e12;display:flex;align-items:center;justify-content:center;overflow:hidden}
-.h3t-ref-thumb img{width:100%;height:100%;object-fit:contain;display:block}
-.h3t-ref-empty{color:#5f6a7a;font-size:10.5px}
-.h3t-ref-notice{display:flex;align-items:center;gap:10px;margin:0 0 8px;padding:9px 11px;border:1px solid #55411f;border-radius:8px;background:#2a2114;color:#e8d9b5;box-sizing:border-box}
+.h3t-ref-thumb{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:16/9;min-height:0;background:#0c0e12;overflow:hidden}
+.h3t-ref-thumb img,.h3t-ref-thumb video{width:100%;height:100%;object-fit:contain;display:block}
+.h3t-ref-placeholder{display:flex;align-items:center;justify-content:center;width:100%;height:100%;background:repeating-linear-gradient(135deg,#11161d,#11161d 8px,#141a22 8px,#141a22 16px);box-sizing:border-box}
+.h3t-ref-placeholder span{border:1px dashed #3a4657;border-radius:4px;color:#748196;background:#10141a;padding:3px 8px;font-size:9.5px;letter-spacing:.03em}
+.h3t-ref-upload{position:absolute;right:5px;top:5px;z-index:3;width:22px;height:22px;padding:0;border:1px solid #3b4657;border-radius:4px;background:rgba(10,13,18,.86);color:#cfd6e2;font-size:12px;line-height:20px;cursor:pointer;opacity:.9}
+.h3t-ref-upload:hover{background:#2a3a55;border-color:#5877a8;color:#fff;opacity:1}
+.h3t-ref-upload:disabled{opacity:.4;cursor:default}
+.h3t-ref-thumb.has-upload .h3t-ref-regen{right:32px}
+.h3t-ref-play{position:absolute;left:5px;bottom:4px;color:#e8eef8;font-size:10px;text-shadow:0 1px 3px #000}
+.h3t-ref-badge{position:absolute;right:6px;bottom:6px;background:rgba(10,12,16,.82);border:1px solid #38414f;border-radius:4px;color:#c3cddd;font-size:9.5px;padding:1px 5px}
+.h3t-ref-regen{position:absolute;right:5px;top:5px;z-index:2;width:22px;height:22px;padding:0;border:1px solid #3b4657;border-radius:4px;background:rgba(10,13,18,.86);color:#cfd6e2;font-size:12px;line-height:20px;cursor:pointer;opacity:.9}
+.h3t-ref-regen:hover{background:#2a3a55;border-color:#5877a8;color:#fff;opacity:1}
+.h3t-ref-regen:disabled{opacity:.4;cursor:default}
+.h3t-ref-meta{display:block;min-width:0;padding:6px 8px}
+.h3t-ref-meta b{display:block;color:#d7dbe3;font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3t-ref-empty{grid-column:1/-1;color:#7f8b9d;font-size:11px;padding:10px 2px}
+.h3t-ref-notice{grid-column:1/-1;display:flex;align-items:center;gap:10px;margin:0 0 8px;padding:9px 11px;border:1px solid #55411f;border-radius:8px;background:#2a2114;color:#e8d9b5;box-sizing:border-box}
 .h3t-ref-notice-text{flex:1 1 auto;font-size:11px;line-height:1.45}
-.h3t-ref-roster{display:flex;flex-direction:column;gap:2px;justify-content:center;width:100%;height:100%;padding:7px 9px;box-sizing:border-box;overflow:hidden}
-.h3t-ref-roster span{color:#b9c3d2;font-size:10px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.h3t-ref-roster .h3t-ref-more{color:#7f8b9d}
-.h3t-ref-grid{display:grid;grid-template-columns:repeat(3,1fr);grid-auto-rows:1fr;gap:2px;width:100%;height:100%;padding:2px;box-sizing:border-box;overflow:hidden}
-.h3t-ref-grid img{width:100%;height:100%;object-fit:cover;display:block;min-height:0}
-.h3t-ref-asset{position:relative;min-height:0;background:#08090b}
-.h3t-ref-asset img,.h3t-ref-asset video{width:100%;height:100%;object-fit:cover;display:block}
-.h3t-ref-play{position:absolute;left:4px;bottom:3px;color:#e8eef8;font-size:10px;text-shadow:0 1px 3px #000}
-.h3t-ref-grid .h3t-ref-more{display:flex;align-items:center;justify-content:center;color:#9aa5b6;font-size:10px}
-.h3t-ref-badge{position:absolute;right:6px;top:6px;background:rgba(10,12,16,.82);border:1px solid #38414f;border-radius:4px;color:#c3cddd;font-size:9.5px;padding:1px 5px}
-.h3t-ref-meta{display:flex;flex-direction:column;gap:1px;padding:6px 8px}
-.h3t-ref-meta b{font-size:11.5px;font-weight:600}
-.h3t-ref-meta small{color:#7f8b9d;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .h3t-lightbox{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:rgba(6,8,11,.94);padding:24px;box-sizing:border-box}
 .h3t-lightbox[data-open="1"]{display:flex}
 .h3t-lightbox img,.h3t-lightbox video{max-width:100%;max-height:calc(100% - 40px);object-fit:contain;border:1px solid #2f3846;border-radius:6px;background:#000}
 .h3t-lightbox figcaption{color:#aab6c8;font-size:11px}
 .h3t-lightbox-close{position:absolute;right:12px;top:10px;background:#232933;border:1px solid #333c4a;border-radius:5px;color:#cfd6e2;font-size:12px;padding:4px 9px;cursor:pointer}
 .h3t-lightbox-hint{color:#66707f;font-size:10px}
-.h3t-bin{position:absolute;inset:0;z-index:35;display:none;flex-direction:column;gap:8px;background:rgba(6,8,11,.97);padding:14px;box-sizing:border-box}
-.h3t-bin[data-open="1"]{display:flex}
-.h3t-bin-head{display:flex;align-items:center;gap:10px;flex:0 0 auto;color:#e8eef8}
-.h3t-bin-head b{font-size:13px}
-.h3t-bin-close{margin-left:auto;background:#232933;border:1px solid #333c4a;border-radius:5px;color:#cfd6e2;font-size:12px;padding:4px 9px;cursor:pointer}
-.h3t-bin-grid{flex:1 1 auto;min-height:0;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(145px,100%),1fr));align-content:start;gap:8px;padding:2px}
-.h3t-bin-cell{position:relative;aspect-ratio:16/9;min-width:0;background:#08090b;border:1px solid #2f3846;border-radius:6px;overflow:hidden;cursor:zoom-in}
-.h3t-bin-cell:hover{border-color:#4c6a9e}
-.h3t-bin-cell img,.h3t-bin-cell video{width:100%;height:100%;object-fit:cover;display:block}
-.h3t-bin-cell .h3t-bin-name{position:absolute;left:0;right:0;bottom:0;padding:3px 6px;background:linear-gradient(transparent,rgba(0,0,0,.82));color:#e8eef8;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.h3t-bin-regen{position:absolute;top:5px;right:5px;z-index:2;width:22px;height:22px;padding:0;border:1px solid #3b4657;border-radius:4px;background:rgba(10,13,18,.85);color:#cfd6e2;font-size:12px;line-height:20px;cursor:pointer;opacity:.9}
-.h3t-bin-regen:hover{background:#2a3a55;border-color:#5877a8;color:#fff;opacity:1}
-.h3t-bin-regen:disabled{opacity:.4;cursor:default}
-.h3t-bin-empty{color:#7f8b9d;font-size:11px;padding:18px}
-.h3t-bin-hint{color:#66707f;font-size:10px;flex:0 0 auto}
 `;
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -1009,19 +1561,17 @@ function collapseScenePlan(shots) {
   return collapsed;
 }
 
-// Scene mode is removed. Old records may still carry its scope or a
-// scene-level list, but every plan and re-plan is per-shot from here on.
+// The writer's recorded scope is the screenplay's own unit. The tab only
+// describes what an unrecorded or legacy project plans from, so a stored
+// scope always wins over whatever the tab was left on.
 function writerShotScope(project) {
+  const write = project?.write || {};
+  const scope = String(write.shot_scope || "").trim().toLowerCase();
+  if (scope === "scene" || scope === "shot") return scope;
+  // A scene record written before the scope field still says scene through
+  // its per-shot source: the legacy per-shot writer has no such list.
+  if (String(write.shot_list_by_shot || "").trim()) return "scene";
   return "";
-}
-
-function applyWriterShotScope(node, project) {
-  const scope = writerShotScope(project);
-  if (!scope) return "";
-  const item = widget(node, "shot_scope");
-  if (item) item.value = scope;
-  syncControls(node);
-  return scope;
 }
 
 function planShots(node, { fromProject = true, projectOnly = false, lengthByIndex = null } = {}) {
@@ -1310,17 +1860,17 @@ function savedNamesMatchAssets(node, key, saved) {
 }
 
 // List names for a reference card, preferring real names over saved prompts.
-// A bin checks the saved order against its assets before trusting it.
+// A card may check the saved order against its assets before trusting it.
 function referenceNames(node, item, { checkAssets = false } = {}) {
   const published = Array.isArray(item.names) ? item.names.filter(Boolean) : [];
   if (published.length && !published.some(looksLikePromptName)) return published;
   // Nothing generated for this project yet: the last run's labels and the
-  // writer's profiles describe an older project, so this bin stays empty.
+  // writer's profiles describe an older project, so this card stays empty.
   if (!Array.isArray(item.assets) || !item.assets.length) return published;
   const saved = savedAssetNameData(node)?.[item.key];
   let names = saved?.names?.length ? saved.names : null;
   if (checkAssets && saved && !savedNamesMatchAssets(node, item.key, saved)) names = null;
-  // A bin may only use names it can tie to its assets; profiles are just
+  // A card may only use names it can tie to its assets; profiles are just
   // another positional list and cannot prove which asset they describe.
   if (!names && !checkAssets) names = writerProfileNames(node, REFERENCE_PROFILE_WIDGETS[item.key] || "");
   if (names?.length && (!published.length || names.length === published.length)) return names;
@@ -1481,7 +2031,8 @@ function carryLegacySceneMedia(old, previous, scene) {
 // keeping the old one would mark the new unit rendered with the wrong media.
 const SCENE_SHAPE_CLIP_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
-  "keyframe", "hash", "upscaled", "dlss5", "audio_file", "audio_url",
+  "keyframe", "hash", "upscaled", "dlss5", "latent_file",
+  "audio_file", "audio_url",
   "audio_samples", "audio_sample_rate", "audio_attempt", "source_duration",
   "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
   "error", "conditioning_prompt", "preview_prompt", "start", "end",
@@ -1498,7 +2049,7 @@ const PLAN_SHAPE_FIELDS = [
 
 const MERGED_SHOT_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe",
-  "hash", "upscaled", "dlss5",
+  "hash", "upscaled", "dlss5", "latent_file",
   "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
   "audio_attempt", "seed",
   "source_duration", "base_duration", "duration", "trim_in", "trim_out",
@@ -1507,8 +2058,8 @@ const MERGED_SHOT_FIELDS = [
   // each end of the shot. They survive a re-plan like any other edit. The
   // recorded conditioning prompt is the exact text the last render fed H3.
   "description", "start_state", "end_state", "conditioning_prompt", "preview_prompt",
-  // The clip's own grade, opacity and audio gain.
-  "opacity", "color_fx", "volume",
+  // The clip's own grade, optical effects, opacity and audio gain.
+  "opacity", "color_fx", "effects", "volume",
   // A scene pass writes one clip on its first row and leaves the rows it
   // covers unrendered; scene_lead_duration is that row's own planned length,
   // which keeps a re-render from counting the scene's length twice.
@@ -1575,6 +2126,7 @@ function mergeProject(state, shots, fps, freshLengths = false) {
   for (const shot of planned) {
     if (!ordered.includes(shot)) ordered.push(shot);
   }
+  const transitions = projectTransitions({ transitions: state?.transitions });
   const project = {
     version: 1,
     name: typeof state?.name === "string" ? state.name : "Untitled film",
@@ -1589,6 +2141,12 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     // so the plan has to come from the project itself.
     prompt: typeof state?.prompt === "string" ? state.prompt : "",
     story_beats: typeof state?.story_beats === "string" ? state.story_beats : "",
+    // The colour every dip-to-color transition fades through belongs to the film.
+    ...(/^#[0-9a-fA-F]{6}$/.test(String(state?.dip_color || ""))
+      ? { dip_color: String(state.dip_color) } : {}),
+    // Effect transitions are attached to clip pairs, so they survive a re-plan
+    // exactly like the clips they connect.
+    ...(transitions.length ? { transitions } : {}),
     // The writer's list and its scope are project state: a re-plan must keep
     // the record that decides the next plan's unit.
     ...(state?.write && typeof state.write === "object"
@@ -1663,6 +2221,8 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     shot.start = round3(Number(shot.start) || 0);
     shot.end = round3(shot.start + span);
   }
+  // A saved base latent covers a clip's whole rendered source, and the
+  // Finishing pass only uses it for a clip that shows exactly that. The
   let total;
   if (freshLengths) {
     total = layOutInPlanOrder(merged);
@@ -1792,7 +2352,7 @@ const PUBLISHED_PROJECT_FIELDS = new Set([
 ]);
 const PUBLISHED_SHOT_FIELDS = new Set([
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash",
-  "upscaled", "dlss5", "error",
+  "upscaled", "dlss5", "latent_file", "error",
   "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt",
   "source_duration", "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
   "end", "conditioning_prompt", "preview_prompt",
@@ -1844,7 +2404,7 @@ const PLAN_TIMING_FIELDS = [
 // publish and the editor agree on the shot it was made for.
 const CLIP_SHOT_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
-  "keyframe", "hash", "upscaled", "dlss5", "error", "audio_file", "audio_url", "audio_samples",
+  "keyframe", "hash", "upscaled", "dlss5", "latent_file", "error", "audio_file", "audio_url", "audio_samples",
   "audio_sample_rate", "audio_attempt", "source_duration", "base_duration", "start", "end",
   "conditioning_prompt",
 ];
@@ -1858,7 +2418,7 @@ const PLACEMENT_SHOT_FIELDS = [
 // state at each end, and the clip's grade, opacity and gain. No publish owns
 // them, so they are kept from the editor whatever the publish carries.
 const EDITOR_SHOT_FIELDS = [
-  "description", "start_state", "end_state", "opacity", "color_fx", "volume",
+  "description", "start_state", "end_state", "opacity", "color_fx", "effects", "volume",
 ];
 
 function planTimingValue(shot, field) {
@@ -1905,14 +2465,23 @@ function samePlanTiming(editor, published) {
 // line, its length, its trims, its seed and its clip all belong to that old
 // plan, so the editor's own shot keeps every one of them. A publish with a
 // newer write record never reaches this function's pinning path.
-function mergePublishedShot(editor, published, { adoptShape = false } = {}) {
+function mergePublishedShot(editor, published, { adoptShape = false, freshCut = false } = {}) {
   if (!editor) return published;
   // Adopting a shape means the publish was planned in the mode the tab is now
   // set to and the editor's row still has the other one: its plan, length and
   // rendered clip are the newer description of this row. Only edits and where
   // the row sits stay the editor's.
+  //
+  // A cut is different: the publish starts the left half at the same place and
+  // ends it at the playhead, while the editor's uncut row spans the whole old
+  // clip. Keeping that placement would leave the left half covering both new
+  // halves, so a cut adopts the published start and end and leaves them alone.
+  // Its track is still the editor's, so a track moved while the cut was queued
+  // is not put back.
+  const placement = freshCut
+    ? ["video_track", "audio_track"] : PLACEMENT_SHOT_FIELDS;
   const pinned = adoptShape
-    ? [...PLACEMENT_SHOT_FIELDS, ...EDITOR_SHOT_FIELDS]
+    ? [...placement, ...EDITOR_SHOT_FIELDS]
     : samePlanTiming(editor, published)
       ? [...PLACEMENT_SHOT_FIELDS, ...EDITOR_SHOT_FIELDS]
       : [...PLAN_TEXT_FIELDS, ...PLAN_TIMING_FIELDS, ...CLIP_SHOT_FIELDS,
@@ -1955,6 +2524,7 @@ const MERGED_ASSET_LISTS = [
   }],
   ["storyboards", (asset) => asset?.shot_id],
   ["segments", (asset) => asset?.shot_id],
+  ["latents", (asset) => asset?.shot_id || asset?.name],
 ];
 
 function mergePublishedAssets(editor, published) {
@@ -2083,7 +2653,7 @@ function planShape(shots) {
   return "shot";
 }
 
-function mergePublishedShots(previous, published, wantedScene = null) {
+function mergePublishedShots(previous, published, wantedScene = null, freshCut = false) {
   const byId = new Map();
   for (const shot of previous?.shots || []) {
     if (shot && shot.id) byId.set(shot.id, shot);
@@ -2117,9 +2687,50 @@ function mergePublishedShots(previous, published, wantedScene = null) {
   }
   const shots = publishedShots.map((shot) => {
     const editor = byId.get(shot?.id);
-    return editorOwnsPlan ? mergePublishedShot(editor, shot) : shot;
+    // A cut is the editor's own request to split this timeline: the publish
+    // it produces carries the new clip lengths, starts and the new row's media,
+    // so those adoption rules apply to every row right away.
+    return editorOwnsPlan
+      ? mergePublishedShot(editor, shot, { adoptShape: freshCut, freshCut }) : shot;
   });
   return { shots, editorOwnsPlan };
+}
+
+function pruneShotLatents(project) {
+  // A latent backup only exists while a shot names its file. The server drops
+  // the record when its finishing pass bakes the clip, and the asset merge
+  // keeps the entry the editor held before. Prune it against the surviving
+  // shots, so a stale record cannot point at a file the server deleted.
+  const assets = project?.assets;
+  if (!assets || typeof assets !== "object" || !Array.isArray(assets.latents)) return;
+  const saved = new Set(
+    (Array.isArray(project.shots) ? project.shots : [])
+      .map((shot) => String(shot?.latent_file || ""))
+      .filter(Boolean),
+  );
+  const kept = assets.latents.filter((asset) =>
+    saved.has(String(asset?.file || "")),
+  );
+  if (kept.length) assets.latents = kept;
+  else delete assets.latents;
+}
+
+function publishCarriesCut(project, pendingCut) {
+  if (!pendingCut) return false;
+  const shots = Array.isArray(project?.shots) ? project.shots : [];
+  if (!pendingCut.shotId) {
+    return shots.some((shot) => String(shot?.id || "").includes("_split_"));
+  }
+  const index = shots.findIndex((shot) => shot?.id === pendingCut.shotId);
+  const right = index >= 0 ? shots[index + 1] : null;
+  if (!right || !String(right.id || "").startsWith(`${pendingCut.shotId}_split_`)) {
+    return false;
+  }
+  const seconds = Number(pendingCut.seconds);
+  const left = shots[index];
+  return !Number.isFinite(seconds)
+    || Math.abs((Number(left.end) || 0) - (Number(left.start) || 0)
+      - seconds) < 0.001;
 }
 
 function applyPublishedProjectState(node, project) {
@@ -2135,6 +2746,9 @@ function applyPublishedProjectState(node, project) {
     return false;
   }
   const previous = state.project || {};
+  // The cut the editor just queued: its publish carries the new clips' order,
+  // labels and lengths, unlike a render or a writer publish.
+  const freshCut = publishCarriesCut(project, state.pendingSplitUndo);
   // A write publish carries this marker: the film was replaced rather than
   // re-planned from the same screenplay, so the editor adopts its timeline
   // wholesale even when the writer produced the same text, and nothing from
@@ -2145,13 +2759,14 @@ function applyPublishedProjectState(node, project) {
   // shape; one planned in the other mode cannot. A node without the widget
   // has no declared mode, so null keeps the old row-by-row merge.
   const scopeWidget = widget(node, "shot_scope");
-  const writtenScope = applyWriterShotScope(node, project);
+  const writtenScope = writerShotScope(project);
   const wantedScene = writtenScope
     ? writtenScope === "scene"
     : scopeWidget
       ? String(scopeWidget.value || "shot").trim().toLowerCase() === "scene"
       : null;
-  let { shots, editorOwnsPlan } = mergePublishedShots(previous, project, wantedScene);
+  let { shots, editorOwnsPlan } = mergePublishedShots(
+    previous, project, wantedScene, freshCut);
   // A writer run can replace the plan without the transient marker (for
   // example a project processed from an existing screenplay). A changed write
   // record still says this publish is a new film, not a render update.
@@ -2163,6 +2778,10 @@ function applyPublishedProjectState(node, project) {
   }
   const next = { ...project, shots };
   delete next.script_regenerated;
+  // A timeline-wide scan carries its count (and any partial failure) back to
+  // the editor; it is a notice from this run, not timeline state to save.
+  const findCutsNotice = String(project.find_cuts_notice || "").trim();
+  delete next.find_cuts_notice;
   // A deleted clip stays deleted when an older publish still carries it. A
   // regenerated screenplay is a new film, so its tombstones do not carry over.
   const deleted = new Set(
@@ -2198,7 +2817,6 @@ function applyPublishedProjectState(node, project) {
       state.exportLink.hidden = true;
       state.exportLink.removeAttribute("href");
     }
-    closeBin(node);
     closeLightbox(node);
   }
   if (editorOwnsPlan) {
@@ -2210,7 +2828,7 @@ function applyPublishedProjectState(node, project) {
     // lengths that survived the merge.
     next.video_tracks = trackCount(previous.video_tracks ?? project.video_tracks);
     next.audio_tracks = trackCount(previous.audio_tracks ?? project.audio_tracks);
-    const ordered = orderShots(shots, previous.order);
+    const ordered = orderShots(shots, freshCut ? project.order : previous.order);
     // Only a shot that carries a track is re-seated on it: a project written
     // before shots had tracks must not grow fields the edit shape never had,
     // or a status-only publish would look structural and reset the undo stack.
@@ -2220,8 +2838,24 @@ function applyPublishedProjectState(node, project) {
       if ("audio_track" in entry) entry.audio_track = shotAudioTrack(shot, next);
       return entry;
     });
+    if (freshCut && state.pendingSplitUndo?.shotId) {
+      // The right half has no editor row to merge with, but it belongs to the
+      // cut the editor just made. Keep it on the editor's track with the left
+      // half, not on a track from the older queued copy.
+      const cutIndex = next.shots.findIndex(
+        (shot) => shot.id === state.pendingSplitUndo.shotId,
+      );
+      const left = cutIndex >= 0 ? next.shots[cutIndex] : null;
+      const right = cutIndex >= 0 ? next.shots[cutIndex + 1] : null;
+      if (left && right) {
+        if ("video_track" in right) right.video_track = shotVideoTrack(left, next);
+        if ("audio_track" in right) right.audio_track = shotAudioTrack(left, next);
+      }
+    }
     next.order = next.shots.map((shot) => shot.id).filter(Boolean);
-    packRetimedTracks(next.shots, previous.shots, project.shots);
+    // A cut publishes both halves' exact placement, so the lane is already
+    // laid out; packing it would close an intentional gap after the cut.
+    if (!freshCut) packRetimedTracks(next.shots, previous.shots, project.shots);
     next.duration = layOutTracks(next.shots);
     // The files follow the same rule: the editor's references, keyframes and
     // clips are never dropped because a run was queued before they existed.
@@ -2256,6 +2890,13 @@ function applyPublishedProjectState(node, project) {
   if (Array.isArray(previous.adjustments) || Array.isArray(project.adjustments)) {
     next.adjustments = projectAdjustments(editorOwnsPlan ? previous : project);
   }
+  // A queued publish carries the transitions it was queued with. While the
+  // editor owns the timeline, the transitions the user just added stay; a new
+  // plan starts with the transitions that belong to that new plan.
+  if (Array.isArray(previous.transitions) || Array.isArray(project.transitions)) {
+    next.transitions = projectTransitions(editorOwnsPlan ? previous : project);
+  }
+  pruneShotLatents(next);
   const statusOnly = isStatusOnlyPublish(state.project, next);
   state.project = next;
   // The open editor is the source of truth for the folds, the views and the
@@ -2294,20 +2935,37 @@ function applyPublishedProjectState(node, project) {
   next.zoom = round3(state.zoom);
   if (statusOnly) {
     // Rebase the baseline on the published state without adding a step. Existing
-    // snapshots stay undoable, and a pending redo branch stays available.
+    // snapshots stay undoable, and a pending redo branch stays available. A
+    // no-op Find cuts is status-only, so its pending cut snapshot must not leak
+    // into the next publish as though that publish were the cut.
     state.undoStack = state.undoStack || [];
     state.redoStack = state.redoStack || [];
     state.historySnapshot = JSON.stringify(next);
     state.historySignature = historySignature(next);
     state.historyApplying = false;
+    const pendingCut = state.pendingSplitUndo;
+    if (freshCut || (pendingCut && !pendingCut.shotId
+        && (findCutsNotice || pendingCut.action !== "find_cuts"))) {
+      state.pendingSplitUndo = null;
+    }
   } else {
     resetHistory(node);
+    // A cut publishes two clips from one, which is structural; keep the
+    // uncut timeline as one undo step so the scissors can be taken back.
+    // An unrelated publish while the cut is queued must not consume that
+    // snapshot: only the publish carrying this cut does.
+    const cutUndo = freshCut ? state.pendingSplitUndo : null;
+    if (freshCut) state.pendingSplitUndo = null;
+    if (cutUndo) state.undoStack.push(cutUndo.snapshot);
   }
   if (screenplayChanged) {
     // A generated screenplay replaces the film and its shot lengths. Fit the
     // whole new timeline, matching the Fit button, instead of keeping the old
     // film's zoom over a completely different duration.
     fitTimelineAfterLayout(node);
+  }
+  if (findCutsNotice && state.renderStatus) {
+    state.renderStatus.textContent = findCutsNotice;
   }
   return statusOnly;
 }
@@ -2420,9 +3078,6 @@ function widgetTab(name) {
 
 function hideNativeWidget(widgetItem) {
   widgetItem.hidden = true;
-  // -4 cancels the 4 px gap the widget stack adds after each row, so 100+
-  // hidden settings take no vertical space above the editor.
-  widgetItem.computeSize = () => [0, -4];
   widgetItem.y = undefined;
   widgetItem.last_y = undefined;
   widgetItem.tooltip = null;
@@ -2435,7 +3090,18 @@ function hideNativeWidget(widgetItem) {
 // Write / Generate views.
 // ---------------------------------------------------------------------------
 
-const VIEW_IDS = new Set(["write", "references", "storyboards", "shots", "edit", "settings"]);
+// The view bar's labels and its order. Blocking sits between Storyboards and
+// the Timeline; it is a placeholder for now.
+const VIEWS = [
+  { id: "write", label: "Screenwriter", title: "Write the screenplay and build the cast" },
+  { id: "references", label: "Assets", title: "Characters, props and locations" },
+  { id: "shots", label: "Shot List", title: "Rendered shots" },
+  { id: "storyboards", label: "Storyboards", title: "Storyboard keyframes" },
+  { id: "blocking", label: "Blocking", title: "Blocking is coming soon" },
+  { id: "edit", label: "Timeline", title: "Render, monitor and edit the timeline" },
+  { id: "settings", label: "Settings", title: "Models and every other setting" },
+];
+const VIEW_IDS = new Set(VIEWS.map((view) => view.id));
 
 // The view, the settings tab and every card fold are view state: the project
 // carries them, so a reload comes back exactly where the editor was left.
@@ -2573,7 +3239,10 @@ function setView(node, view) {
     renderTabs(node);
   }
   for (const button of state.viewButtons || []) {
-    button.dataset.active = button.dataset.view === state.view ? "1" : "0";
+    const active = button.dataset.view === state.view ? "1" : "0";
+    button.dataset.active = active;
+    const wrap = button.closest?.(".h3t-view-wrap");
+    if (wrap) wrap.dataset.active = active;
   }
   if (state.view === "write") syncWritePane(node);
   scheduleDraw(node);
@@ -3072,7 +3741,6 @@ function buildLoraList(node, widgetName, label) {
 function buildModelsPane(node) {
   const pane = el("div", "h3t-pane");
   pane.dataset.tab = "models";
-  pane.appendChild(el("div", "h3t-note", PANE_NOTES.models));
 
   const files = el("div", "h3t-write-grid");
   const modelCard = writeCard("Model files");
@@ -3106,6 +3774,9 @@ function buildModelsPane(node) {
 
   loras.append(videoCard, passCard, imageCard);
   pane.appendChild(loras);
+  // The pane is in the document on the next turn: the refreshed choices
+  // replace the ones this build drew, including the control's list.
+  setTimeout(() => void refreshTextModelChoices(node), 0);
   return pane;
 }
 
@@ -3172,7 +3843,14 @@ function requestWrite(node) {
 // without the rest of the pane (the assets and the writer box need a project).
 function screenplaySettingsCard(node) {
   const card = writeCard("Screenplay Settings");
-  card.appendChild(writeRows(node, SCREENPLAY_SETTINGS));
+  const list = writeRows(node, SCREENPLAY_SETTINGS);
+  card.appendChild(list);
+  // The folder button belongs to the Script Override row, so it is drawn only
+  // when that row is present and can carry the button to the dropdown's right.
+  const modeRow = [...(list.children || [])].find(
+    (row) => row?.dataset?.widget === "script_override_mode",
+  );
+  if (modeRow) buildScriptSourceControl(node, modeRow);
   return card;
 }
 
@@ -3185,7 +3863,6 @@ function buildWritePane(node) {
   // Keep the LoRA list refreshers the Models pane registered; this pane only
   // adds its own preview and cast refreshers.
   state.writeEditors = (state.writeEditors || []).filter((editor) => !editor.writePane);
-  pane.appendChild(el("div", "h3t-note", PANE_NOTES.write));
 
   const bar = el("div", "h3t-generate");
   const button = el("button", "h3t-gen-btn", "Write/Process Screenplay");
@@ -3391,30 +4068,239 @@ function buildControl(node, widgetItem) {
   return row;
 }
 
-function buildAudioDriveInline(node) {
-  const widgetItem = widget(node, "audio_drive");
-  if (!widgetItem) return null;
-  const label = el("label", "h3t-audio-drive");
-  if (widgetItem.options?.tooltip) label.title = widgetItem.options.tooltip;
-  const input = el("input", "");
-  input.type = "checkbox";
-  input.checked = Boolean(widgetItem.value);
-  const text = el("span", "", "Audio Drive");
-  input.addEventListener("change", () => {
-    widgetItem.value = input.checked;
-    widgetItem.callback?.(input.checked, app.canvas, node);
-    node.setDirtyCanvas?.(true, true);
+function sourceFileLabel(path) {
+  const raw = String(path || "").trim();
+  if (!raw) return "";
+  return raw.split(/[\\/]/).pop() || raw;
+}
+
+const SCRIPT_MODE_LABELS = Object.freeze({
+  off: "Off",
+  text: "Script",
+  audio: "Audio",
+});
+
+// The selected choice carries the loaded source's name, so the dropdown itself
+// shows which file will be used without opening anything else.
+function labelSourceModeSelect(select, mode, name) {
+  if (!select) return;
+  const current = String(mode || "").trim().toLowerCase();
+  const suffix = String(name || "").trim();
+  const choices = select.options ? [...select.options] : [...(select.children || [])];
+  for (const choice of choices) {
+    if (!choice) continue;
+    const value = String(choice.value || "").trim().toLowerCase();
+    const base = choice.dataset?.baseLabel
+      || SCRIPT_MODE_LABELS[value]
+      || String(choice.textContent || "");
+    if (choice.dataset) choice.dataset.baseLabel = base;
+    choice.textContent = value === current && suffix
+      ? `${base} - ${suffix}`
+      : base;
+  }
+}
+
+// Hidden path widgets still need the node's own callback and a redraw; without
+// the callback the project file save that follows would not see the change.
+function writeControlValue(node, name, value) {
+  const item = widget(node, name);
+  if (!item) return null;
+  item.value = value;
+  item.callback?.(value, app.canvas, node);
+  node.setDirtyCanvas?.(true, true);
+  return item;
+}
+
+function setWriteStatus(node, message) {
+  const status = node?._h3t?.generateStatus?.write;
+  if (status) status.textContent = String(message || "");
+}
+
+function setReferenceStatus(node, message) {
+  const status = node?._h3t?.generateStatus?.references;
+  if (status) status.textContent = String(message || "");
+}
+
+function refreshWritePreview(node) {
+  for (const editor of node?._h3t?.writeEditors || []) editor.refresh?.();
+}
+
+// The folder button to the right of Script Override. It chooses a screenplay
+// text file in text mode and an audio file in audio mode, and the server keeps
+// a copy in the project folder so the source survives a browser refresh.
+function buildScriptSourceControl(node, row) {
+  const modeItem = widget(node, "script_override_mode");
+  const select = row?.querySelector?.("select");
+  if (!modeItem || !select) return null;
+  const wrap = el("div", "h3t-source-row");
+  row.replaceChild(wrap, select);
+  wrap.appendChild(select);
+  const button = el("button", "h3t-source-upload", "📁");
+  button.type = "button";
+  wrap.appendChild(button);
+  const sync = () => {
+    const mode = String(modeItem.value || "").trim().toLowerCase();
+    const path = mode === "audio"
+      ? widget(node, "script_audio_file")?.value
+      : mode === "text" ? widget(node, "script_text_file")?.value : "";
+    const name = sourceFileLabel(path);
+    labelSourceModeSelect(select, mode, name);
+    button.hidden = mode !== "text" && mode !== "audio";
+    const what = mode === "audio" ? "audio" : "screenplay text";
+    button.title = name
+      ? `Loaded ${name} for Script Override; click to choose another ${what} file`
+      : `Load a local ${what} file into the project folder for Script Override`;
+    button.setAttribute("aria-label", button.title);
+  };
+  select.addEventListener("change", () => {
+    sync();
+    node?._h3t?.refreshAudioDrive?.();
   });
-  const sync = () => { input.checked = Boolean(widgetItem.value); };
-  node._h3t.controls.push({ widgetItem, sync });
-  label.appendChild(input);
-  label.appendChild(text);
-  return label;
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const mode = String(modeItem.value || "").trim().toLowerCase();
+    if (mode !== "text" && mode !== "audio") return;
+    if (!String(node?._h3t?.project?.project_path || "").trim()) {
+      setWriteStatus(node, "Save this project to a folder before loading a source file.");
+      return;
+    }
+    chooseSourceFile(node, mode, (payload) => {
+      if (mode === "text") {
+        writeControlValue(node, "script_override_text", String(payload?.text || ""));
+        writeControlValue(node, "script_text_file", String(payload?.relative || payload?.file || ""));
+      } else {
+        writeControlValue(node, "script_audio_file", String(payload?.relative || payload?.file || ""));
+      }
+      setWriteStatus(
+        node,
+        `Loaded ${payload?.name || "the source file"} into the project folder.`,
+      );
+      writeProject(node);
+      syncControls(node);
+      refreshWritePreview(node);
+      node?._h3t?.refreshAudioDrive?.();
+      sync();
+    }, (message) => setWriteStatus(node, message));
+  });
+  sync();
+  // Project loads restore hidden path widgets without firing their custom
+  // handlers; sync the button's file name and visibility with the node.
+  node._h3t?.controls?.push({ widgetItem: modeItem, sync });
+  return button;
+}
+
+function audioDriveMode(value) {
+  const text = String(value || "").trim().toLowerCase();
+  if (text.includes("file") || text.includes("load")) return "Load from file";
+  if (text.includes("same") || text.includes("script")) return "Same as script";
+  return "Off";
+}
+
+function buildAudioDriveInline(node) {
+  const modeItem = widget(node, "audio_drive_mode");
+  const legacy = widget(node, "audio_drive");
+  if (!modeItem) return null;
+  // A workflow saved before the dropdown has only the old boolean. True meant
+  // the audio_override socket, which is what Same as script reads now.
+  if (legacy && Boolean(legacy.value) && audioDriveMode(modeItem.value) === "Off") {
+    modeItem.value = "Same as script";
+  }
+  const host = el("label", "h3t-audio-drive");
+  host.appendChild(el("span", "", "Audio Drive"));
+  const select = el("select", "h3t-select h3t-audio-mode");
+  for (const value of ["Off", "Same as script", "Load from file"]) {
+    const option = el("option", "", value);
+    option.value = value;
+    select.appendChild(option);
+  }
+  select.value = audioDriveMode(modeItem.value);
+  modeItem.value = select.value;
+  host.appendChild(select);
+  const refresh = () => {
+    const mode = audioDriveMode(modeItem.value);
+    let name = "";
+    if (mode === "Same as script") {
+      const scriptMode = String(widget(node, "script_override_mode")?.value || "")
+        .trim().toLowerCase();
+      const path = widget(node, "script_audio_file")?.value;
+      if (scriptMode === "audio") name = sourceFileLabel(path);
+      select.title = scriptMode !== "audio"
+        ? "Script Override is not audio, so there is no script audio to drive; each shot keeps its own voices."
+        : path
+          ? `Uses ${name} from Script Override.`
+          : "Uses the connected audio_override socket, or falls back to off when none is connected.";
+    } else if (mode === "Load from file") {
+      const path = widget(node, "audio_drive_file")?.value;
+      name = sourceFileLabel(path);
+      select.title = path
+        ? `Uses ${name} from the project folder.`
+        : "No audio file loaded yet; choose Load from file again to pick one.";
+    } else {
+      select.title = "Audio Drive is off; each shot uses its own generated voices and audio.";
+    }
+    labelSourceModeSelect(select, mode, name);
+    if (node._h3t) node._h3t.refreshAudioDrive = refresh;
+  };
+  const commit = (value) => {
+    modeItem.value = value;
+    modeItem.callback?.(value, app.canvas, node);
+    if (legacy) {
+      legacy.value = value !== "Off";
+      legacy.callback?.(legacy.value, app.canvas, node);
+    }
+    node.setDirtyCanvas?.(true, true);
+    if (node._h3t) scheduleDraw(node);
+    writeProject(node);
+    refresh();
+  };
+  select.addEventListener("change", () => {
+    const value = audioDriveMode(select.value);
+    const previous = audioDriveMode(modeItem.value);
+    commit(value);
+    if (value !== "Load from file") return;
+    if (!String(node?._h3t?.project?.project_path || "").trim()) {
+      setReferenceStatus(node, "Save this project to a folder before loading a source file.");
+      return;
+    }
+    chooseSourceFile(node, "audio", (payload) => {
+      writeControlValue(node, "audio_drive_file", String(payload?.relative || payload?.file || ""));
+      setReferenceStatus(
+        node,
+        `Loaded ${payload?.name || "the audio file"} into the project folder.`,
+      );
+      writeProject(node);
+      refresh();
+    }, (message) => {
+      setReferenceStatus(node, message);
+      if (!String(widget(node, "audio_drive_file")?.value || "").trim()) {
+        select.value = previous;
+        commit(previous);
+      }
+    }, "audio_drive");
+  });
+  refresh();
+  // The dropdown is custom-drawn, so project settings need an explicit sync
+  // back into it as well as into the hidden widget.
+  node._h3t?.controls?.push({
+    widgetItem: modeItem,
+    sync: () => {
+      select.value = audioDriveMode(modeItem.value);
+      refresh();
+    },
+  });
+  return host;
 }
 
 function buildGenerateBar(node, tab) {
   const bar = el("div", "h3t-generate");
-  const button = el("button", "h3t-gen-btn", tab === "references" ? "Generate References" : "Generate Storyboards");
+  const button = el(
+    "button",
+    "h3t-gen-btn",
+    tab === "references"
+      ? CONTROL_LABELS.generateReferences
+      : CONTROL_LABELS.generateStoryboards,
+  );
   button.type = "button";
   button.title = tab === "references"
     ? "Flush and regenerate all character, prop and location references"
@@ -3462,11 +4348,14 @@ function requestResetGenerated(node, tab) {
   const what = scope === "storyboards"
     ? "every storyboard keyframe"
     : "every character, prop and location reference, and every locked AI voice";
+  const generate = scope === "storyboards"
+    ? CONTROL_LABELS.generateStoryboards
+    : CONTROL_LABELS.generateReferences;
   openConfirm(node, {
     title: `Reset ${scope}?`,
     body: `This wipes ${what} — from ComfyUI and from disk, including images earlier runs`
-      + " left behind. The screenplay, the shot list and the timeline stay, and the next"
-      + " Generate run renders a fresh batch. This cannot be undone.",
+      + ` left behind. The screenplay, the shot list and the timeline stay, and the next`
+      + ` ${generate} run renders a fresh batch. This cannot be undone.`,
     confirmLabel: `Reset ${scope}`,
     onConfirm: () => resetGeneratedAssets(node, scope),
   });
@@ -3521,7 +4410,6 @@ async function resetGeneratedAssets(node, scope) {
     return !keys.includes(key);
   });
   closeConfirm(node);
-  closeBin(node);
   writeProject(node);
   renderAll(node);
   await queueNodeAction(node, "reset", scope);
@@ -3531,11 +4419,13 @@ async function queueNodeAction(node, action, target = "") {
   const state = node._h3t;
   if (!state || state.busy) return;
   if ((action === "voice" || action === "shot" || action === "asset"
-      || action === "regenerate" || action === "upscale" || action === "dlss")
+      || action === "regenerate" || action === "upscale" || action === "dlss"
+      || action === "split" || action === "find_cuts")
       && !target) return;
   // A project that was just created has no timeline to render until its own
   // script plans it, and queueing would plan the previous film's placeholders.
-  if (["render", "export", "shot", "regenerate", "upscale", "dlss"].includes(action)
+  if (["render", "export", "shot", "regenerate", "upscale", "dlss",
+       "split", "find_cuts"].includes(action)
       && state.project?.fresh && !(state.project?.shots || []).length) {
     if (state.renderStatus) {
       state.renderStatus.textContent = "This project has no shots yet. Press Re-plan to plan the film.";
@@ -3543,8 +4433,28 @@ async function queueNodeAction(node, action, target = "") {
     return;
   }
   state.busy = true;
+  // A cut is a structural publish: the server owns the split, but the editor
+  // keeps the timeline before it so one Undo puts the uncut clip back. Any
+  // other action drops a snapshot a failed cut left waiting.
+  if (action === "split" || action === "find_cuts") {
+    const cutTarget = action === "split" ? String(target) : "";
+    const cutDivider = cutTarget.lastIndexOf(":");
+    const cutShot = cutDivider > 0 ? cutTarget.slice(0, cutDivider) : "";
+    const cutSeconds = cutDivider > 0
+      ? Number(cutTarget.slice(cutDivider + 1)) : null;
+    state.pendingSplitUndo = {
+      snapshot: JSON.stringify(state.project),
+      at: Date.now(),
+      action,
+      shotId: cutShot,
+      seconds: Number.isFinite(cutSeconds) ? cutSeconds : null,
+    };
+  } else {
+    state.pendingSplitUndo = null;
+  }
   const renderAll = action === "render";
-  const singleShot = ["shot", "regenerate", "upscale", "dlss"].includes(action);
+  const singleShot = ["shot", "regenerate", "upscale", "dlss",
+    "split", "find_cuts"].includes(action);
   const singleAsset = action === "asset";
   // A reset wipes one asset set; the tab names the set.
   const resetting = action === "reset";
@@ -3557,14 +4467,16 @@ async function queueNodeAction(node, action, target = "") {
       || (action === "voice" || singleAsset
         ? state.generateStatus?.[state.tab === "storyboards" ? "storyboards" : "references"]
         : usesRenderStatus ? state.renderStatus : null);
-  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-shot-upscale, .h3t-shot-dlss, .h3t-shot-delete, .h3t-bin-regen")]
+  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-shot-upscale, .h3t-shot-dlss, .h3t-shot-delete, .h3t-cut-playhead, .h3t-find-cuts, .h3t-ref-regen, .h3t-ref-upload")]
     .map((button) => ({ button, disabled: button.disabled }));
   for (const entry of buttons) entry.button.disabled = true;
   const label = resetting ? resetScope
     : action === "voice" ? `${target}'s voice`
     : singleAsset ? (assetName || target)
     : action === "write" ? "the screenplay"
-    : renderAll ? "all shots" : target || action;
+    : renderAll ? "all shots"
+    : action === "find_cuts" && target === "all" ? "all clips"
+    : target || action;
   const queuedAction = resetting
     ? `reset:${resetScope}`
     : action === "voice"
@@ -3577,7 +4489,9 @@ async function queueNodeAction(node, action, target = "") {
   if (status) status.textContent = resetting ? `Wiping ${label}...`
     : renderAll ? "Queueing all shots..."
     : action === "export" ? "Exporting film..."
-      : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
+      : action === "split" ? `Cutting ${label} at the playhead...`
+        : action === "find_cuts" ? `Scanning ${label} for hard cuts...`
+          : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
   const actionWidget = widget(node, "ui_action");
   node._h3tQueuedAction = queuedAction;
   if (actionWidget) actionWidget.value = "inspect";
@@ -3599,8 +4513,12 @@ async function queueNodeAction(node, action, target = "") {
     if (status) status.textContent = resetting ? `Queued a ${label} reset.`
       : renderAll ? "Queued all shots."
       : action === "export" ? "Queued export."
-        : `Queued ${label}.`;
+        : action === "split" ? `Queued the cut of ${label} at the playhead.`
+          : action === "find_cuts" ? `Queued a hard-cut scan of ${label}.`
+            : `Queued ${label}.`;
   } catch (error) {
+    // A queue that never started its cut has nothing to undo.
+    state.pendingSplitUndo = null;
     console.error("[FilmAuteurStudio] generation action failed", error);
     if (status) status.textContent = String(error?.message || error);
   } finally {
@@ -3611,6 +4529,9 @@ async function queueNodeAction(node, action, target = "") {
       actionWidget.value = "inspect";
       node.graph?.change?.();
     }
+    // The restored disabled flags are the queue's snapshot, not the playhead's:
+    // resync now that busy is false so Cut and Find reflect the current clip.
+    updateHeader(node);
   }
 }
 
@@ -3689,24 +4610,27 @@ function buildPane(node, tabId) {
   if (tabId === "models") return buildModelsPane(node);
   const pane = el("div", "h3t-pane");
   pane.dataset.tab = tabId;
+  if (tabId === "blocking") {
+    pane.appendChild(el("div", "h3t-coming-soon", "Coming Soon!"));
+    return pane;
+  }
   if (tabId === "shots") {
     const head = el("div", "h3t-shots-head");
     head.appendChild(el("span", "h3t-shots-title", "Shot List"));
     head.appendChild(buildShotPromptsButton(node));
     pane.appendChild(head);
-    pane.appendChild(el("div", "h3t-note", PANE_NOTES.shots));
     pane.appendChild(buildShotsPane(node));
     return pane;
   }
   const wantsRefs = tabId === "references" || tabId === "storyboards";
-  if (PANE_NOTES[tabId]) pane.appendChild(el("div", "h3t-note", PANE_NOTES[tabId]));
   if (wantsRefs) pane.appendChild(buildGenerateBar(node, tabId));
   const seen = new Set();
   for (const widgetItem of node.widgets || []) {
     if (widgetItem.name === DOM_NAME) continue;
     if (HIDDEN_WIDGETS.has(widgetItem.name)) continue;
     if (widgetItem.type === "converted-widget") continue;
-    if (tabId === "references" && widgetItem.name === "audio_drive") continue;
+    if (tabId === "references"
+        && (widgetItem.name === "audio_drive" || widgetItem.name === "audio_drive_mode")) continue;
     if (widgetTab(widgetItem.name) !== tabId) continue;
     if (seen.has(widgetItem.name)) continue;
     seen.add(widgetItem.name);
@@ -3714,6 +4638,27 @@ function buildPane(node, tabId) {
       pane.appendChild(el("div", "h3t-section", SECTION_START[widgetItem.name]));
     }
     pane.appendChild(buildControl(node, widgetItem));
+  }
+  if (tabId === "sampling") {
+    // A dip fades through one colour for the whole film. It is project data,
+    // saved with the timeline, not a node setting: an older workflow keeps
+    // black when it has no choice saved yet.
+    const colorRow = el("div", "h3t-row");
+    const colorLabel = el("label", "h3t-label", "Dip color");
+    colorLabel.title = "The colour a dip-to-color transition fades through";
+    const colorInput = el("input", "h3t-input");
+    colorInput.type = "color";
+    const savedColor = String(node._h3t?.project?.dip_color || "").trim();
+    colorInput.value = /^#[0-9a-fA-F]{6}$/.test(savedColor) ? savedColor : "#000000";
+    colorInput.addEventListener("change", () => {
+      if (!node._h3t?.project) return;
+      node._h3t.project.dip_color = colorInput.value;
+      writeProject(node);
+      scheduleDraw(node);
+    });
+    colorRow.appendChild(colorLabel);
+    colorRow.appendChild(colorInput);
+    pane.appendChild(colorRow);
   }
   if (wantsRefs) {
     const refs = el("div", "h3t-refs");
@@ -3730,7 +4675,7 @@ function buildPane(node, tabId) {
 // in automatically; this posts the project to the node's prompt route on demand
 // and records every shot's exact H3 text again, with no queue job and no render.
 function buildShotPromptsButton(node) {
-  const button = el("button", "h3t-shots-prompts", "Build prompts");
+  const button = el("button", "h3t-shots-prompts", CONTROL_LABELS.buildPrompts);
   button.type = "button";
   button.title = (
     "Record the exact H3 conditioning prompt for every shot, without rendering "
@@ -3744,7 +4689,7 @@ function buildShotPromptsButton(node) {
     button.disabled = false;
     if (!asked) return;
     button.textContent = "Prompts ready";
-    setTimeout(() => { button.textContent = "Build prompts"; }, 1500);
+    setTimeout(() => { button.textContent = CONTROL_LABELS.buildPrompts; }, 1500);
   });
   return button;
 }
@@ -4705,6 +5650,17 @@ const FX_ROWS = [
   ["Tint", "tint", -1, 1, 0.01, (value) => `${Math.round(value * 100)}`],
 ];
 
+// The optical effects, kept in their own section below the grade. Scan lines is
+// a count of lines; the rest are amounts out of 100.
+const EFFECT_ROWS = [
+  ["Film Grain", "grain", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
+  ["Scan Lines", "scan_lines", 0, 24, 1, (value) => `${Math.round(value)}`],
+  ["Gate Weave", "gate_weave", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
+  ["Aberration", "aberration", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
+  ["Edge Blur", "edge_blur", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
+  ["Vignette", "vignette", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
+];
+
 function appendFxControls(section, values, onField, onCommit) {
   for (const [label, key, min, max, step, format] of FX_ROWS) {
     section.appendChild(fxRow(
@@ -4743,7 +5699,7 @@ function renderInspector(node) {
     ? (project.shots || []).find((entry) => entry.id === state.selected)
     : null;
   const adjustment = !shot && project
-    ? projectAdjustments(project).find((entry) => entry.id === state.selected)
+    ? editableAdjustment(project, state.selected)
     : null;
   if (!shot && !adjustment) {
     host.dataset.open = "0";
@@ -4766,8 +5722,9 @@ function renderInspector(node) {
 
   if (shot) {
     // The clip panel owns the shot's seed, its full regenerate, its edge
-    // apply and a fresh seed. Regenerate rebuilds the whole clip from that
-    // seed; Apply re-renders the whole clip from its edge.
+    // extension and a fresh seed. Regenerate rebuilds the whole clip from
+    // that seed; Extend generates just the seconds the edge gained, continuing
+    // the clip's own last visible frame.
     const clip = el("div", "h3t-inspector-section");
     const seedRow = el("div", "h3t-inspector-seed");
     seedRow.appendChild(el("label", "", "Seed"));
@@ -4820,18 +5777,18 @@ function renderInspector(node) {
     // Only the seconds an edge gained: the clip's own material is never
     // rendered again, so the extension continues from its edge. The button
     // stays in place and greys out while there is nothing to add.
-    const apply = el("button", "h3t-shot-apply", "Apply");
-    apply.type = "button";
-    apply.disabled = pending <= 0.0005;
-    apply.title = pending > 0.0005
-      ? `Re-render this clip from its edge, keeping the ${pending.toFixed(2)}s it was extended by instead of generating a separate continuation`
-      : "Drag a clip's edge to change its length, then press Extend; the whole clip is re-rendered from the new edge";
-    apply.addEventListener("click", (event) => {
+    const extend = el("button", "h3t-shot-apply", "Extend");
+    extend.type = "button";
+    extend.disabled = pending <= 0.0005;
+    extend.title = pending > 0.0005
+      ? `Generate just the ${pending.toFixed(2)}s this clip's edge gained, continuing its own material from that edge`
+      : "Drag a clip's edge to change its length, then press Extend; only the new seconds are generated";
+    extend.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       void queueNodeAction(node, "shot", shot.id);
     });
-    clipActions.appendChild(apply);
+    clipActions.appendChild(extend);
     const removeClip = el("button", "h3t-shot-delete", "Delete");
     removeClip.type = "button";
     removeClip.title = `Remove ${shot.label} from the Timeline and Shot List`;
@@ -4845,7 +5802,7 @@ function renderInspector(node) {
     clip.appendChild(el(
       "div", "h3t-inspector-hint",
       pending > 0.0005
-        ? `This clip is ${pending.toFixed(2)}s longer than its rendered material. Extend re-renders the whole clip from its edge; no separate continuation is generated.`
+        ? `This clip is ${pending.toFixed(2)}s longer than its rendered material. Extend generates just those seconds as a continuation of the clip's material at that edge.`
         : "Regenerate rebuilds the entire clip. To change its length, drag a clip's edge, then press Extend.",
     ));
     host.appendChild(clip);
@@ -4860,6 +5817,13 @@ function renderInspector(node) {
       const finish = el("div", "h3t-inspector-section");
       finish.appendChild(el("b", "", "Finishing"));
       const finishActions = el("div", "h3t-inspector-actions");
+      // A trimmed clip keeps the full-source base latent: the Finishing pass
+      // slices it to the clip's trim window, so only the frames on screen are
+      // upscaled and the window is baked into the saved segment.
+      const showsTrimmedWindow = shotShowsTrimmedWindow(shot);
+      const latentSaved = Boolean(shot.latent_file);
+      const latentReady = latentSaved
+        && String(widget(node, "latent_upscale_model")?.value || "None") !== "None";
       if (finishState.upscale !== FINISH_APPLIED) {
         const unknown = finishState.upscale === FINISH_UNKNOWN;
         const upscale = el(
@@ -4867,9 +5831,18 @@ function renderInspector(node) {
         );
         upscale.type = "button";
         upscale.dataset.finishState = finishState.upscale;
+        upscale.dataset.latent = latentReady ? "1" : "0";
         upscale.title = unknown
-          ? `This legacy clip predates finishing-pass tracking, so it is unknown whether ${shot.label} was already upscaled. Upscale reprocesses the saved clip and marks the pass applied.`
-          : `Upscale ${shot.label} from its finished clip without regenerating it`;
+          ? `This legacy clip predates finishing-pass tracking, so it is unknown whether ${shot.label} was already upscaled. Upscale reprocesses the saved clip with the Upscale tab's settings and marks the pass applied.`
+          : latentReady
+            ? showsTrimmedWindow
+              ? `Upscale ${shot.label} with the Upscale tab's settings, using the window of its saved base latent: the model resizes only the frames the clip shows, and the trimmed window is baked into the saved clip`
+              : `Upscale ${shot.label} with the Upscale tab's settings, using the base latent saved with it: the latent upscale model resizes the latent and one decode makes the picture. Its configured denoise samples H3 with the selected H3 CLIP model when it is above zero`
+            : latentSaved
+              ? `Upscale ${shot.label} with the Upscale tab's settings, from its saved base latent; choose a latent upscale model in Upscale first, otherwise its frames are reprocessed`
+              : showsTrimmedWindow
+                ? `Upscale ${shot.label} with the Upscale tab's settings from its finished clip: it shows a trimmed window of its rendered source, so it has no base latent and its frames are reprocessed instead of the whole source`
+                : `Upscale ${shot.label} with the Upscale tab's settings from its finished clip without regenerating it (this legacy clip has no base latent, so its frames are reprocessed)`;
         upscale.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -4885,8 +5858,8 @@ function renderInspector(node) {
         dlss.type = "button";
         dlss.dataset.finishState = finishState.dlss;
         dlss.title = unknown
-          ? `This legacy clip predates finishing-pass tracking, so it is unknown whether ${shot.label} already had DLSS5. DLSS5 reprocesses the saved clip and marks the pass applied.`
-          : `Apply DLSS5 to ${shot.label} without regenerating it`;
+          ? `This legacy clip predates finishing-pass tracking, so it is unknown whether ${shot.label} already had DLSS5. DLSS5 reprocesses the saved clip with the DLSS5 tab's settings and marks the pass applied.`
+          : `Apply DLSS5 to ${shot.label} with the DLSS5 tab's settings, without regenerating it and even when Enable DLSS5 is off`;
         dlss.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -4901,7 +5874,11 @@ function renderInspector(node) {
         "div", "h3t-inspector-hint",
         unknownHistory
           ? "This clip predates finishing-pass tracking. A pass marked (unknown) may already have run; running it again reprocesses the saved clip, and its audio and timeline place stay the same."
-          : "Finishing passes reprocess the clip that is already rendered; its audio and timeline place stay the same.",
+          : latentReady
+            ? "Upscale uses every setting configured on the Upscale tab and the base H3 latent saved with this clip: the latent upscale model resizes it and one decode makes the picture, with the selected H3 CLIP model when its denoise is above zero. The audio and timeline place stay the same."
+            : latentSaved
+              ? "This clip has a base latent saved, but Upscale's latent_upscale_model is None: choose a model there to resize the latent. With None the finished frames are reprocessed with the Upscale tab's pixel settings."
+              : "This legacy clip has no base latent, so Upscale reprocesses the frames that are already rendered with the Upscale tab's settings; its audio and timeline place stay the same.",
       ));
       host.appendChild(finish);
     }
@@ -4930,12 +5907,13 @@ function renderInspector(node) {
     const videoActions = el("div", "h3t-inspector-actions");
     const resetVideo = el("button", "", "Reset video");
     resetVideo.type = "button";
-    resetVideo.title = "Clear this clip's opacity and Color FX";
+    resetVideo.title = "Clear this clip's opacity, Color FX and Effects";
     resetVideo.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       delete shot.opacity;
       delete shot.color_fx;
+      delete shot.effects;
       applyMonitorFx(node, shot);
       writeProject(node);
       renderInspector(node);
@@ -4944,6 +5922,26 @@ function renderInspector(node) {
     videoActions.appendChild(resetVideo);
     video.appendChild(videoActions);
     host.appendChild(video);
+
+    // The optical effects have their own section, separate from the grade.
+    const effectValues = shotEffects(shot.effects);
+    const effects = el("div", "h3t-inspector-section");
+    effects.appendChild(el("b", "", "Effects"));
+    for (const [label, key, min, max, step, format] of EFFECT_ROWS) {
+      effects.appendChild(fxRow(
+        label, key, Number(effectValues[key]) || 0, min, max, step, format,
+        (value) => {
+          shot.effects = { ...shotEffects(shot.effects), [key]: value };
+          applyMonitorFx(node, shot);
+        },
+        commit,
+      ));
+    }
+    effects.appendChild(el(
+      "div", "h3t-inspector-hint",
+      "Baked into this clip on export and previewed live: film grain, vertical scan lines, gate weave, colour fringing, a blurred border and a vignette.",
+    ));
+    host.appendChild(effects);
 
     const audio = el("div", "h3t-inspector-section");
     audio.appendChild(el("b", "", "Audio"));
@@ -4957,6 +5955,13 @@ function renderInspector(node) {
     return;
   }
 
+  // The panel edits the stored layer in place, so each control redraws the
+  // monitor with the clip under the playhead still graded: passing no shot
+  // would wipe that clip's own grade, effects and opacity while the layer is
+  // edited.
+  const preview = () => applyMonitorFx(
+    node, shotAtTime(node, Number(state.project?.playhead) || 0),
+  );
   const layer = el("div", "h3t-inspector-section");
   layer.appendChild(el("b", "", "Adjustment"));
   layer.appendChild(fxRow(
@@ -4964,7 +5969,7 @@ function renderInspector(node) {
     (value) => `${Math.round(value * 100)}%`,
     (value) => {
       adjustment.strength = round3(value);
-      applyMonitorFx(node, null);
+      preview();
     },
     commit,
   ));
@@ -4972,10 +5977,29 @@ function renderInspector(node) {
     layer, shotColorFx(adjustment.color_fx),
     (key, value) => {
       adjustment.color_fx = { ...shotColorFx(adjustment.color_fx), [key]: value };
-      applyMonitorFx(node, null);
+      preview();
     },
     commit,
   );
+
+  const effectValues = shotEffects(adjustment.effects);
+  const effects = el("div", "h3t-inspector-section");
+  effects.appendChild(el("b", "", "Effects"));
+  for (const [label, key, min, max, step, format] of EFFECT_ROWS) {
+    effects.appendChild(fxRow(
+      label, key, Number(effectValues[key]) || 0, min, max, step, format,
+      (value) => {
+        adjustment.effects = { ...shotEffects(adjustment.effects), [key]: value };
+        preview();
+      },
+      commit,
+    ));
+  }
+  effects.appendChild(el(
+    "div", "h3t-inspector-hint",
+    "Applied above every video layer below it, live and in the export: film grain, vertical scan lines, gate weave, colour fringing, a blurred border and a vignette.",
+  ));
+  layer.appendChild(effects);
   layer.appendChild(spanRow("Start (s)", adjustment.start, (value) => {
     const start = clamp(Number(value) || 0, 0, adjustment.end - 0.1);
     adjustment.start = round3(start);
@@ -4993,7 +6017,7 @@ function renderInspector(node) {
   }));
   layer.appendChild(el(
     "div", "h3t-inspector-hint",
-    `Grades every video layer below it between ${timecode(adjustment.start)} and ${timecode(adjustment.end)}.`,
+    `Applies its grade and effects to every video layer below it between ${timecode(adjustment.start)} and ${timecode(adjustment.end)}.`,
   ));
   const actions = el("div", "h3t-inspector-actions");
   const reset = el("button", "", "Reset layer");
@@ -5003,7 +6027,8 @@ function renderInspector(node) {
     event.stopPropagation();
     adjustment.strength = 1;
     adjustment.color_fx = shotColorFx(null);
-    applyMonitorFx(node, null);
+    adjustment.effects = shotEffects(null);
+    preview();
     writeProject(node);
     renderInspector(node);
     scheduleDraw(node);
@@ -5130,7 +6155,7 @@ function renderShotsPane(node) {
       main.appendChild(el("span", "h3t-shot-edited", "edited"));
     }
     // The clip panel on the Timeline owns the seed, Regenerate, New seed and
-    // Apply; this list keeps the description editor and its row.
+    // Extend; this list keeps the description editor and its row.
     const buttons = el("div", "h3t-shot-buttons");
     const edit = el("button", "h3t-shot-rerender", "✎");
     edit.type = "button";
@@ -5191,7 +6216,7 @@ function shotDescriptionBlock(node, shot, shots, display = null) {
     if (shotPendingExtension(shot) > 0.0005) {
       host.appendChild(el(
         "div", "h3t-shot-desc-note",
-        "Extend re-renders the whole clip from its edge with this prompt fed exactly as written.",
+        "Extend keeps this prompt's identity and style guidance but drops its action line, telling H3 only to carry the clip's edge forward. The new seconds are color-matched to that edge and blended at the join.",
       ));
     }
     host.appendChild(el("div", "h3t-shot-desc-head", "Full description"));
@@ -5396,24 +6421,58 @@ function shotAt(node, x, y) {
   const project = node._h3t.project;
   const lane = videoLaneAtY(project, y);
   if (lane < 0) return null;
-  const shots = shotsOnVideoTrack(project?.shots || [], lane);
-  return shots.find((shot) => {
-    const left = xForTime(node, shot.start);
-    const right = xForTime(node, shot.end);
-    return x >= left && x <= Math.max(left + 3, right);
-  }) || null;
+  const layout = timelineLayout(project, node);
+  const findShot = (candidates) => {
+    const shots = shotsOnVideoTrack(candidates, lane);
+    return shots.find((shot) => {
+      const left = xForTime(node, shot.start);
+      const right = xForTime(node, shot.end);
+      return x >= left && x <= Math.max(left + 3, right);
+    }) || null;
+  };
+  const shortened = findShot(layout.shots);
+  if (shortened) return shortened;
+  // A dissolve fills the shortened gap between the two bodies. The timeline
+  // still shows that overlap on the outgoing clip, so picking there keeps
+  // the same clip the preview selected before the export moved the cut.
+  return findShot(project?.shots || []);
 }
 
-function shotAtTime(node, seconds) {
+function shotAtTime(node, seconds, allowEndFallback = true) {
   const project = node._h3t?.project;
-  const shots = project?.shots || [];
+  const layout = timelineLayout(project, node);
+  const shots = layout.shots;
+  const holds = (shot) => {
+    const start = Number(shot?.start) || 0;
+    const end = Number(shot?.end) || start + (Number(shot?.duration) || 0);
+    return seconds >= start && seconds < end;
+  };
   // The highest video track wins where tracks overlap, matching the export.
   for (let index = videoTrackCount(project) - 1; index >= 0; index -= 1) {
-    const shot = shotsOnVideoTrack(shots, index)
-      .find((item) => seconds >= item.start && seconds < item.end);
+    const shot = shotsOnVideoTrack(shots, index).find(holds);
     if (shot) return shot;
   }
-  return shots.length && seconds >= shots[shots.length - 1].end ? shots[shots.length - 1] : null;
+  const total = layout.duration;
+  if (seconds < total) {
+    // The export's dissolve occupies the shortened gap between the bodies.
+    // The timeline previews and picks that overlap on the outgoing clip, so
+    // the monitor keeps the same selection there while later cuts move.
+    for (let index = videoTrackCount(project) - 1; index >= 0; index -= 1) {
+      const shot = shotsOnVideoTrack(project?.shots || [], index).find(holds);
+      if (shot) return shot;
+    }
+  }
+  if (!allowEndFallback || !shots.length) return null;
+  const last = shots[shots.length - 1];
+  const start = Number(last?.start) || 0;
+  const end = Number(last?.end) || start + (Number(last?.duration) || 0);
+  return seconds >= end ? last : null;
+}
+
+function shotAtPlayhead(node) {
+  const project = node?._h3t?.project;
+  const seconds = Number(project?.playhead) || 0;
+  return shotAtTime(node, seconds, false);
 }
 
 function effectiveShotSeed(node, shot) {
@@ -5544,19 +6603,6 @@ function layOutShots(shots) {
   return round3(cursor);
 }
 
-// The cuts the export actually crossfades: only where one clip's end meets the
-// next clip's start. Across a gap there is nothing to blend with, so no marker.
-function crossfadeCuts(shots) {
-  const list = Array.isArray(shots) ? shots : [];
-  const cuts = [];
-  for (let index = 0; index < list.length - 1; index += 1) {
-    const end = Number(list[index].end) || 0;
-    const start = Number(list[index + 1].start) || 0;
-    if (Math.abs(start - end) <= 0.0005) cuts.push(round3(end));
-  }
-  return cuts;
-}
-
 // The empty stretches of the lane, each between two neighbouring clips.
 function gapsForShots(shots) {
   const gaps = [];
@@ -5587,6 +6633,88 @@ function gapAt(node, x, y) {
     x >= xForTime(node, item.start) && x <= xForTime(node, item.end)
   ));
   return gap ? { ...gap, track: lane } : null;
+}
+
+// The cut is the shared edge of two touching clips. The hit zone is a few
+// pixels wide so a right-click works even when the clips meet exactly.
+function timelineCutAt(node, x, y) {
+  const project = node?._h3t?.project;
+  const lane = videoLaneAtY(project, y);
+  if (lane < 0) return null;
+  const layout = timelineLayout(project, node);
+  const shots = shotsOnVideoTrack(project?.shots || [], lane)
+    .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
+  for (const cut of touchingCuts(shots)) {
+    const time = layout.cutTime(cut);
+    const boundary = xForTime(node, time);
+    if (Math.abs(x - boundary) <= 7) {
+      return { ...cut, time, track: lane };
+    }
+  }
+  return null;
+}
+
+function closeTransitionMenu(node) {
+  const state = node?._h3t;
+  if (state?.transitionMenu) state.transitionMenu.dataset.open = "0";
+  if (state) state.contextCut = null;
+}
+
+function openTransitionMenu(node, cut, clientX, clientY) {
+  const state = node?._h3t;
+  const menu = state?.transitionMenu;
+  if (!menu || !cut) return;
+  const current = transitionForCut(state.project, cut.left.id, cut.right.id);
+  const ready = Boolean(cut.left.segment && cut.right.segment);
+  state.contextCut = cut;
+  if (state.transitionTitle) {
+    const from = cut.left.label || cut.left.id;
+    const to = cut.right.label || cut.right.id;
+    state.transitionTitle.textContent = !ready
+      ? `Render both clips to transition ${from} → ${to}`
+      : current
+        ? `Change transition: ${from} → ${to}`
+        : `Add transition: ${from} → ${to}`;
+  }
+  for (const button of menu.querySelectorAll?.("[data-transition]") || []) {
+    const remove = button.dataset.transition === "remove";
+    button.disabled = remove ? !current : !ready;
+    if (remove) button.hidden = !current;
+    button.dataset.active = current
+      && button.dataset.transition === current.mode ? "1" : "0";
+  }
+  menu.dataset.open = "1";
+  const width = Number(menu.offsetWidth) || 194;
+  const height = Number(menu.offsetHeight) || 210;
+  const viewWidth = Number(globalThis.window?.innerWidth) || 1024;
+  const viewHeight = Number(globalThis.window?.innerHeight) || 768;
+  menu.style.left = `${Math.max(6, Math.min(clientX + 6, viewWidth - width - 8))}px`;
+  menu.style.top = `${Math.max(6, Math.min(clientY + 6, viewHeight - height - 8))}px`;
+}
+
+function transitionsAfterCut(project, cut, mode) {
+  const removing = mode === "remove";
+  if (!cut || !removing && !(cut.left.segment && cut.right.segment)) return null;
+  const pair = (entry) => entry.from === cut.left.id && entry.to === cut.right.id;
+  const transitions = projectTransitions(project).filter((entry) => !pair(entry));
+  if (!removing) {
+    const canonical = normalizeTransitionMode(mode);
+    if (!canonical) return null;
+    transitions.push({ from: cut.left.id, to: cut.right.id, mode: canonical });
+  }
+  return transitions;
+}
+
+function applyCutTransition(node, mode) {
+  const state = node?._h3t;
+  const cut = state?.contextCut;
+  if (!state?.project || !cut) return;
+  const transitions = transitionsAfterCut(state.project, cut, mode);
+  if (!transitions) return;
+  state.project.transitions = transitions;
+  writeProject(node);
+  renderAll(node);
+  closeTransitionMenu(node);
 }
 
 function closeGapInShots(shots, gap) {
@@ -5864,6 +6992,13 @@ function canvasPointerMove(node, x, y) {
     state.canvas.title = "Click to close this empty space";
     return;
   }
+  const hoverCut = !edge && !state.drag?.moved && !state.edgeDrag
+    ? timelineCutAt(node, x, y) : null;
+  if (hoverCut) {
+    state.canvas.style.cursor = "context-menu";
+    state.canvas.title = "Right-click for a transition at this cut";
+    return;
+  }
   state.canvas.title = edge
     ? `Drag ${edge.edge} edge to stretch`
     : shot
@@ -5995,7 +7130,7 @@ function drawWaveform(ctx, peaks, left, right, mid, amplitude) {
   ctx.stroke();
 }
 
-function drawAudioLane(ctx, state, width, total, trackIndex = 0) {
+function drawAudioLane(ctx, state, width, total, trackIndex = 0, node = null) {
   const project = state.project;
   const top = audioLaneTop(project, trackIndex);
   const left = PAD;
@@ -6010,7 +7145,7 @@ function drawAudioLane(ctx, state, width, total, trackIndex = 0) {
   ctx.font = "10px system-ui, sans-serif";
   ctx.fillText(`A${trackIndex + 1} · audio`, left + 8, top + 12);
   const lane = audioLane(project);
-  const audioShots = (project?.shots || [])
+  const audioShots = timelineLayout(project, node).shots
     .filter((shot) => shotAudioTrack(shot, project) === trackIndex)
     .sort((a, b) => a.start - b.start);
   const mid = top + 27;
@@ -6096,7 +7231,7 @@ function drawAdjustmentLane(node, ctx, width) {
   ctx.stroke();
   ctx.fillStyle = "#7d8ba0";
   ctx.font = "10px system-ui, sans-serif";
-  ctx.fillText("ADJ · adjustment layer — grades every video track below", PAD + 8, top + 12);
+  ctx.fillText("ADJ · adjustment layer — applies its grade and effects to every video track below", PAD + 8, top + 12);
   const entries = projectAdjustments(project);
   if (!entries.length) {
     ctx.fillStyle = "#5f6a7a";
@@ -6125,8 +7260,8 @@ function drawAdjustmentLane(node, ctx, width) {
 
 // The seconds a clip's edges gained past its rendered material are drawn as a
 // hatched band, so an extended clip never reads as finished material: the band
-// marks the seconds the timeline gained, and Apply re-renders the whole clip
-// from its edge.
+// marks the seconds the timeline gained, and Extend generates just those
+// seconds as a continuation of the clip's edge.
 function drawShotExtension(ctx, node, shot, left, top, width, height) {
   const head = Math.max(0, Number(shot?.extend_head) || 0);
   const tail = Math.max(0, Number(shot?.extend_tail) || 0);
@@ -6190,7 +7325,9 @@ function drawTimeline(node) {
   const dpr = window.devicePixelRatio || 1;
   const project = state.project;
   const shots = project?.shots || [];
-  const total = Math.max(0.5, Number(project?.duration) || 0.5);
+  const layout = timelineLayout(project, node);
+  const timelineShots = layout.shots;
+  const total = Math.max(0.5, layout.duration);
   const visible = laneMetrics(node).width;
   const width = Math.max(visible, PAD * 2 + total * state.zoom);
   const height = timelineCanvasHeight(project);
@@ -6235,7 +7372,7 @@ function drawTimeline(node) {
     ctx.fillStyle = "#66707f";
     ctx.font = "10px system-ui, sans-serif";
     ctx.fillText(`V${lane + 1} · shots`, PAD + 8, top + 12);
-    const laneShots = shotsOnVideoTrack(shots, lane)
+    const laneShots = shotsOnVideoTrack(timelineShots, lane)
       .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
     if (!laneShots.length && lane === 0 && !shots.length) {
       ctx.fillStyle = "#66707f";
@@ -6320,20 +7457,33 @@ function drawTimeline(node) {
     }
   }
 
-  if (String(widget(node, "transition_mode")?.value || "auto").toLowerCase() === "crossfade") {
+  const transitions = projectTransitions(project);
+  if (transitions.length) {
     for (let lane = 0; lane < videoTracks; lane += 1) {
       const laneShots = shotsOnVideoTrack(shots, lane)
         .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
       const top = videoLaneTop(project, lane);
-      for (const cut of crossfadeCuts(laneShots)) {
-        const x = Math.round(xForTime(node, cut)) + 0.5;
-        ctx.fillStyle = "#c9a24a";
+      for (const cut of touchingCuts(laneShots)) {
+        const transition = transitionForCut(project, cut.left.id, cut.right.id);
+        if (!transition) continue;
+        const x = Math.round(xForTime(node, layout.cutTime(cut))) + 0.5;
+        ctx.fillStyle = transition.mode === "morph cut" ? "#7aa7e8"
+          : transition.mode === "dip to color"
+            ? (/^#[0-9a-fA-F]{6}$/.test(String(project?.dip_color || ""))
+              ? String(project.dip_color) : "#b9b9c9")
+            : "#c9a24a";
         ctx.beginPath();
-        ctx.moveTo(x - 4, top + LANE_H - 9);
-        ctx.lineTo(x, top + LANE_H - 14);
-        ctx.lineTo(x + 4, top + LANE_H - 9);
-        ctx.lineTo(x, top + LANE_H - 4);
-        ctx.closePath();
+        if (transition.mode === "dip to color") {
+          // A dip fades through the project colour at the cut: a filled dot
+          // instead of the diamond the two overlapping transitions share.
+          ctx.arc(x, top + LANE_H - 9, 3.5, 0, Math.PI * 2);
+        } else {
+          ctx.moveTo(x - 4, top + LANE_H - 9);
+          ctx.lineTo(x, top + LANE_H - 14);
+          ctx.lineTo(x + 4, top + LANE_H - 9);
+          ctx.lineTo(x, top + LANE_H - 4);
+          ctx.closePath();
+        }
         ctx.fill();
       }
     }
@@ -6376,7 +7526,7 @@ function drawTimeline(node) {
   }
 
   for (let lane = 0; lane < audioTrackCount(project); lane += 1) {
-    drawAudioLane(ctx, state, width, total, lane);
+    drawAudioLane(ctx, state, width, total, lane, node);
   }
 
   const playheadX = Math.round(xForTime(node, project?.playhead || 0)) + 0.5;
@@ -6428,30 +7578,28 @@ function updateHeader(node) {
   const shots = project?.shots || [];
   // The node no longer has a name field, so the header says which film it holds.
   const name = String(project?.name || "").trim();
-  const counts = `${shots.length} shot${shots.length === 1 ? "" : "s"} · ${project?.fps || 24} fps · ${timecode(project?.duration || 0)}`;
+  const total = exportTimelineDuration(project, node);
+  const counts = `${shots.length} shot${shots.length === 1 ? "" : "s"} · ${project?.fps || 24} fps · ${timecode(total)}`;
   state.meta.textContent = name ? `${name} · ${counts}` : counts;
   if (name) state.meta.title = name;
   else state.meta.removeAttribute("title");
   state.timeLabel.textContent = timecode(project?.playhead || 0);
-  state.durationLabel.textContent = `of ${timecode(project?.duration || 0)}`;
+  state.durationLabel.textContent = `of ${timecode(total)}`;
   state.zoomLabel.textContent = `${Math.round(state.zoom)} px/s`;
   if (state.transportTime) state.transportTime.textContent = timecode(project?.playhead || 0);
-  if (state.transportTotal) state.transportTotal.textContent = `/ ${timecode(project?.duration || 0)}`;
+  if (state.transportTotal) state.transportTotal.textContent = `/ ${timecode(total)}`;
   if (state.playButton) state.playButton.textContent = state.playing ? "❚❚" : "▶";
-  const crossfadeWarning = needsCrossfadeWarning(
-    project,
-    widget(node, "transition_mode")?.value,
-  );
-  const warning = state.root?.querySelector?.('[data-role="crossfade-warning"]');
-  if (warning) warning.hidden = !crossfadeWarning;
+  const transitionWarning = needsTransitionWarning(project);
+  const warning = state.root?.querySelector?.('[data-role="transition-warning"]');
+  if (warning) warning.hidden = !transitionWarning;
   if (state.exportButton) {
     // One finished shot is enough: the export joins whatever is rendered.
     const ready = shots.some((shot) => shot.status === "rendered");
     state.exportButton.disabled = !ready;
     state.exportButton.dataset.ready = ready ? "1" : "0";
     state.exportButton.title = ready
-      ? (crossfadeWarning
-        ? "Export rendered shots; extra tracks hard-cut instead of crossfading"
+      ? (transitionWarning
+        ? "Export rendered shots; effect transitions require one video and audio track"
         : "Join every rendered shot and its audio into one MP4")
       : "Render at least one shot before exporting";
   }
@@ -6462,6 +7610,34 @@ function updateHeader(node) {
   if (state.redoButton) {
     state.redoButton.disabled = !state.redoStack?.length;
     state.redoButton.style.opacity = state.redoButton.disabled ? "0.45" : "1";
+  }
+  const cutShot = shotAtPlayhead(node);
+  const renderedClips = renderedTimelineClips(project);
+  const busy = Boolean(state.busy);
+  if (state.cutButton) {
+    const at = cutShot
+      ? (Number(project?.playhead) || 0) - (Number(cutShot.start) || 0) : 0;
+    const canCut = !busy && Boolean(cutShot)
+      && at >= 0.5 && at <= (Number(cutShot.duration) || 0) - 0.5;
+    state.cutButton.disabled = !canCut;
+    state.cutButton.style.opacity = state.cutButton.disabled ? "0.45" : "1";
+    state.cutButton.title = busy
+      ? "Wait for the current queue run to finish"
+      : canCut
+        ? `Cut ${cutShot.label || cutShot.id} at the playhead (S), keeping its rendered frames`
+        : cutShot
+          ? `Move the playhead at least 0.5s inside ${cutShot.label || cutShot.id} to cut it`
+          : "Move the playhead inside a clip to cut it";
+  }
+  if (state.findCutsButton) {
+    const canFind = !busy && renderedClips.length > 0;
+    state.findCutsButton.disabled = !canFind;
+    state.findCutsButton.style.opacity = state.findCutsButton.disabled ? "0.45" : "1";
+    state.findCutsButton.title = busy
+      ? "Wait for the current queue run to finish"
+      : canFind
+        ? `Scan all ${renderedClips.length} rendered clip${renderedClips.length === 1 ? "" : "s"} for hard cuts and split each at every one`
+        : "Render at least one clip on the timeline to find its cuts";
   }
   const videoCount = videoTrackCount(project);
   const audioCount = audioTrackCount(project);
@@ -6476,6 +7652,10 @@ function updateHeader(node) {
 }
 
 const MONITOR_WARM_SECONDS = 0.4;
+
+// The export's cross-dissolve and morph overlap; the monitor previews the
+// same interval and the same frame count, so the two cannot drift apart.
+const TRANSITION_SECONDS = 0.5;
 
 // A shot stores its URL when it renders; a project saved before that only holds
 // the file, which is either a selected-folder path or a subfolder/filename in
@@ -6502,6 +7682,13 @@ function monitorMediaUrl(shot) {
   const stamp = String(shot?.hash || "").slice(0, 12);
   if (!stamp) return url;
   return `${url}${url.includes("?") ? "&" : "?"}rev=${encodeURIComponent(stamp)}`;
+}
+
+// A clip trimmed at either edge shows only a window of its rendered source,
+// so the whole-source base latent saved with it is not that clip's own.
+function shotShowsTrimmedWindow(shot) {
+  return round3(Number(shot?.trim_in) || 0) > 0
+    || round3(Number(shot?.trim_out) || 0) > 0;
 }
 
 // The source-time window a clip exposes: its rendered media, less the material
@@ -6531,6 +7718,197 @@ function shotSourceTime(shot, seconds) {
   if (!(media > 0)) return round3(trimIn + local);
   if (windowSeconds >= duration - 0.02) return round3(trimIn + local);
   return round3(trimIn + Math.min(windowSeconds, (local / duration) * windowSeconds));
+}
+
+// The transitions that consume the incoming clip's head. A dip fades the
+// head in place instead, and a multi-track export hard-cuts the pair.
+const HEAD_CONSUMING_TRANSITIONS = new Set(["cross dissolve", "morph cut"]);
+
+function transitionConsumesHead(project, cut) {
+  if (!project || !cut?.left?.id || !cut?.right?.id) return false;
+  // A multi-track export hard-cuts the effect transition instead of using
+  // its overlap, so its incoming clip keeps starting at the cut.
+  if (needsTransitionWarning(project)) return false;
+  const effect = transitionForCut(project, cut.left.id, cut.right.id);
+  return Boolean(effect && HEAD_CONSUMING_TRANSITIONS.has(effect.mode));
+}
+
+// The shots the timeline layout describes. A planned placeholder takes its
+// slot too: the preview still draws it, and the export simply renders its
+// frames when the queue reaches it. Scene members hidden under a lead row
+// are not clips on the timeline and never take a slot of their own.
+function timelineExportShots(project) {
+  return (Array.isArray(project?.shots) ? project.shots : [])
+    .filter((shot) => shot && !shot.covered_by);
+}
+
+// The shortened export is derived in one place: the visible clips, each
+// head-consuming overlap, the dip that moves a later body, every shortened
+// cut and its shift, the head consumed before each clip, and the final
+// joined-shot length. The helpers below only read this layout, so the
+// preview, header and ruler cannot each reconstruct a different model.
+function timelineLayout(project, node) {
+  const all = Array.isArray(project?.shots) ? project.shots : [];
+  const source = timelineExportShots(project);
+  const window = monitorTransitionWindow(project, node);
+  const authoredCuts = touchingCuts(all);
+  const indexById = new Map(
+    source.map((shot, index) => [String(shot?.id ?? ""), index]),
+  );
+  const overlaps = new Map();
+  if (project && !needsTransitionWarning(project)) {
+    for (const cut of authoredCuts) {
+      const index = indexById.get(String(cut.left?.id ?? ""));
+      if (index === undefined) continue;
+      if (transitionConsumesHead(project, cut)) {
+        overlaps.set(index, window.seconds);
+      }
+    }
+  }
+  // before[index] is every overlap before the incoming cut; through[index]
+  // adds this clip's own incoming overlap. The outgoing overlap is read
+  // separately for the clip's end.
+  const before = [];
+  const through = [];
+  let consumed = 0;
+  for (let index = 0; index < source.length; index += 1) {
+    before[index] = consumed;
+    consumed = round3(consumed + (overlaps.get(index - 1) || 0));
+    through[index] = consumed;
+  }
+  // A dip keeps its incoming head in the clip, but starts the body after
+  // that head. Only a dip after an earlier head-consuming cut moves later,
+  // because the later cut has already moved before the dip begins.
+  const dips = new Array(source.length).fill(0);
+  if (overlaps.size) {
+    const consumedLeft = [...overlaps.keys()];
+    for (let index = 1; index < source.length; index += 1) {
+      if (!consumedLeft.some((leftIndex) => leftIndex < index - 1)) continue;
+      const cut = authoredCuts.find((entry) => (
+        entry.left?.id === source[index - 1]?.id
+        && entry.right?.id === source[index]?.id
+      ));
+      const effect = cut
+        ? transitionForCut(project, cut.left?.id, cut.right?.id) : null;
+      if (effect?.mode === "dip to color") dips[index] = window.seconds;
+    }
+  }
+  // With no head-consuming transition the authored clips already are the
+  // export layout; keep their objects so selection and serialization do not
+  // needlessly replace every shot. A covered row still drops out above.
+  const shots = !overlaps.size
+    ? (source.length === all.length ? all : source)
+    : source.map((shot, index) => {
+      const outgoing = overlaps.get(index) || 0;
+      const dip = dips[index] || 0;
+      const start = round3(Math.max(
+        0, (Number(shot.start) || 0) - before[index] + dip,
+      ));
+      const end = round3(Math.max(
+        start, (Number(shot.end) || 0) - through[index] - outgoing,
+      ));
+      return { ...shot, start, end };
+    });
+  // A cut moves by every head-consuming transition before it. The cut's own
+  // outgoing overlap starts at the cut, so it does not move the cut itself.
+  const cutTimes = new Map();
+  const shiftedCuts = new Set();
+  for (const cut of authoredCuts) {
+    const key = String(cut.left?.id ?? "");
+    let index = indexById.get(key);
+    if (index === undefined) index = Number(cut.index);
+    const authoredTime = Number(cut.time) || 0;
+    const shifted = index >= 0 && overlaps.size
+      && [...overlaps.keys()].some((leftIndex) => leftIndex < index);
+    if (!shifted) {
+      cutTimes.set(key, round3(authoredTime));
+      continue;
+    }
+    shiftedCuts.add(key);
+    cutTimes.set(key, round3(authoredTime - (through[index] || 0)));
+  }
+  let authoredDuration = Math.max(0, Number(project?.duration) || 0);
+  if (!authoredDuration) {
+    for (const shot of source) {
+      authoredDuration = Math.max(authoredDuration, Number(shot?.end) || 0);
+    }
+  }
+  const duration = overlaps.size && shots.length
+    ? round3(Math.max(0, Number(shots[shots.length - 1]?.end) || 0))
+    : authoredDuration;
+  const cutTime = (cut) => {
+    const key = String(cut?.left?.id ?? "");
+    return cutTimes.has(key) ? cutTimes.get(key) : Number(cut?.time) || 0;
+  };
+  const cutShifted = (cut) => shiftedCuts.has(String(cut?.left?.id ?? ""));
+  return {
+    sourceShots: source,
+    shots,
+    authoredCuts,
+    overlaps,
+    window,
+    before,
+    through,
+    dips,
+    cutTimes,
+    shiftedCuts,
+    duration,
+    authoredDuration,
+    cutTime,
+    cutShifted,
+  };
+}
+
+function exportTimelineShots(project, node) {
+  return timelineLayout(project, node).shots;
+}
+
+function shortenedTimelineShots(project, node) {
+  return exportTimelineShots(project, node);
+}
+
+function exportTimelineDuration(project, node) {
+  return timelineLayout(project, node).duration;
+}
+
+function exportTimelineCutTime(project, cut, node) {
+  return timelineLayout(project, node).cutTime(cut);
+}
+
+// The source seconds a clip's head has lost to every head-consuming
+// transition before it, including its own incoming transition.
+function monitorTransitionHeadSeconds(project, shot, node) {
+  if (!project || !shot) return 0;
+  const layout = timelineLayout(project, node);
+  const index = layout.sourceShots.findIndex((entry) => entry.id === shot.id);
+  return index < 0 ? 0 : layout.through[index] || 0;
+}
+
+function monitorSourceTime(project, shot, playhead, node, timeline = null) {
+  const time = Number(playhead) || 0;
+  const sourceShot = (project?.shots || []).find((entry) => (
+    entry?.id === shot?.id
+  )) || shot;
+  // Later clips start earlier in the export. Comparing the playhead with
+  // their authored start would miss the shortened clip's whole body.
+  const layout = timeline || timelineLayout(project, node);
+  const layoutShot = layout.shots.find((entry) => (
+    entry?.id === sourceShot?.id
+  ));
+  const start = Number(layoutShot?.start ?? sourceShot?.start) || 0;
+  const index = layout.shots.findIndex((entry) => entry?.id === sourceShot?.id);
+  const dip = index >= 0 ? layout.dips[index] || 0 : 0;
+  if (dip > 0 && time < start) {
+    // The shortened dip head still belongs to the incoming clip. Read the
+    // source from the head's first frame instead of clamping to zero.
+    const headStart = start - dip;
+    const local = clamp(time - headStart, 0, dip);
+    return shotSourceTime(sourceShot, (Number(sourceShot.start) || 0) + local);
+  }
+  const consumed = time >= start && index >= 0
+    ? layout.through[index] || 0
+    : 0;
+  return shotSourceTime(sourceShot, time + consumed);
 }
 
 // A scene cut is stored in the plan's source seconds, not in the trimmed slot's
@@ -6722,6 +8100,514 @@ function syncMonitorAudio(node, shot, target, useWav) {
   }
 }
 
+// Effect transitions consume the outgoing tail and the incoming head, so the
+// monitor previews them over the same half-second interval the export uses:
+// from half a second before the cut to the cut. Cross dissolve and dip blend
+// the overlap's own pictures. A morph sends its two frozen handles to the
+// node, which morphs them with the export's own optical-flow pass and returns
+// those frames here, so the monitor auditions the exported transition rather
+// than a look-alike. While the frames are prepared the outgoing handle is
+// held; when the node cannot flow-warp the handles, the frozen cross-blend
+// is shown with an explicit approximation label.
+// The export's overlap is a whole number of frames, not always half a
+// second: at 25 fps twelve frames span 0.48 s. Every monitor window comes
+// from here, so the preview cannot use a different interval.
+function monitorTransitionWindow(project, node) {
+  const fps = monitorFrameRate(project, node);
+  // The export's overlap is uncapped, so the monitor keeps every frame it
+  // will morph instead of shortening the window at a very high frame rate.
+  const frames = Math.max(1, roundHalfEven(fps * TRANSITION_SECONDS));
+  return { fps, frames, seconds: frames / fps };
+}
+
+// Source seconds for a point on the export's shortened timeline. A later
+// clip's authored start no longer lines up with its body, so add back the
+// head it lost before reading its source.
+function exportShotSourceTime(project, shot, seconds, node, timeline = null) {
+  const layout = timeline || timelineLayout(project, node);
+  const index = layout.sourceShots.findIndex((entry) => entry.id === shot?.id);
+  const consumed = index < 0 ? 0 : layout.through[index] || 0;
+  return shotSourceTime(shot, (Number(seconds) || 0) + consumed);
+}
+
+function monitorEffectAt(project, playhead, node) {
+  const layout = timelineLayout(project, node);
+  for (const cut of layout.authoredCuts) {
+    const effect = transitionForCut(project, cut.left?.id, cut.right?.id);
+    if (!effect) continue;
+    const time = layout.cutTime(cut);
+    // A later dip starts at the shortened cut and fades through the colour
+    // there; the first cut and every head-consuming effect keep their window
+    // before the cut.
+    const dip = effect.mode === "dip to color" && layout.cutShifted(cut);
+    const start = dip ? time : time - layout.window.seconds;
+    const progress = (Number(playhead) - start) / layout.window.seconds;
+    if (!(progress >= 0 && progress < 1)) continue;
+    return {
+      cut: { ...cut, time }, effect, progress, start, window: layout.window,
+    };
+  }
+  return null;
+}
+
+// The export uses Python's round(), which breaks a tie toward the even
+// number: at 25 fps its half second is 12 frames, not 13. The monitor asks
+// for the same count, so the two transitions cannot have different lengths.
+function roundHalfEven(value) {
+  const floor = Math.floor(value);
+  const fraction = value - floor;
+  if (Math.abs(fraction - 0.5) < 1e-9) {
+    return floor % 2 === 0 ? floor : floor + 1;
+  }
+  return Math.round(value);
+}
+
+// The export reads the fps widget first, so the preview does too: changing
+// the frame rate cannot leave it morphing a different number of frames. The
+// project's own fps is the fallback when the node is not available.
+function monitorFrameRate(project, node) {
+  const value = node ? Number(widget(node, "fps")?.value ?? NaN) : NaN;
+  if (Number.isFinite(value) && value >= 1) {
+    return Math.max(1, Math.trunc(value));
+  }
+  return Math.max(1, Math.trunc(Number(project?.fps) || 24));
+}
+
+// The export holds the first outgoing tail frame and the last incoming head
+// frame. The outgoing handle sits one overlap before the cut; the incoming
+// handle is the last frame of that overlap after it, so it sits one frame
+// earlier. The overlap and its frame count both come from the export's own
+// `_morph_transition_frames`, with the frame rate read its way (int(fps)).
+function monitorMorphHandles(project, cut, node, timeline = null) {
+  const layout = timeline || timelineLayout(project, node);
+  const window = layout.window;
+  const time = layout.cutTime(cut);
+  const shifted = layout.cutShifted(cut);
+  return {
+    fps: window.fps,
+    frames: window.frames,
+    leftTime: round3(time - window.seconds),
+    // The first cut keeps the authored preview window. A later cut's export
+    // transition ends one frame before the cut, so its last consumed head
+    // frame is not the first frame of the incoming clip's body.
+    rightTime: round3(shifted
+      ? time - 1 / window.fps : time + window.seconds - 1 / window.fps),
+  };
+}
+
+function monitorMorphKey(cut, info) {
+  return [
+    cut.left?.id, cut.left?.hash, cut.left?.segment,
+    cut.left?.start, cut.left?.end, cut.left?.duration,
+    cut.left?.source_duration, cut.left?.trim_in, cut.left?.trim_out,
+    cut.right?.id, cut.right?.hash, cut.right?.segment,
+    cut.right?.start, cut.right?.end, cut.right?.duration,
+    cut.right?.source_duration, cut.right?.trim_in, cut.right?.trim_out,
+    info?.fps, info?.leftTime, info?.rightTime, info?.frames,
+    // A grade or opacity edit does not re-render a clip, so it has to make
+    // a new key of its own or the preview keeps the old graded frames.
+    JSON.stringify([
+      shotColorFx(cut.left?.color_fx), shotOpacity(cut.left),
+      shotEffects(cut.left?.effects),
+      shotColorFx(cut.right?.color_fx), shotOpacity(cut.right),
+      shotEffects(cut.right?.effects),
+    ]),
+  ].map((part) => String(part ?? "")).join("\u0000");
+}
+
+// The request names the two handles in their clips' own source seconds, so a
+// trimmed or extended clip hands the node the frames the export holds. Color
+// FX and opacity travel with each handle because the export grades each clip
+// before it morphs the pair.
+function monitorMorphPayload(cut, info, project = null, node = null, timeline = null) {
+  // A later cut reads its handles in the export's shortened time. The node
+  // gets the source seconds of those pictures, not the authored ones.
+  const layout = project ? (timeline || timelineLayout(project, node)) : null;
+  const shifted = Boolean(layout?.cutShifted(cut));
+  const sourceTime = (shot, seconds) => (shifted
+    ? exportShotSourceTime(project, shot, seconds, node, layout)
+    : shotSourceTime(shot, seconds));
+  return JSON.stringify({
+    frames: info.frames,
+    left: {
+      file: String(cut.left?.segment || ""),
+      source_time: sourceTime(cut.left, info.leftTime),
+      color_fx: shotColorFx(cut.left?.color_fx),
+      effects: shotEffects(cut.left?.effects),
+      opacity: shotOpacity(cut.left),
+    },
+    right: {
+      file: String(cut.right?.segment || ""),
+      source_time: sourceTime(cut.right, info.rightTime),
+      color_fx: shotColorFx(cut.right?.color_fx),
+      effects: shotEffects(cut.right?.effects),
+      opacity: shotOpacity(cut.right),
+    },
+  });
+}
+
+// The export emits morph frame i over the interval [i / count,
+// (i + 1) / count), so this picks the same frame at any playhead progress.
+function monitorMorphFrameIndex(progress, count) {
+  const total = Math.max(1, Math.trunc(Number(count) || 1));
+  const value = clamp(Number(progress) || 0, 0, 1);
+  return Math.min(total - 1, Math.floor(value * total));
+}
+
+function monitorMorphNotice(cut, morph) {
+  const pair = `${cut.left?.label || cut.left?.id || "?"} → ${cut.right?.label || cut.right?.id || "?"}`;
+  if (morph?.status === "ready" && !morph.approximation) {
+    return { text: `Morph cut · ${pair}`, note: "" };
+  }
+  if (morph?.status === "ready" || morph?.status === "failed") {
+    const reason = String(
+      morph?.reason
+      || (morph?.status === "failed" ? "preview unavailable" : "no optical flow")
+    ).trim();
+    return {
+      text: `Morph cut (approximate — ${reason}) · ${pair}`,
+      note: "morph-approximate",
+    };
+  }
+  return {
+    text: `Morph cut · preparing optical flow · ${pair}`,
+    note: "morph-preparing",
+  };
+}
+
+function hideMonitorMorph(node) {
+  const state = node?._h3t;
+  const holder = state?.screenMorph;
+  if (holder) holder.dataset.open = "0";
+  // The raw clip is back on screen, so its own effect layers return.
+  if (state?.project) {
+    applyMonitorShotEffects(state, shotAtTime(node, Number(state.project.playhead) || 0));
+  }
+}
+
+const MORPH_PREVIEW_CACHE_LIMIT = 8;
+const MORPH_PREVIEW_RETRY_MS = 30000;
+const MORPH_PREVIEW_TIMEOUT_MS = 20000;
+
+function cacheMonitorMorph(state, key, entry) {
+  state.morphCache.delete(key);
+  state.morphCache.set(key, entry);
+  while (state.morphCache.size > MORPH_PREVIEW_CACHE_LIMIT) {
+    const oldest = state.morphCache.keys().next().value;
+    if (oldest === key) break;
+    state.morphCache.delete(oldest);
+  }
+}
+
+function buildMonitorMorphOverlay(node) {
+  const state = node?._h3t;
+  const holder = state?.screenMorph;
+  if (!holder) return;
+  holder.textContent = "";
+  holder.dataset.open = "0";
+  state.morphImages = [];
+  const morph = state.morph;
+  const frames = morph?.status === "ready" ? (morph.frames || []) : [];
+  if (!frames.length) return;
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return;
+  for (const url of frames) {
+    const image = document.createElement("img");
+    image.src = url;
+    image.alt = "";
+    image.draggable = false;
+    if (typeof holder.append === "function") holder.append(image);
+    else if (typeof holder.appendChild === "function") holder.appendChild(image);
+    state.morphImages.push(image);
+  }
+}
+
+function paintMonitorMorph(node, progress) {
+  const state = node?._h3t;
+  const holder = state?.screenMorph;
+  const images = state?.morphImages || [];
+  if (!holder || !images.length) {
+    if (holder) holder.dataset.open = "0";
+    return;
+  }
+  holder.dataset.open = "1";
+  const index = monitorMorphFrameIndex(progress, images.length);
+  images.forEach((image, position) => {
+    image.dataset.on = position === index ? "1" : "0";
+    image.style.display = position === index ? "block" : "none";
+  });
+}
+
+// Ask the node for the export's morph frames once per cut and clip version;
+// the monitor shows them from the cache when the playhead comes back.
+async function requestMonitorMorph(node, cut, info, key) {
+  const state = node?._h3t;
+  if (!state || !cut) return;
+  const loading = state.morphLoading || (state.morphLoading = new Set());
+  if (loading.has(key)) return;
+  if (state.morphCache.has(key)) return;
+  loading.add(key);
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), MORPH_PREVIEW_TIMEOUT_MS)
+    : null;
+  let entry;
+  try {
+    if (typeof api?.fetchApi !== "function") {
+      throw new Error("the browser API is unavailable");
+    }
+    const response = await api.fetchApi("/film_auteur_studio/morph_preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: monitorMorphPayload(cut, info, state.project, node),
+      signal: controller?.signal,
+    });
+    if (!response?.ok) {
+      throw new Error(`morph preview failed (${response?.status || "unknown"})`);
+    }
+    const data = await readJson(response);
+    const frames = Array.isArray(data?.frames)
+      ? data.frames.filter((frame) => /^data:image\/(?:jpeg|png);base64,/.test(String(frame || "")))
+      : [];
+    if (!frames.length) throw new Error("morph preview returned no frames");
+    entry = {
+      status: "ready",
+      frames,
+      approximation: Boolean(data.approximation),
+      reason: String(data.reason || ""),
+    };
+  } catch (error) {
+    console.warn("[FilmAuteurStudio] morph preview unavailable:", error);
+    entry = {
+      status: "failed", reason: "preview unavailable", failedAt: Date.now(),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+    loading.delete(key);
+  }
+  if (node._h3t !== state) return;
+  cacheMonitorMorph(state, key, entry);
+  if (state.morph?.key !== key) return;
+  state.morph = { key, ...entry };
+  buildMonitorMorphOverlay(node);
+  applyMonitorTransition(node);
+}
+
+function ensureMonitorMorph(node, cut) {
+  const state = node?._h3t;
+  if (!state?.project || !cut) return;
+  if (!String(cut.left?.segment || "") || !String(cut.right?.segment || "")) return;
+  const info = monitorMorphHandles(state.project, cut, node);
+  const key = monitorMorphKey(cut, info);
+  if (state.morphCache.has(key)) return;
+  void requestMonitorMorph(node, cut, info, key);
+}
+
+// Optical flow on two handles plus every frame can take a second on a busy
+// machine, so the request starts well before the transition needs it.
+const MORPH_PREVIEW_WARM_SECONDS = 2.0;
+
+// Start the request before the transition begins, so its first playback is
+// the export's frames instead of a hold while the flow is prepared.
+function warmMonitorMorph(node) {
+  const state = node?._h3t;
+  const project = state?.project;
+  if (!project) return;
+  const playhead = Number(project.playhead) || 0;
+  const layout = timelineLayout(project, node);
+  for (const cut of layout.authoredCuts) {
+    const time = layout.cutTime(cut);
+    if (time < playhead - 0.0005) continue;
+    if (time - playhead > MORPH_PREVIEW_WARM_SECONDS) break;
+    if (transitionForCut(project, cut.left?.id, cut.right?.id)?.mode !== "morph cut") continue;
+    ensureMonitorMorph(node, cut);
+    break;
+  }
+}
+
+function freezeMonitorHandles(node, cut) {
+  const state = node?._h3t;
+  if (!state?.project) return null;
+  const first = monitorVideoFor(state, cut.left);
+  if (!first) return null;
+  // `monitorVideoFor` puts a clip in the inactive slot. Mark the outgoing
+  // handle as the picture on screen before the incoming clip is resolved,
+  // so the two handles cannot land in the same video element.
+  for (const video of state.screenVideos || []) {
+    video.dataset.on = video === first ? "1" : "0";
+  }
+  const second = monitorVideoFor(state, cut.right);
+  if (!second) return null;
+  const layout = timelineLayout(state.project, node);
+  const info = monitorMorphHandles(state.project, cut, node, layout);
+  // A later cut's handles are on the export's shortened timeline. Read
+  // both through the same source-time path the payload uses, so the frozen
+  // frame and the frame sent to the node cannot disagree; this also keeps
+  // the incoming handle on its last consumed head frame, before the body.
+  const shifted = layout.cutShifted(cut);
+  const sourceAt = (shot, seconds) => (shifted
+    ? exportShotSourceTime(state.project, shot, seconds, node, layout)
+    : shotSourceTime(shot, seconds));
+  const firstTarget = sourceAt(cut.left, info.leftTime);
+  const secondTarget = sourceAt(cut.right, info.rightTime);
+  for (const [video, target] of [[first, firstTarget], [second, secondTarget]]) {
+    video.dataset.seek = String(target);
+    video.dataset.on = "1";
+    video.muted = true;
+    if (video.readyState >= 1
+        && Math.abs((Number(video.currentTime) || 0) - target) > 0.02) {
+      try { video.currentTime = target; } catch (error) { /* metadata seek */ }
+    }
+    if (!video.paused) video.pause();
+  }
+  return { first, second, info };
+}
+
+function applyMonitorTransition(node) {
+  const state = node?._h3t;
+  if (!state?.project) return false;
+  const found = monitorEffectAt(state.project, state.project.playhead, node);
+  if (!found) {
+    hideMonitorMorph(node);
+    // Leaving a morph restores the clip wash `applyMonitorFx` may have
+    // skipped while the overlay was up.
+    applyMonitorTint(node, shotAtTime(node, state.project.playhead), true);
+    return false;
+  }
+  const { cut, effect, progress } = found;
+  if (effect.mode === "morph cut") {
+    if (needsTransitionWarning(state.project)) {
+      // A composite export hard-cuts instead of morphing, so the monitor
+      // must not audition a morph the film will not contain.
+      hideMonitorMorph(node);
+      applyMonitorTint(node, shotAtTime(node, state.project.playhead), true);
+      state.screenTag.dataset.note = "hard-cut-on-export";
+      state.screenTag.textContent =
+        `Morph cut · hard cut on export (multi-track) · ${cut.left.label} → ${cut.right.label}`;
+      state.screenTag.title = state.screenTag.textContent;
+      return true;
+    }
+    const frozen = freezeMonitorHandles(node, cut);
+    if (!frozen) {
+      hideMonitorMorph(node);
+      applyMonitorTint(node, shotAtTime(node, state.project.playhead), true);
+      return false;
+    }
+    const key = monitorMorphKey(cut, frozen.info);
+    if (state.morph?.key !== key) {
+      hideMonitorMorph(node);
+      let cached = state.morphCache?.get(key);
+      // A transient failure is retried after a pause; a permanent one would
+      // otherwise approximate this cut until its key changes.
+      if (cached?.status === "failed"
+          && Date.now() - Number(cached.failedAt || 0) > MORPH_PREVIEW_RETRY_MS) {
+        state.morphCache.delete(key);
+        cached = undefined;
+      }
+      state.morph = cached ? { key, ...cached } : { key, status: "loading" };
+      buildMonitorMorphOverlay(node);
+      if (!cached) ensureMonitorMorph(node, cut);
+    } else if (state.morph?.status === "failed"
+        && Date.now() - Number(state.morph.failedAt || 0) > MORPH_PREVIEW_RETRY_MS) {
+      // Staying on the same failed cut still retries after a pause; the user
+      // does not have to leave the transition for it to recover.
+      state.morphCache?.delete(key);
+      state.morph = { key, status: "loading" };
+      hideMonitorMorph(node);
+      buildMonitorMorphOverlay(node);
+      ensureMonitorMorph(node, cut);
+    }
+    const notice = monitorMorphNotice(cut, state.morph);
+    state.screenTag.dataset.note = notice.note;
+    state.screenTag.textContent = notice.text;
+    state.screenTag.title = notice.text;
+    if (state.morph?.status === "ready") {
+      // The frame series is the export's morph; the frozen handles stay
+      // underneath so the next cut still starts from the right pictures.
+      frozen.first.style.opacity = "0";
+      frozen.second.style.opacity = "0";
+      paintMonitorMorph(node, progress);
+      // The server frames carry the clips' own tint; only the adjustment
+      // layer's wash belongs on top of them.
+      applyMonitorTint(node, shotAtTime(node, state.project.playhead), false);
+      // They carry the clips' effects too, so the monitor's layers step aside
+      // here even when the frames arrived without another monitor tick.
+      applyMonitorShotEffects(state, shotAtTime(node, state.project.playhead));
+    } else {
+      hideMonitorMorph(node);
+      applyMonitorTint(node, shotAtTime(node, state.project.playhead), true);
+      if (state.morph?.status === "failed") {
+        // No flow from the node: the same frozen handles are blended and
+        // the tag says it is an approximation, not the exported morph.
+        frozen.first.style.opacity = String(1 - progress);
+        frozen.second.style.opacity = String(progress);
+      } else {
+        // The outgoing handle is the first morph frame; hold it while the
+        // export frames load instead of showing another transition.
+        frozen.first.style.opacity = "1";
+        frozen.second.style.opacity = "0";
+      }
+    }
+    return true;
+  }
+  hideMonitorMorph(node);
+  if (!state.playing) return false;
+  const first = monitorVideoFor(state, cut.left);
+  const second = monitorVideoFor(state, cut.right);
+  if (!first || !second) return false;
+  const dip = effect.mode === "dip to color";
+  // Freeze the handles the transition consumes: the first outgoing tail
+  // frame and the last incoming head frame. The export morphs these same
+  // pictures with optical flow; the browser preview shows their frozen
+  // cross-blend instead of running one clip over the other.
+  const layout = timelineLayout(state.project, node);
+  const shifted = layout.cutShifted(cut);
+  const dipShifted = dip && shifted;
+  const firstTime = dipShifted
+    ? cut.time : cut.time - found.window.seconds;
+  // A later dissolve consumes its incoming head, which now ends at the
+  // shortened cut. Freeze that cut frame instead of a window after it; a
+  // first-cut dissolve still keeps its authored incoming head.
+  const secondTime = shifted
+    ? cut.time : cut.time + found.window.seconds;
+  const firstTarget = shifted
+    ? monitorSourceTime(state.project, cut.left, firstTime, node, layout)
+    : shotSourceTime(cut.left, firstTime);
+  const secondTarget = shifted
+    ? monitorSourceTime(state.project, cut.right, secondTime, node, layout)
+    : shotSourceTime(cut.right, secondTime);
+  for (const [video, target] of [[first, firstTarget], [second, secondTarget]]) {
+    video.dataset.seek = String(target);
+    video.dataset.on = "1";
+    video.muted = true;
+    if (video.readyState >= 1
+        && Math.abs((Number(video.currentTime) || 0) - target) > 0.02) {
+      try { video.currentTime = target; } catch (error) { /* metadata seek */ }
+    }
+    if (!video.paused) video.pause();
+  }
+  if (dip) {
+    const fade = Math.min(1, Math.max(0, 2 * progress));
+    first.style.opacity = String(Math.max(0, 1 - fade));
+    second.style.opacity = String(Math.max(0, fade - 1));
+    if (state.screenTint) {
+      state.screenTint.style.background = /^#[0-9a-f]{6}$/i.test(
+        String(state.project.dip_color || ""),
+      ) ? String(state.project.dip_color) : "#b9b9c9";
+      state.screenTint.style.opacity = String(1 - Math.abs(2 * progress - 1));
+    }
+  } else {
+    first.style.opacity = String(1 - progress);
+    second.style.opacity = String(progress);
+    if (state.screenTint) state.screenTint.style.opacity = "0";
+  }
+  // A morph's note and title belong to the morph; a crossfade or dip must
+  // clear them or the tag keeps claiming an approximation.
+  state.screenTag.dataset.note = "";
+  state.screenTag.title = "";
+  state.screenTag.textContent = `${effect.mode} · ${cut.left.label} → ${cut.right.label}`;
+  return true;
+}
+
 function updateMonitor(node) {
   const state = node._h3t;
   if (!state?.screen) return;
@@ -6732,7 +8618,9 @@ function updateMonitor(node) {
   const media = monitorMediaUrl(shot);
   const available = Boolean(media);
   const video = available ? monitorVideoFor(state, shot) : null;
-  const target = video ? shotSourceTime(shot, playhead) : 0;
+  // The export's effect transition consumes the incoming head, so a monitor
+  // playhead after the cut samples the same later source time the export does.
+  const target = video ? monitorSourceTime(state.project, shot, playhead, node) : 0;
   if (video) {
     video.dataset.seek = String(target);
     const drift = Math.abs((Number(video.currentTime) || 0) - target);
@@ -6762,7 +8650,13 @@ function updateMonitor(node) {
     if (!active && !item.paused) item.pause();
   }
   applyMonitorFx(node, shot);
-  state.screenTag.textContent = shot ? `${shot.label} · ${shot.status || "placeholder"}` : "";
+  warmMonitorMorph(node);
+  const previewed = applyMonitorTransition(node);
+  if (!previewed) {
+    state.screenTag.dataset.note = "";
+    state.screenTag.title = "";
+    state.screenTag.textContent = shot ? `${shot.label} · ${shot.status || "placeholder"}` : "";
+  }
   state.transportShot.textContent = shot ? `${shot.label} · ${Number(shot.duration || 0).toFixed(2)}s` : "—";
   if (shot && !available) {
     state.screenEmptyTitle.textContent = shot.label;
@@ -6820,13 +8714,21 @@ function renderTabs(node) {
     state.tab = "models";
   }
   for (const button of state.tabButtons) {
-    button.dataset.active = button.dataset.tab === state.tab ? "1" : "0";
+    const active = button.dataset.tab === state.tab ? "1" : "0";
+    button.dataset.active = active;
+    const wrap = button.closest?.(".h3t-tab-wrap");
+    if (wrap) wrap.dataset.active = active;
   }
   for (const pane of state.panes) {
     pane.style.display = pane.dataset.tab === state.tab ? "" : "none";
   }
   if (state.tab === "shots") renderShotsPane(node);
   if (state.tab === "references" || state.tab === "storyboards") renderReferences(node);
+  // Ollama models come and go outside ComfyUI, so the picker is asked for a
+  // fresh list every time Models is opened, not only when the panes are built.
+  if (state.tab === "models" && state.view === "settings") {
+    setTimeout(() => void refreshTextModelChoices(node), 0);
+  }
 }
 
 function selectAdjustment(node, id) {
@@ -6858,6 +8760,65 @@ function adjustmentSpanAt(node, x, y) {
     const right = xForTime(node, entry.end);
     return x >= left && x <= Math.max(left + 3, right);
   }) || null;
+}
+
+function selectedTimelineShot(node) {
+  const state = node._h3t;
+  return (state?.project?.shots || [])
+    .find((shot) => shot.id === state.selected) || null;
+}
+
+// The scissors: cut whichever clip is under the playhead, whether or not it
+// was selected. The server keeps the clip's rendered frames and only changes the
+// trims of the two halves, so cutting never renders a shot again; the split is
+// queued like any other timeline action so the project file and the Timeline
+// receive the two clips.
+function splitShotAtPlayhead(node) {
+  const state = node._h3t;
+  const project = state?.project;
+  const shot = shotAtPlayhead(node);
+  if (!project || !shot) {
+    if (state?.renderStatus) {
+      state.renderStatus.textContent = "Move the playhead inside a clip to cut it.";
+    }
+    return;
+  }
+  const duration = Math.max(0, Number(shot.duration) || 0);
+  const at = (Number(project.playhead) || 0) - (Number(shot.start) || 0);
+  if (!(at >= 0.5 && at <= duration - 0.5)) {
+    if (state?.renderStatus) {
+      state.renderStatus.textContent = "Move the playhead at least 0.5s inside the clip to cut it.";
+    }
+    return;
+  }
+  void queueNodeAction(node, "split", `${shot.id}:${at.toFixed(3)}`);
+}
+
+// Find cuts: the server scans every rendered clip's own hard cuts and splits
+// each one at every point it finds, so a timeline holding several takes becomes
+// several shots without finding every cut by hand or selecting one clip first.
+// A scene lead covers its hidden members; those rows are not clips on the
+// timeline and must not make the global scan count or split anything.
+function renderedTimelineClips(project) {
+  return (project?.shots || []).filter((shot) => shot?.segment && !shot?.covered_by);
+}
+
+function findTimelineCuts(node) {
+  const state = node._h3t;
+  const clips = renderedTimelineClips(state?.project);
+  if (!clips.length) {
+    if (state?.renderStatus) {
+      state.renderStatus.textContent = "Render at least one clip before finding cuts.";
+    }
+    return;
+  }
+  void queueNodeAction(node, "find_cuts", "all");
+}
+
+// Kept as the old name for callers that used the selected-clip action; the
+// action itself is now the timeline-wide scan above.
+function findSelectedShotCuts(node) {
+  findTimelineCuts(node);
 }
 
 function deleteShot(node, id) {
@@ -6928,121 +8889,199 @@ function selectShot(node, id, seek) {
 function renderReferences(node) {
   renderReferenceTab(node, "references", node._h3t.paneRefs);
   renderReferenceTab(node, "storyboards", node._h3t.paneStory);
-  refreshBin(node);
 }
 
-function buildCharacterVoices(node, assets) {
+// The project's copy of every character plus the local audio choices, built
+// once per character group rather than once per card.
+function characterVoiceContext(node) {
   const state = node._h3t;
   const projectAssets = state.project?.assets?.character_list;
-  const pool = new Map((Array.isArray(projectAssets) ? projectAssets : []).map((asset) => [asset?.name, asset]));
-  const localAudio = Array.isArray(state.audioOptions) ? state.audioOptions : [];
-  const host = el("div", "h3t-voices");
-  for (const published of assets) {
-    if (!published || !published.name) continue;
-    const asset = pool.get(published.name) || published;
-    let voiceUrl = asset.voice_url || published.voice_url || "";
-    let voiceHash = asset.voice_hash || published.voice_hash || "";
-    const voiceError = asset.voice_error || published.voice_error || "";
-    const row = el("div", "h3t-voice");
-    row.appendChild(el("span", "h3t-voice-name", asset.name));
-    const select = el("select", "");
-    const choices = [
-      ["none", "No voice ref"],
-      ["ai", "AI voice (locked)"],
-      ...localAudio.map((name) => [name, name]),
-    ];
-    if (!choices.some(([value]) => value === (asset.audio_ref || "none"))) {
-      choices.push([asset.audio_ref, asset.audio_ref]);
-    }
-    for (const [value, label] of choices) {
-      const option = el("option", "", label);
-      option.value = value;
-      select.appendChild(option);
-    }
-    select.value = asset.audio_ref || "none";
-    select.addEventListener("pointerdown", (event) => event.stopPropagation());
-    const actions = el("span", "h3t-voice-actions");
-    const regen = el("button", "h3t-voice-regen", "↻");
-    regen.type = "button";
-    regen.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      void queueNodeAction(node, "voice", asset.name);
-    });
-    actions.appendChild(regen);
-    row.appendChild(select);
-    row.appendChild(actions);
-    const hint = el("span", "h3t-voice-hint");
-    let audio = null;
-    if (voiceUrl && (asset.audio_ref || "none") === "ai") {
-      audio = el("audio", "h3t-voice-audio");
-      audio.controls = true;
-      audio.preload = "none";
-      audio.src = `${voiceUrl}${voiceUrl.includes("?") ? "&" : "?"}v=${encodeURIComponent(voiceHash || "1")}`;
-      audio.title = `AI voice preview for ${asset.name}`;
-      audio.addEventListener("pointerdown", (event) => event.stopPropagation());
-    }
-    const dropVoice = (target, choice) => {
-      // A locked voice belongs to the AI reference alone: when the choice moves
-      // away, stop the clip and take its player out of the panel. Only "No voice
-      // ref" deletes the clip, so the project save that follows drops its WAV;
-      // voice_file stays here so the server still knows what to remove.
-      if (audio) {
-        audio.pause();
-        audio.removeAttribute("src");
-        audio.load();
-        audio.remove();
-        audio = null;
-      }
-      if (choice !== "none") return;
-      voiceUrl = "";
-      voiceHash = "";
-      for (const holder of [asset, published, target]) {
-        if (!holder) continue;
-        for (const field of ["voice_url", "voice_hash", "voice_asset", "voice_error"]) {
-          delete holder[field];
-        }
-      }
-    };
-    const updateHint = () => {
-      const choice = select.value;
-      regen.disabled = choice !== "ai";
-      regen.title = choice === "ai"
-        ? "Regenerate only this character's AI voice"
-        : "Select the AI voice before regenerating";
-      if (choice === "ai") {
-        hint.textContent = voiceUrl ? "locked" : "no voice";
-        hint.title = voiceError || (voiceUrl
-          ? "Locked AI voice; use the player below to audition it."
-          : "Generate References or press the ↻ button to create this voice.");
-      } else if (choice === "none") {
-        hint.textContent = "";
-        hint.title = "";
-      } else {
-        hint.textContent = "local";
-        hint.title = choice;
-      }
-    };
-    select.addEventListener("change", () => {
-      asset.audio_ref = select.value;
-      let target = pool.get(asset.name);
-      if (!target && state.project) {
-        state.project.assets = state.project.assets || {};
-        if (!Array.isArray(state.project.assets.character_list)) state.project.assets.character_list = [];
-        target = { name: asset.name };
-        state.project.assets.character_list.push(target);
-        pool.set(asset.name, target);
-      }
-      if (target) target.audio_ref = select.value;
-      if (select.value !== "ai") dropVoice(target, select.value);
-      updateHint();
-      writeProject(node);
-    });
-    updateHint();
-    host.appendChild(row);
-    host.appendChild(hint);
-    if (audio) host.appendChild(audio);
+  return {
+    state,
+    pool: new Map((Array.isArray(projectAssets) ? projectAssets : []).map((asset) => [asset?.name, asset])),
+    localAudio: Array.isArray(state.audioOptions) ? state.audioOptions : [],
+  };
+}
+
+// The selector's third choice, after "No voice ref" and the locked AI voice:
+// it opens a file browser for an audio file stored on this machine. A local
+// file always carries an extension, so the value cannot collide with one.
+const VOICE_BROWSE = "__browse__";
+// Uploaded references are kept in ComfyUI's input folder; the selector shows
+// the stored project folder and file name instead of the whole path.
+const VOICE_UPLOAD_FOLDER = "film_auteur_studio/voice_refs/";
+
+function voiceChoiceLabel(value) {
+  const raw = String(value || "");
+  if (!raw.startsWith(VOICE_UPLOAD_FOLDER)) return raw;
+  // Stored as <project>/<character>/<file>. The project folder keeps two films'
+  // copies of "Ada.wav" apart in one selector, and the file name is the take.
+  const parts = raw.slice(VOICE_UPLOAD_FOLDER.length).split("/");
+  return parts.length >= 2
+    ? `${parts[0]}/${parts[parts.length - 1]}`
+    : raw;
+}
+
+// One character's voice controls. They live in that character's card, under
+// the name and thumbnail, so the selector is as wide as the picture above it
+// instead of sitting in a separate block below the whole grid.
+function buildCharacterVoice(node, published, voiceContext) {
+  if (!published || !published.name) return null;
+  const state = voiceContext.state;
+  const pool = voiceContext.pool;
+  const localAudio = voiceContext.localAudio;
+  const asset = pool.get(published.name) || published;
+  let voiceUrl = asset.voice_url || published.voice_url || "";
+  let voiceHash = asset.voice_hash || published.voice_hash || "";
+  const voiceError = asset.voice_error || published.voice_error || "";
+  let choice = asset.audio_ref || "none";
+  const host = el("div", "h3t-voice");
+  host.title = `Voice reference for ${asset.name}`;
+  const select = el("select", "h3t-voice-select");
+  select.title = host.title;
+  select.setAttribute("aria-label", host.title);
+  const choices = [
+    ["none", "No voice ref"],
+    ["ai", "AI voice (locked)"],
+    [VOICE_BROWSE, "Load local voice file..."],
+    ...localAudio.map((name) => [name, voiceChoiceLabel(name)]),
+  ];
+  if (!choices.some(([value]) => value === choice)) {
+    choices.push([choice, voiceChoiceLabel(choice)]);
   }
+  for (const [value, label] of choices) {
+    const option = el("option", "", label);
+    option.value = value;
+    select.appendChild(option);
+  }
+  select.value = choice;
+  select.addEventListener("pointerdown", (event) => event.stopPropagation());
+  const status = el("div", "h3t-voice-status");
+  const hint = el("span", "h3t-voice-hint");
+  const actions = el("span", "h3t-voice-actions");
+  const regen = el("button", "h3t-voice-regen", "↻");
+  regen.type = "button";
+  regen.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void queueNodeAction(node, "voice", asset.name);
+  });
+  actions.appendChild(regen);
+  status.appendChild(hint);
+  status.appendChild(actions);
+  host.appendChild(select);
+  host.appendChild(status);
+  let audio = null;
+  if (voiceUrl && choice === "ai") {
+    audio = el("audio", "h3t-voice-audio");
+    audio.controls = true;
+    audio.preload = "none";
+    audio.src = `${voiceUrl}${voiceUrl.includes("?") ? "&" : "?"}v=${encodeURIComponent(voiceHash || "1")}`;
+    audio.title = `AI voice preview for ${asset.name}`;
+    audio.addEventListener("pointerdown", (event) => event.stopPropagation());
+  }
+  const dropVoice = (target, selected) => {
+    // A locked voice belongs to the AI reference alone: when the choice moves
+    // away, stop the clip and take its player out of the panel. Only "No voice
+    // ref" deletes the clip, so the project save that follows drops its WAV;
+    // voice_file stays here so the server still knows what to remove.
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      audio.remove();
+      audio = null;
+    }
+    if (selected !== "none") return;
+    voiceUrl = "";
+    voiceHash = "";
+    for (const holder of [asset, published, target]) {
+      if (!holder) continue;
+      for (const field of ["voice_url", "voice_hash", "voice_asset", "voice_error"]) {
+        delete holder[field];
+      }
+    }
+  };
+  const updateHint = () => {
+    regen.disabled = choice !== "ai";
+    regen.title = choice === "ai"
+      ? "Regenerate only this character's AI voice"
+      : "Select the AI voice before regenerating";
+    if (choice === "ai") {
+      hint.textContent = voiceUrl ? "locked" : "no voice";
+      hint.title = voiceError || (voiceUrl
+        ? "Locked AI voice; use the player below to audition it."
+        : `${CONTROL_LABELS.generateReferences} or press the ↻ button to create this voice.`);
+    } else if (choice === "none") {
+      hint.textContent = "";
+      hint.title = "";
+    } else {
+      hint.textContent = "local";
+      hint.title = choice;
+    }
+  };
+  const choose = (value) => {
+    choice = value;
+    select.value = value;
+    asset.audio_ref = value;
+    let target = pool.get(asset.name);
+    if (!target && state.project) {
+      state.project.assets = state.project.assets || {};
+      if (!Array.isArray(state.project.assets.character_list)) state.project.assets.character_list = [];
+      target = { name: asset.name };
+      state.project.assets.character_list.push(target);
+      pool.set(asset.name, target);
+    }
+    if (target) target.audio_ref = value;
+    if (value !== "ai") dropVoice(target, value);
+    updateHint();
+    writeProject(node);
+  };
+  let uploadToken = 0;
+  select.addEventListener("change", () => {
+    if (select.value === VOICE_BROWSE) {
+      // The browser is not a voice ref: put the selector back on the choice it
+      // had, and use the file that comes back from the file browser instead.
+      select.value = choice;
+      chooseVoiceReference(node, (file) => {
+        // A completion that belongs to a pick made before a newer choice can
+        // never replace that newer choice.
+        const token = ++uploadToken;
+        hint.textContent = "loading...";
+        hint.title = "Uploading the voice file...";
+        void uploadVoiceReference(
+          node,
+          asset.name,
+          file,
+          (audioRef, picked) => {
+            if (token !== uploadToken) return;
+            if (!choices.some(([value]) => value === audioRef)) {
+              const option = el("option", "", voiceChoiceLabel(audioRef));
+              option.value = audioRef;
+              select.appendChild(option);
+              choices.push([audioRef, voiceChoiceLabel(audioRef)]);
+            }
+            choose(audioRef);
+            // Name the file that was taken until another choice replaces it:
+            // the stored name says which character it belongs to, not what was
+            // picked.
+            if (picked?.name) hint.title = `${picked.name} · ${audioRef}`;
+          },
+          (message) => {
+            if (token !== uploadToken) return;
+            hint.textContent = "load failed";
+            hint.title = message;
+          },
+        );
+      });
+      return;
+    }
+    // Moving on abandons any upload still in flight.
+    uploadToken += 1;
+    choose(select.value);
+  });
+  updateHint();
+  if (audio) host.appendChild(audio);
   return host;
 }
 
@@ -7052,7 +9091,7 @@ function projectReferenceItems(node) {
   // A write generates no reference files, so nothing in the assets tells the
   // References view which characters, props and locations the screenplay named.
   // Those lists live in the project's locked write record, and reading them back
-  // is what keeps the bins populated after a reload.
+  // is what keeps the cards named after a reload.
   const write = project.write && typeof project.write === "object" ? project.write : {};
   const writtenLists = write.lists && typeof write.lists === "object" ? write.lists : {};
   const items = new Map();
@@ -7159,11 +9198,10 @@ function mergeReferenceItem(slot, fallback, published) {
   return item;
 }
 
-// Empty-card copy, shared by the thumbnail and the detail line so a card cannot
-// contradict itself. `connected` and `supplied` both come from the server, so
-// the client never inspects its own sockets: a wired slot that has supplied no
-// value yet has nothing generated. Storyboards have no source socket at all, so
-// they never ask for one.
+// Empty-section copy for a slot with no cards. `connected` and `supplied` both
+// come from the server, so the client never inspects its own sockets: a wired
+// slot that has supplied no value yet has nothing generated. Storyboards have
+// no source socket at all, so they never ask for one.
 //
 // The character, prop and location lists are not sockets: this node's writer
 // wrote them, so an empty list card points at the writing pass in the same
@@ -7208,191 +9246,363 @@ function buildReferenceNotice(node, notice) {
   return row;
 }
 
-function renderReferenceTab(node, tab, host) {
-  if (!host) return;
-  host.textContent = "";
-  const notice = node._h3t?.referenceNotice;
-  if (notice && notice.tab === tab) host.appendChild(buildReferenceNotice(node, notice));
-  const items = referenceItemsForTab(node, tab);
-  for (const item of items) {
-    const card = el("div", "h3t-ref");
-    card.dataset.key = item.key;
-    const thumb = el("div", "h3t-ref-thumb");
-    const names = item.kind === "list" ? referenceNames(node, item) : (item.names || []);
-    const assets = Array.isArray(item.assets) ? item.assets.filter((asset) => asset && asset.url) : [];
-    if (assets.length) {
-      const grid = el("div", "h3t-ref-grid");
-      for (const asset of assets.slice(0, 6)) {
-        const cell = el(asset.kind === "video" ? "div" : "img", asset.kind === "video" ? "h3t-ref-asset" : "");
-        if (asset.kind === "video") {
-          const poster = String(asset.image_url || asset.url || "");
-          const source = String(asset.reference_video_url || asset.video_url || "");
-          const posterIsVideo = !poster || poster === source || /\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(poster);
-          if (posterIsVideo && source) {
-            const video = el("video", "h3t-ref-video");
-            video.src = source;
-            video.muted = true;
-            video.loop = true;
-            video.playsInline = true;
-            video.preload = "metadata";
-            video.setAttribute("aria-label", asset.name || item.label);
-            cell.appendChild(video);
-          } else {
-            const image = el("img", "");
-            image.src = asset.thumb || poster;
-            image.alt = asset.name || item.label;
-            image.loading = "lazy";
-            cell.appendChild(image);
-          }
-          cell.appendChild(el("span", "h3t-ref-play", "▶"));
-        } else {
-          cell.src = asset.thumb || asset.url;
-          cell.alt = asset.name || item.label;
-          cell.loading = "lazy";
-        }
-        grid.appendChild(cell);
-      }
-      if (assets.length > 6) grid.appendChild(el("span", "h3t-ref-more", `+${assets.length - 6} more`));
-      thumb.appendChild(grid);
-      card.dataset.clickable = "1";
-      card.title = `${assets.map((asset) => asset.name || item.label).join("\n")}\nClick to open this bin`;
-      card.addEventListener("click", (event) => {
-        if (event.target?.closest?.("button,select,audio,input,textarea")) return;
-        openBin(node, item);
-      });
-      if (assets.length > 1) card.appendChild(el("span", "h3t-ref-badge", `×${assets.length}`));
-    } else if (item.kind === "list") {
-      const roster = el("div", "h3t-ref-roster");
-      if (names.length) {
-        for (const name of names.slice(0, 6)) roster.appendChild(el("span", "", name));
-        if (names.length > 6) roster.appendChild(el("span", "h3t-ref-more", `+${names.length - 6} more`));
-      } else {
-        roster.appendChild(el("span", "h3t-ref-empty", referenceEmptyText(item, "No entries in this list")));
-      }
-      thumb.appendChild(roster);
-      if (names.length) {
-        card.appendChild(el("span", "h3t-ref-badge", `×${names.length}`));
-        card.title = names.join("\n");
-      }
-    } else if (item.url) {
-      const image = el("img", "");
-      image.src = item.thumb || item.url;
-      image.alt = item.label || item.key;
-      image.loading = "lazy";
-      thumb.appendChild(image);
-      card.dataset.clickable = "1";
-      card.title = "Click to enlarge";
-    } else {
-      thumb.appendChild(el("span", "h3t-ref-empty", referenceEmptyText(item, "Queued, no preview")));
-    }
-    if (!assets.length && item.kind !== "list" && Number(item.count) > 1) {
-      card.appendChild(el("span", "h3t-ref-badge", `×${item.count}`));
-    }
-    const meta = el("div", "h3t-ref-meta");
-    meta.appendChild(el("b", "", item.label || prettyName(item.key)));
-    const generated = assets.length;
-    const entries = Number(item.entries) || Number(item.count) || names.length;
-    const referenceFrames = assets.reduce((total, asset) => total + Number(asset.reference_frames || 0), 0);
-    const detail = item.kind === "list"
-      ? (generated
-        ? `${generated} of ${entries || generated} generated${referenceFrames ? ` · ${referenceFrames} ref frames` : ""}`
-        : referenceEmptyText(item, `${entries} ${entries === 1 ? "entry" : "entries"}`))
-      : item.key === "keyframes" && generated
-        ? `${generated} shot${generated === 1 ? "" : "s"} storyboarded`
-        : referenceEmptyText(item,
-          `${item.width || 0}×${item.height || 0}${Number(item.count) > 1 ? ` · ${item.count} frames` : ""}`);
-    meta.appendChild(el("small", "", item.error ? item.error : detail));
-    card.appendChild(thumb);
-    card.appendChild(meta);
-    if (tab === "references" && item.key === "character_list" && assets.length) {
-      card.appendChild(buildCharacterVoices(node, assets));
-    }
-    if (!assets.length && item.url && item.kind !== "list") card.addEventListener("click", () => openLightbox(node, item));
-    host.appendChild(card);
-  }
+function referenceAssetList(assets) {
+  return (Array.isArray(assets) ? assets : [])
+    .filter((asset) => asset && (asset.url || asset.video_url || asset.reference_video_url));
 }
 
-function openBin(node, item) {
-  const state = node._h3t;
-  if (!state?.bin) return;
-  const assets = Array.isArray(item.assets)
-    ? item.assets.filter((asset) => asset && (asset.url || asset.video_url || asset.reference_video_url))
-    : [];
-  if (!assets.length) {
-    if (item.url) openLightbox(node, item);
-    return;
-  }
-  state.binRef = { key: item.key, tab: item.tab };
-  renderBin(node, item);
+function referenceAssetVideo(asset) {
+  return String(asset?.reference_video_url || asset?.video_url || "");
 }
 
-function renderBin(node, item) {
-  const state = node._h3t;
-  if (!state?.bin) return;
-  const allAssets = Array.isArray(item.assets) ? item.assets : [];
-  const assets = allAssets.filter((asset) => asset && (asset.url || asset.video_url || asset.reference_video_url));
-  if (!assets.length) {
-    closeBin(node);
-    return;
-  }
-  const label = item.label || prettyName(item.key);
-  state.binTitle.textContent = `${label} · ${assets.length}`;
-  state.binGrid.textContent = "";
-  const publishedNames = item.kind === "list"
+function referenceAssetPoster(asset) {
+  return String(asset?.thumb || asset?.image_url || asset?.poster_url || asset?.url || "");
+}
+
+function referenceAssetName(asset, fallback) {
+  return String(asset?.name || asset?.shot_id || asset?.label || fallback || "").trim();
+}
+
+// Pair the writer's list names with the assets that exist. A finished asset is
+// matched by its own name where possible, then by the order the server published;
+// any remaining name is a placeholder and any remaining asset is shown as generated.
+function referenceListPairs(node, item) {
+  const assets = referenceAssetList(item.assets);
+  const names = (item.kind === "list"
     ? referenceNames(node, item, { checkAssets: true })
-    : [];
-  const listNames = publishedNames.length === allAssets.length ? publishedNames : [];
-  for (const asset of assets) {
-    const saved = listNames[allAssets.indexOf(asset)] || "";
-    const name = looksLikePromptName(asset.name) && saved
-      ? saved
-      : (asset.name || asset.shot_id || asset.label || label);
-    const source = String(asset.reference_video_url || asset.video_url || "");
-    const poster = String(asset.image_url || asset.poster_url || asset.url || "");
-    const isVideo = asset.kind === "video" || Boolean(asset.reference_video_url || asset.video_url);
-    const cell = el("div", "h3t-bin-cell");
+    : (Array.isArray(item.names) ? item.names : [])).filter(Boolean);
+  const remaining = assets.map((asset) => ({ asset }));
+  const pairs = names.map((raw) => ({ asset: null, name: String(raw || "").trim() }))
+    .filter((pair) => pair.name);
+  // First pair every asset that names itself, so a partially generated set keeps
+  // Bob's picture on Bob's card even when Ada's has not been made yet.
+  for (const pair of pairs) {
+    const at = remaining.findIndex(({ asset }) =>
+      String(asset?.name || "").trim() === pair.name);
+    if (at >= 0) pair.asset = remaining.splice(at, 1)[0].asset;
+  }
+  // An asset whose name is not a writer-facing name (the saved prompt strings)
+  // cannot identify its card, so fill the remaining names in published order.
+  for (const pair of pairs) {
+    if (pair.asset) continue;
+    const at = remaining.findIndex(({ asset }) =>
+      !String(asset?.name || "").trim() || looksLikePromptName(asset.name));
+    if (at < 0) break;
+    pair.asset = remaining.splice(at, 1)[0].asset;
+  }
+  for (const entry of remaining) {
+    pairs.push({ asset: entry.asset, name: referenceAssetName(entry.asset, item.label) });
+  }
+  return pairs;
+}
+
+// Storyboards belong to shots, so their cards follow the Shot List rather than
+// the files that happen to be on disk. A shot without a keyframe keeps its place.
+function referenceStoryboardPairs(node, item) {
+  const assets = referenceAssetList(item.assets);
+  const shots = Array.isArray(node?._h3t?.project?.shots) ? node._h3t.project.shots : [];
+  if (!shots.length) {
+    return assets.map((asset) => ({
+      asset,
+      name: referenceAssetName(asset, item.label || "Shot"),
+    }));
+  }
+  const remaining = assets.map((asset) => ({ asset }));
+  const keyed = remaining.some(({ asset }) => String(asset?.shot_id || "").trim());
+  const pairs = [];
+  for (const shot of shots) {
+    const id = String(shot?.id || "").trim();
+    const label = String(shot?.label || id || "Shot").trim();
+    let at = remaining.findIndex(({ asset }) =>
+      String(asset?.shot_id || "").trim() === id
+      || String(asset?.name || "").trim() === label);
+    // Keyframes are saved in shot order, so an older file with no shot ids still
+    // pairs with the shot in that position. A keyed set is matched only by id:
+    // one missing keyframe may not borrow the next shot's picture.
+    if (at < 0 && !keyed) at = 0;
+    const found = at >= 0 ? remaining.splice(at, 1)[0] : null;
+    // The shot id travels with the card even when it has no picture yet, so a
+    // stored image can fill this exact storyboard rather than its label.
+    pairs.push({ asset: found?.asset || null, name: label, shotId: id });
+  }
+  for (const entry of remaining) {
+    pairs.push({
+      asset: entry.asset,
+      name: referenceAssetName(entry.asset, "Shot"),
+      shotId: String(entry.asset?.shot_id || "").trim(),
+    });
+  }
+  return pairs;
+}
+
+function referenceCardsForItem(node, item) {
+  return item.key === "keyframes"
+    ? referenceStoryboardPairs(node, item)
+    : referenceListPairs(node, item);
+}
+
+function referenceRegenerateButton(node, item, asset, name) {
+  const key = item.key === "keyframes" ? "storyboards" : item.key;
+  if (!["character_list", "prop_list", "location_list", "storyboards"].includes(key)) return null;
+  const targetName = key === "storyboards"
+    ? String(asset?.shot_id || name || "").trim()
+    : String(name || "").trim();
+  if (!targetName) return null;
+  const hour = key === "location_list"
+    ? String(asset?.time_of_day || "").trim().toUpperCase() : "";
+  const target = hour ? `${key}:${targetName}@${hour}` : `${key}:${targetName}`;
+  const regen = el("button", "h3t-ref-regen", "↻");
+  regen.type = "button";
+  regen.title = `Regenerate ${targetName}${hour ? ` at ${hour}` : ""} with a new seed`;
+  regen.setAttribute("aria-label", `Regenerate ${targetName}`);
+  regen.addEventListener("pointerdown", (event) => event.stopPropagation());
+  regen.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void queueNodeAction(node, "asset", target);
+  });
+  regen.addEventListener("dblclick", (event) => event.stopPropagation());
+  return regen;
+}
+
+// The card a folder click fills: one list entry (a place also at its hour) or
+// one shot's storyboard. Anything else is not a stored image this editor owns.
+function referenceUploadTarget(item, asset, name, shotId = "") {
+  const key = item.key === "keyframes" ? "storyboards" : item.key;
+  if (!["character_list", "prop_list", "location_list", "storyboards"].includes(key)) return null;
+  const targetName = key === "storyboards"
+    ? String(asset?.shot_id || shotId || name || "").trim()
+    : String(name || "").trim();
+  if (!targetName) return null;
+  const hour = key === "location_list"
+    ? String(asset?.time_of_day || "").trim().toUpperCase() : "";
+  return { key, name: targetName, hour };
+}
+
+function setReferenceUploadStatus(node, target, message) {
+  const key = target.key === "storyboards" ? "storyboards" : "references";
+  const status = node._h3t?.generateStatus?.[key];
+  if (status) status.textContent = message;
+}
+
+// Load a stored image for one card: the original is only read, and the server
+// writes its own copy into the project folder before publishing the card.
+async function uploadReferenceImage(node, target, file) {
+  const state = node._h3t;
+  const project = state?.project;
+  if (!project) return;
+  if (!String(project.project_path || "").trim()) {
+    setReferenceUploadStatus(node, target, "Save this project to a folder before loading a reference image.");
+    return;
+  }
+  if (typeof api.fetchApi !== "function") {
+    setReferenceUploadStatus(node, target, "Loading reference images is unavailable in this frontend.");
+    return;
+  }
+  setReferenceUploadStatus(node, target, `Loading ${target.name}...`);
+  try {
+    const form = new FormData();
+    form.append("image", file, file.name || "reference.png");
+    form.append("node_id", String(node.id || ""));
+    form.append("key", target.key);
+    form.append("name", target.name);
+    if (target.hour) form.append("hour", target.hour);
+    form.append("project", JSON.stringify(project));
+    form.append("settings", JSON.stringify(collectProjectSettings(node)));
+    const response = await api.fetchApi("/film_auteur_studio/reference_upload", {
+      method: "POST",
+      body: form,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload?.error) {
+      throw new Error(payload?.error || `Could not load the image (${response.status}).`);
+    }
+    setReferenceUploadStatus(node, target, `Loaded ${target.name}.`);
+  } catch (error) {
+    console.error("[FilmAuteurStudio] reference image upload failed", error);
+    setReferenceUploadStatus(node, target, String(error?.message || error));
+  }
+}
+
+// The "Load local voice file..." choice: a native file browser picks one audio
+// file from this machine, and the server copies it into ComfyUI's input folder,
+// where it joins the local choices like any other stored reference.
+function chooseVoiceReference(node, onFile) {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = "audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,.opus";
+  input.style.display = "none";
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    input.remove?.();
+    if (file) onFile(file);
+  });
+  // Cancelling the browser fires no change event, so the hidden input is
+  // dropped here instead of being left behind in the node's root.
+  input.addEventListener("cancel", () => input.remove?.());
+  node._h3t?.root?.appendChild?.(input);
+  input.click();
+}
+
+// A screenplay or audio source is copied into the project folder by the node's
+// own route. The original on disk is never moved or rewritten.
+async function uploadSourceFile(node, mode, file, onLoaded, onError, slot = "script") {
+  const state = node?._h3t;
+  const fail = (message) => {
+    console.warn("[FilmAuteurStudio] source file upload failed", message);
+    onError?.(String(message || "Could not load the source file."));
+  };
+  if (!state?.project) {
+    fail("The project is not loaded.");
+    return;
+  }
+  if (typeof api.fetchApi !== "function") {
+    fail("Loading source files is unavailable in this frontend.");
+    return;
+  }
+  try {
+    const form = new FormData();
+    form.append("file", file, file?.name || "source");
+    form.append("kind", String(mode || ""));
+    form.append("slot", String(slot || "script"));
+    form.append("node_id", String(node.id || ""));
+    form.append("project", JSON.stringify({
+      project_path: state.project.project_path || "",
+    }));
+    const response = await api.fetchApi("/film_auteur_studio/source_upload", {
+      method: "POST",
+      body: form,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload?.error) {
+      throw new Error(payload?.error || `Could not load the source file (${response.status}).`);
+    }
+    if (!payload?.file) throw new Error("The server did not store the source file.");
+    onLoaded?.(payload);
+  } catch (error) {
+    fail(error?.message || error);
+  }
+}
+
+function chooseSourceFile(node, mode, onLoaded, onError, slot = "script") {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = mode === "text"
+    ? ".txt,.md,.markdown,.fountain,.text,text/plain"
+    : ".wav,.mp3,.flac,.ogg,.m4a,.aac,.opus,audio/*";
+  input.style.display = "none";
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    input.remove?.();
+    if (file) void uploadSourceFile(node, mode, file, onLoaded, onError, slot);
+  });
+  node._h3t?.root?.appendChild?.(input);
+  input.click();
+}
+
+async function uploadVoiceReference(node, name, file, onLoaded, onError) {
+  const state = node?._h3t;
+  const fail = (message) => {
+    console.warn("[FilmAuteurStudio] voice reference upload failed", message);
+    onError?.(String(message || "Could not load the voice file."));
+  };
+  if (!state?.project) {
+    fail("The project is not loaded.");
+    return;
+  }
+  if (typeof api.fetchApi !== "function") {
+    fail("Loading voice files is unavailable in this frontend.");
+    return;
+  }
+  try {
+    const form = new FormData();
+    form.append("audio", file, file?.name || "voice.wav");
+    form.append("node_id", String(node.id || ""));
+    form.append("name", String(name || ""));
+    form.append("project", JSON.stringify({
+      project_path: state.project.project_path || "",
+    }));
+    const response = await api.fetchApi("/film_auteur_studio/voice_upload", {
+      method: "POST",
+      body: form,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload?.error) {
+      throw new Error(payload?.error || `Could not load the voice file (${response.status}).`);
+    }
+    const audioRef = String(payload?.audio_ref || "");
+    if (!audioRef) throw new Error("The server did not store the voice file.");
+    if (Array.isArray(payload.audio_options)) state.audioOptions = payload.audio_options;
+    onLoaded?.(audioRef, file);
+  } catch (error) {
+    fail(error?.message || error);
+  }
+}
+
+function chooseReferenceImage(node, target) {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = "image/*";
+  input.style.display = "none";
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    input.remove?.();
+    if (file) void uploadReferenceImage(node, target, file);
+  });
+  node._h3t?.root?.appendChild?.(input);
+  input.click();
+}
+
+function referenceUploadButton(node, item, asset, name, shotId = "") {
+  const target = referenceUploadTarget(item, asset, name, shotId);
+  if (!target) return null;
+  const button = el("button", "h3t-ref-upload", "📁");
+  button.type = "button";
+  button.title = `Load a stored image for ${target.name}${target.hour ? ` at ${target.hour}` : ""}`;
+  button.setAttribute("aria-label", button.title);
+  button.addEventListener("pointerdown", (event) => event.stopPropagation());
+  button.addEventListener("dblclick", (event) => event.stopPropagation());
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    chooseReferenceImage(node, target);
+  });
+  return button;
+}
+
+function buildReferenceCard(node, item, pair, voiceContext) {
+  const asset = pair.asset;
+  const name = pair.name || item.label || prettyName(item.key);
+  const card = el("div", "h3t-ref");
+  card.dataset.key = item.key;
+  card.dataset.name = name;
+  const thumb = el("div", "h3t-ref-thumb");
+  if (asset) {
+    const source = referenceAssetVideo(asset);
+    const poster = referenceAssetPoster(asset);
+    const isVideo = asset.kind === "video" || Boolean(source);
     if (isVideo && source) {
-      const video = el("video", "");
+      const video = el("video", "h3t-ref-video");
       video.src = source;
-      const posterImage = asset.thumb || poster;
-      if (posterImage && posterImage !== source && !/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(posterImage)) video.poster = posterImage;
+      if (poster && poster !== source && !/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(poster)) video.poster = poster;
       video.muted = true;
       video.loop = true;
       video.playsInline = true;
       video.preload = "metadata";
       video.setAttribute("aria-label", name);
-      cell.appendChild(video);
-      cell.appendChild(el("span", "h3t-ref-play", "▶"));
+      thumb.appendChild(video);
+      thumb.appendChild(el("span", "h3t-ref-play", "▶"));
     } else {
       const image = el("img", "");
-      image.src = asset.thumb || poster || source;
+      image.src = poster;
       image.alt = name;
       image.loading = "lazy";
-      cell.appendChild(image);
+      thumb.appendChild(image);
     }
-    cell.appendChild(el("span", "h3t-bin-name", name));
-    const assetKey = item.key === "keyframes" ? "storyboards" : item.key;
-    const targetName = assetKey === "storyboards"
-      ? (asset.shot_id || asset.name || name) : name;
-    if (["character_list", "prop_list", "location_list", "storyboards"].includes(assetKey) && targetName) {
-      const targetHour = assetKey === "location_list"
-        ? String(asset.time_of_day || "").trim().toUpperCase() : "";
-      const target = targetHour
-        ? `${assetKey}:${targetName}@${targetHour}`
-        : `${assetKey}:${targetName}`;
-      const regen = el("button", "h3t-bin-regen", "↻");
-      regen.type = "button";
-      regen.title = `Regenerate ${name}${targetHour ? ` at ${targetHour}` : ""} with a new seed`;
-      regen.addEventListener("click", (event) => {
-        event.stopPropagation();
-        void queueNodeAction(node, "asset", target);
-      });
-      regen.addEventListener("dblclick", (event) => event.stopPropagation());
-      cell.appendChild(regen);
-    }
-    cell.title = `${name} · click to view fullscreen`;
-    cell.addEventListener("click", (event) => {
-      event.stopPropagation();
+    card.dataset.clickable = "1";
+    card.title = `${name} · click to view fullscreen`;
+    card.addEventListener("click", (event) => {
+      if (event.target?.closest?.("button,select,audio,input,textarea,.h3t-voice")) return;
       openLightbox(node, {
         ...item,
         ...asset,
@@ -7400,33 +9610,57 @@ function renderBin(node, item) {
         kind: isVideo ? "video" : (asset.kind || "image"),
       });
     });
-    state.binGrid.appendChild(cell);
+    const regen = referenceRegenerateButton(node, item, asset, name);
+    if (regen) thumb.appendChild(regen);
+    if (Number(asset.count) > 1) thumb.appendChild(el("span", "h3t-ref-badge", `×${asset.count}`));
+  } else {
+    card.title = `${name} · not generated yet`;
+    const placeholder = el("div", "h3t-ref-placeholder");
+    placeholder.appendChild(el("span", "", "Not generated"));
+    thumb.appendChild(placeholder);
   }
-  state.bin.dataset.open = "1";
-  if (state.binKey) document.removeEventListener("keydown", state.binKey, true);
-  state.binKey = (event) => {
-    if (event.key === "Escape" && state.lightbox?.dataset.open !== "1") closeBin(node);
-  };
-  document.addEventListener("keydown", state.binKey, true);
+  const upload = referenceUploadButton(node, item, asset, name, pair.shotId);
+  if (upload) {
+    thumb.className = `${thumb.className} has-upload`.trim();
+    thumb.appendChild(upload);
+  }
+  const meta = el("div", "h3t-ref-meta");
+  meta.appendChild(el("b", "", name));
+  card.appendChild(thumb);
+  card.appendChild(meta);
+  if (item.key === "character_list") {
+    const voice = buildCharacterVoice(node, asset, voiceContext);
+    if (voice) card.appendChild(voice);
+  }
+  return card;
 }
 
-function refreshBin(node) {
-  const state = node._h3t;
-  if (!state?.binRef) return;
-  const item = referenceItemsForTab(node, state.binRef.tab)
-    .find((candidate) => candidate.key === state.binRef.key);
-  if (item) renderBin(node, item);
-  else closeBin(node);
+function buildReferenceGroup(node, item) {
+  const group = el("section", "h3t-ref-group");
+  group.dataset.key = item.key;
+  const head = el("div", "h3t-ref-head");
+  head.appendChild(el("b", "", item.label || prettyName(item.key)));
+  const pairs = referenceCardsForItem(node, item);
+  group.appendChild(head);
+  const grid = el("div", "h3t-refs");
+  if (!pairs.length) {
+    grid.appendChild(el("div", "h3t-ref-empty",
+      referenceEmptyText(item, item.kind === "list" ? "No entries in this list" : "Nothing generated yet")));
+  }
+  const voiceContext = item.key === "character_list" ? characterVoiceContext(node) : null;
+  for (const pair of pairs) grid.appendChild(buildReferenceCard(node, item, pair, voiceContext));
+  group.appendChild(grid);
+  return group;
 }
 
-function closeBin(node) {
-  const state = node._h3t;
-  if (!state?.bin) return;
-  state.bin.dataset.open = "0";
-  state.binGrid.textContent = "";
-  state.binRef = null;
-  if (state.binKey) document.removeEventListener("keydown", state.binKey, true);
-  state.binKey = null;
+function renderReferenceTab(node, tab, host) {
+  if (!host) return;
+  host.textContent = "";
+  const notice = node._h3t?.referenceNotice;
+  if (notice && notice.tab === tab) host.appendChild(buildReferenceNotice(node, notice));
+  for (const item of referenceItemsForTab(node, tab)) {
+    host.appendChild(buildReferenceGroup(node, item));
+  }
 }
 
 function openLightbox(node, item) {
@@ -7478,7 +9712,9 @@ function closeLightbox(node) {
 function setPlayhead(node, seconds, write = true) {
   const state = node._h3t;
   if (!state?.project) return;
-  state.project.playhead = round3(clamp(Number(seconds) || 0, 0, state.project.duration || 0));
+  state.project.playhead = round3(clamp(
+    Number(seconds) || 0, 0, exportTimelineDuration(state.project, node),
+  ));
   updateHeader(node);
   updateMonitor(node);
   scheduleDraw(node);
@@ -7503,7 +9739,7 @@ function playbackTick(node, timestamp) {
   state.lastPlayTime = timestamp;
   const delta = Math.min(0.25, Math.max(0, (timestamp - last) / 1000));
   const next = (state.project.playhead || 0) + delta;
-  const total = state.project.duration || 0;
+  const total = exportTimelineDuration(state.project, node);
   if (next >= total) {
     state.project.playhead = total;
     stopPlayback(node, true);
@@ -7526,7 +9762,7 @@ function togglePlayback(node) {
     return;
   }
   resumeMonitorAudio(state);
-  if ((state.project.playhead || 0) >= (state.project.duration || 0)) {
+  if ((state.project.playhead || 0) >= exportTimelineDuration(state.project, node)) {
     state.project.playhead = 0;
   }
   state.playing = true;
@@ -7568,7 +9804,7 @@ function zoomBy(node, factor) {
 
 function fitZoom(node) {
   const state = node._h3t;
-  const duration = Math.max(0.5, Number(state.project?.duration) || 0.5);
+  const duration = Math.max(0.5, exportTimelineDuration(state.project, node));
   const usable = laneMetrics(node).usable;
   state.zoom = clamp(usable / duration, MIN_ZOOM, MAX_ZOOM);
   state.project.zoom = round3(state.zoom);
@@ -7713,7 +9949,8 @@ function projectHasWork(project) {
 function collectProjectSettings(node) {
   const settings = {};
   for (const item of node.widgets || []) {
-    if (!item || !item.name || HIDDEN_WIDGETS.has(item.name)) continue;
+    if (!item || !item.name) continue;
+    if (HIDDEN_WIDGETS.has(item.name) && !PROJECT_CARRIED_HIDDEN.has(item.name)) continue;
     // The Models tab is saved globally, not with the film.
     if (isModelSetting(item.name)) continue;
     if (item.serialize === false || item.type === "button") continue;
@@ -7731,12 +9968,18 @@ function collectProjectSettings(node) {
 function applyProjectSettings(node, settings) {
   if (!settings || typeof settings !== "object") return;
   for (const [name, value] of Object.entries(settings)) {
-    if (HIDDEN_WIDGETS.has(name)) continue;
+    if (HIDDEN_WIDGETS.has(name) && !PROJECT_CARRIED_HIDDEN.has(name)) continue;
     // A project file written before this rule still carries the Models tab;
     // those choices belong to the machine now and must not be overwritten.
     if (isModelSetting(name)) continue;
     const item = widget(node, name);
     if (item) item.value = value;
+  }
+  // A project saved before the dropdown has only the old boolean. Apply it to
+  // the new control once, so the next save records the mode it implies.
+  if (settings.audio_drive === true && !("audio_drive_mode" in settings)) {
+    const mode = widget(node, "audio_drive_mode");
+    if (mode) mode.value = "Same as script";
   }
   syncControls(node);
 }
@@ -7800,6 +10043,43 @@ async function loadModelSettings(node) {
     applyModelSettings(node, data.settings);
   } catch (error) {
     console.warn("[FilmAuteurStudio] could not read the Models settings:", error);
+  }
+}
+
+// The local encoder list is fixed, but Ollama models are installed and removed
+// outside ComfyUI. The Models tab asks the server as it opens, so an Ollama
+// model installed after startup appears without a page reload; the current
+// choice is kept even when its model was just removed.
+async function refreshTextModelChoices(node) {
+  try {
+    const response = await api.fetchApi("/film_auteur_studio/text_models");
+    if (!response?.ok) return;
+    const data = await readJson(response);
+    const models = Array.isArray(data.models) ? data.models.map(String) : [];
+    if (!models.length) return;
+    const item = widget(node, "text_clip");
+    if (!item) return;
+    const current = String(item.value ?? "");
+    const choices = models.includes(current) ? models : [...models, current];
+    item.options = item.options || {};
+    item.options.values = choices;
+    // Repaint the control this pane already holds, without rebuilding the
+    // pane (that would interrupt an edit in another field).
+    const state = node._h3t;
+    for (const row of state?.root?.querySelectorAll?.(".h3t-row") || []) {
+      if (row.dataset.widget !== "text_clip") continue;
+      const select = row.querySelector("select");
+      if (!select) continue;
+      select.textContent = "";
+      for (const choice of choices) {
+        const option = el("option", "", choice);
+        option.value = choice;
+        select.appendChild(option);
+      }
+      select.value = current;
+    }
+  } catch (error) {
+    console.warn("[FilmAuteurStudio] could not list the Ollama models:", error);
   }
 }
 
@@ -8253,7 +10533,6 @@ function adoptProject(node, payload, options = {}) {
   stopPlayback(node, false);
   // A plan armed for the project being replaced must not fire into this one.
   clearTimeout(state.planTimer);
-  closeBin(node);
   closeLightbox(node);
   state.loaded = true;
   state.fileError = "";
@@ -8278,9 +10557,6 @@ function adoptProject(node, payload, options = {}) {
   // The project file is authoritative: its settings come back before the plan
   // is rebuilt, so the timeline matches the folder that was opened.
   applyProjectSettings(node, payload.settings);
-  // The writer's recorded list decides the tab's unit; a project opened
-  // without one keeps whatever settings the folder carries.
-  applyWriterShotScope(node, state.project);
   state.assetNamesMigrated = true;
   // A loaded project whose timeline is empty is planned from the node's prompt
   // so the file opens with its shot lines. A project that was just created keeps
@@ -8324,7 +10600,6 @@ function resetProjectState(node) {
   if (!state) return;
   const fps = Number(widget(node, "fps")?.value ?? 24) || 24;
   stopPlayback(node, false);
-  closeBin(node);
   closeLightbox(node);
   clearTimeout(state.saveFileTimer);
   state.fileError = "";
@@ -8661,8 +10936,21 @@ function bindCanvasPointerEvents(node) {
 
   state.canvas.addEventListener("pointerdown", (event) => {
     event.stopPropagation();
+    if (event.button === 0) closeTransitionMenu(node);
     const { x, y } = canvasPointer(state.canvas, event);
     canvasPointerDown(node, x, y, event);
+  });
+
+  state.canvas.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const { x, y } = canvasPointer(state.canvas, event);
+    const cut = timelineCutAt(node, x, y);
+    if (!cut) {
+      closeTransitionMenu(node);
+      return;
+    }
+    openTransitionMenu(node, cut, event.clientX, event.clientY);
   });
 
   state.canvas.addEventListener("wheel", (event) => {
@@ -8733,6 +11021,116 @@ function bindCanvasPointerEvents(node) {
   });
 }
 
+
+// A small circled i beside every tab label opens instructions for that one tab.
+// The info button is a sibling of the label inside the pill, not nested inside
+// the label button, so clicking it never changes the view or settings tab.
+function timelineShortcutsAllowed(node, event) {
+  const state = node._h3t;
+  if (state?.help?.dataset.open === "1") return false;
+  const target = event?.target;
+  if (target?.closest?.(".h3t-tab-info,.h3t-help")) return false;
+  return true;
+}
+
+// One visual pill owns the label and its info control, whether the pill is a
+// settings tab or a top-level view. The label and the info button stay separate
+// controls so neither is nested inside the other; clicking the pill's padding
+// selects it, and the info button consumes its own click.
+function pillWrap(node, button, kind, select) {
+  const wrap = el("span", kind === "tab" ? "h3t-tab-wrap" : "h3t-view-wrap");
+  if (kind === "tab") {
+    wrap.dataset.tab = button.dataset.tab;
+    wrap.appendChild(button);
+  } else {
+    wrap.dataset.view = button.dataset.view;
+    button.parentNode?.insertBefore(wrap, button);
+    wrap.appendChild(button);
+  }
+  wrap.appendChild(tabInfoButton(node, button.dataset[kind], button.textContent));
+  wrap.addEventListener("click", (event) => {
+    if (event.target === button) return;
+    if (event.target?.closest?.(".h3t-tab-info")) return;
+    select();
+  });
+  button.addEventListener("click", select);
+  return wrap;
+}
+
+function tabInfoButton(node, id, label) {
+  const info = el("button", "h3t-tab-info", "i");
+  info.type = "button";
+  info.dataset.info = id;
+  info.title = `Instructions for ${label}`;
+  info.setAttribute("aria-label", `Instructions for ${label}`);
+  info.setAttribute("aria-haspopup", "dialog");
+  info.addEventListener("pointerdown", (event) => event.stopPropagation());
+  info.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openTabHelp(node, id);
+  });
+  return info;
+}
+
+function openTabHelp(node, id) {
+  const state = node._h3t;
+  if (!state?.help) return;
+  const help = TAB_HELP[id] || {
+    title: prettyName(id),
+    summary: "These instructions cover only the controls on this tab.",
+    points: ["Nothing else on other tabs is affected by these controls."],
+  };
+  state.helpTitle.textContent = help.title || prettyName(id);
+  state.helpBody.textContent = "";
+  state.helpBody.appendChild(el("p", "", help.summary || ""));
+  const list = el("ul", "");
+  for (const point of help.points || []) {
+    if (point) list.appendChild(el("li", "", point));
+  }
+  if (list.children.length) state.helpBody.appendChild(list);
+  const title = help.title || prettyName(id);
+  state.helpCard?.setAttribute("aria-label", `${title} instructions`);
+  state.help.dataset.open = "1";
+  state.help.setAttribute("aria-hidden", "false");
+  state.helpReturnFocus = document.activeElement;
+  state.helpClose?.focus();
+  if (state.helpKey) document.removeEventListener("keydown", state.helpKey, true);
+  state.helpKey = (event) => {
+    if (event.key === "Tab") {
+      const first = state.helpClose;
+      const last = state.helpDone;
+      if (!first || !last) return;
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || active !== last)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || active !== first)) {
+        event.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    closeTabHelp(node);
+  };
+  document.addEventListener("keydown", state.helpKey, true);
+}
+
+function closeTabHelp(node) {
+  const state = node._h3t;
+  if (!state?.help) return;
+  state.help.dataset.open = "0";
+  state.help.setAttribute("aria-hidden", "true");
+  if (state.helpKey) document.removeEventListener("keydown", state.helpKey, true);
+  state.helpKey = null;
+  state.helpBody.textContent = "";
+  const target = state.helpReturnFocus;
+  state.helpReturnFocus = null;
+  if (target && typeof target.focus === "function") target.focus();
+}
+
 function buildUI(node) {
   ensureStyle();
   const state = node._h3t = {
@@ -8761,11 +11159,6 @@ function buildUI(node) {
     dirWritable: true,
     dirBusy: false,
     references: null,
-    bin: null,
-    binTitle: null,
-    binGrid: null,
-    binRef: null,
-    binKey: null,
     audioOptions: [],
     busy: false,
     generateStatus: {},
@@ -8817,6 +11210,26 @@ function buildUI(node) {
     inspector: null,
     screenStack: null,
     screenTint: null,
+    screenEdgeBlur: null,
+    screenVignette: null,
+    screenGrain: null,
+    screenScanLines: null,
+    screenCaFilterRed: null,
+    screenCaFilterBlue: null,
+    effectPreview: "",
+    screenMorph: null,
+    morphImages: [],
+    morph: null,
+    morphCache: new Map(),
+    morphLoading: new Set(),
+    help: null,
+    helpCard: null,
+    helpTitle: null,
+    helpBody: null,
+    helpClose: null,
+    helpDone: null,
+    helpKey: null,
+    helpReturnFocus: null,
     shotEditor: null,
     shotExpanded: {},
   };
@@ -8842,24 +11255,30 @@ function buildUI(node) {
         </div>
       </div>
     </div>
-    <div class="h3t-views">
-      <button class="h3t-view" data-view="write" type="button" title="Write the screenplay and build the cast">Screenwriter</button>
-      <button class="h3t-view" data-view="references" type="button" title="Characters, props and locations">Cast &amp; Locations</button>
-      <button class="h3t-view" data-view="shots" type="button" title="Rendered shots">Shot List</button>
-      <button class="h3t-view" data-view="storyboards" type="button" title="Storyboard keyframes">Storyboards</button>
-      <button class="h3t-view" data-view="edit" type="button" title="Render, monitor and edit the timeline">Timeline</button>
-      <button class="h3t-view" data-view="settings" type="button" title="Models and every other setting">Settings</button>
-    </div>
+    <div class="h3t-views"></div>
     <div class="h3t-write-pane"></div>
     <div class="h3t-generate-view">
     <div class="h3t-monitor">
       <div class="h3t-stage">
       <div class="h3t-inspector" data-open="0"></div>
       <div class="h3t-screen">
-        <div class="h3t-screen-stack">
-          <video class="h3t-screen-video" muted playsinline preload="auto" data-slot="a"></video>
-          <video class="h3t-screen-video" muted playsinline preload="auto" data-slot="b"></video>
-          <div class="h3t-screen-tint"></div>
+        <div class="h3t-screen-adjust">
+          <div class="h3t-screen-stack">
+            <video class="h3t-screen-video" muted playsinline preload="auto" data-slot="a"></video>
+            <video class="h3t-screen-video" muted playsinline preload="auto" data-slot="b"></video>
+            <div class="h3t-screen-morph" data-open="0"></div>
+            <div class="h3t-screen-tint"></div>
+            <div class="h3t-screen-fx" data-fx="edge" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="vignette" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="grain" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="scan" data-on="0"></div>
+          </div>
+          <div class="h3t-screen-adj-fx">
+            <div class="h3t-screen-fx" data-fx="edge" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="vignette" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="grain" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="scan" data-on="0"></div>
+          </div>
         </div>
         <audio class="h3t-screen-audio" preload="auto"></audio>
         <div class="h3t-screen-empty">
@@ -8885,6 +11304,8 @@ function buildUI(node) {
           <button data-act="zoom-out" title="Zoom out">−</button>
           <button data-act="zoom-in" title="Zoom in">+</button>
           <button data-act="fullscreen" title="Fullscreen monitor">⛶</button>
+          <button class="h3t-cut-playhead" data-act="cut-playhead" type="button" title="Cut the clip under the playhead (S)" aria-label="Cut the clip under the playhead">✂</button>
+          <button class="h3t-find-cuts" data-act="find-cuts" type="button" title="Scan every rendered clip for hard cuts and split each at every one">Find cuts</button>
           <a class="h3t-export-link" data-role="export-link" target="_blank" rel="noopener" hidden>Download export</a>
           <button class="h3t-undo" data-act="undo" type="button" title="Undo the last timeline edit (Ctrl/Cmd+Z)">↶</button>
           <button class="h3t-redo" data-act="redo" type="button" title="Redo the last undone edit (Ctrl/Cmd+Shift+Z)">↷</button>
@@ -8899,21 +11320,29 @@ function buildUI(node) {
         <button data-act="track-video-remove" type="button" title="Remove the last video track and move its shots down">− V</button>
         <button data-act="track-audio-add" type="button" title="Add an audio track (A2, A3, …)">+ A</button>
         <button data-act="track-audio-remove" type="button" title="Remove the last audio track and move its audio down">− A</button>
-        <button data-act="adjustment-add" type="button" title="Add an adjustment layer over the selected clip; it grades every video track below it">+ ADJ</button>
+        <button data-act="adjustment-add" type="button" title="Add an adjustment layer over the selected clip; it applies its grade and effects to every video track below it">+ ADJ</button>
         <button data-act="adjustment-remove" type="button" title="Remove the selected adjustment layer, or the last one">− ADJ</button>
       </div>
-      <div class="h3t-warn" data-role="crossfade-warning" hidden>Crossfade applies to single-track exports only; extra tracks hard-cut.</div>
+      <div class="h3t-warn" data-role="transition-warning" hidden>Effect transitions apply to single-track exports only; extra tracks hard-cut.</div>
       <div class="h3t-foot">
         <span class="h3t-time">00:00.000</span>
         <span class="h3t-duration"></span>
         <span class="h3t-zoom"></span>
-        <span class="h3t-hint">Drag the playhead or ruler to scrub · click a shot to select it · drag a clip to slide it (the space stays and exports as black) · Alt-drag to reorder · drag an edge to trim or extend (later clips shift) · click empty space to close it · wheel to zoom</span>
+        <span class="h3t-hint">Right-click a cut to add a transition · drag the playhead or ruler to scrub · click a video clip to select it and seek · click an audio clip to select it · drag a clip to slide it (the space stays and exports as black) · Alt-drag to reorder · drag an edge to trim or extend (later clips shift) · click a gap to close it · click empty space to clear the selection · wheel to zoom</span>
       </div>
     </div>
     </div>
     <div class="h3t-settings">
       <div class="h3t-tabs"></div>
       <div class="h3t-panes"></div>
+    </div>
+    <div class="h3t-transition-menu" data-open="0" data-ready="0" role="menu" aria-label="Transition at this cut">
+      <div class="h3t-transition-title" data-role="transition-title">Add transition</div>
+      <button data-transition="cross dissolve" type="button" role="menuitem">Crossfade</button>
+      <button data-transition="dip to color" type="button" role="menuitem">Dip to color</button>
+      <button data-transition="morph cut" type="button" role="menuitem">Morph cut</button>
+      <button data-transition="remove" type="button" role="menuitem">Remove transition</button>
+      <button data-role="transition-continue" data-act="transition-close" type="button" role="menuitem">Close</button>
     </div>
     <div class="h3t-manager" data-open="0" data-locked="0">
       <div class="h3t-manager-card">
@@ -8978,20 +11407,46 @@ function buildUI(node) {
         </div>
       </div>
     </div>
-    <div class="h3t-bin" data-open="0">
-      <div class="h3t-bin-head">
-        <b class="h3t-bin-title"></b>
-        <button class="h3t-bin-close" data-act="bin-close" title="Close bin">Close</button>
-      </div>
-      <div class="h3t-bin-grid"></div>
-      <div class="h3t-bin-hint">Click a thumbnail to view it fullscreen · ↻ regenerates only that asset with a new seed · Esc or click outside to close</div>
-    </div>
     <div class="h3t-lightbox">
       <button class="h3t-lightbox-close" data-act="lightbox-close">Close</button>
       <img alt="" />
       <video controls playsinline></video>
       <figcaption></figcaption>
       <div class="h3t-lightbox-hint">Esc or the Close button returns to the timeline</div>
+    </div>
+    <svg class="h3t-screen-filters" aria-hidden="true" focusable="false">
+      <filter id="h3t-screen-ca" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+        <feColorMatrix in="SourceGraphic" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="h3t-ca-r"/>
+        <feOffset id="h3t-ca-red" in="h3t-ca-r" dx="0" dy="0" result="h3t-ca-r2"/>
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="h3t-ca-g"/>
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="h3t-ca-b"/>
+        <feOffset id="h3t-ca-blue" in="h3t-ca-b" dx="0" dy="0" result="h3t-ca-b2"/>
+        <feBlend in="h3t-ca-r2" in2="h3t-ca-g" mode="screen" result="h3t-ca-rg"/>
+        <feBlend in="h3t-ca-rg" in2="h3t-ca-b2" mode="screen"/>
+      </filter>
+      <filter id="h3t-screen-ca-adjust" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+        <feColorMatrix in="SourceGraphic" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="h3t-a-ca-r"/>
+        <feOffset id="h3t-adjust-ca-red" in="h3t-a-ca-r" dx="0" dy="0" result="h3t-a-ca-r2"/>
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="h3t-a-ca-g"/>
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="h3t-a-ca-b"/>
+        <feOffset id="h3t-adjust-ca-blue" in="h3t-a-ca-b" dx="0" dy="0" result="h3t-a-ca-b2"/>
+        <feBlend in="h3t-a-ca-r2" in2="h3t-a-ca-g" mode="screen" result="h3t-a-ca-rg"/>
+        <feBlend in="h3t-a-ca-rg" in2="h3t-a-ca-b2" mode="screen"/>
+      </filter>
+    </svg>
+    <div class="h3t-help" data-open="0" aria-hidden="true">
+      <div class="h3t-help-card" role="dialog" aria-modal="true" aria-label="Tab instructions">
+        <div class="h3t-help-head">
+          <span class="h3t-help-kicker">This tab</span>
+          <b class="h3t-help-title"></b>
+          <button class="h3t-help-close" data-act="help-close" type="button" aria-label="Close instructions">✕</button>
+        </div>
+        <div class="h3t-help-body"></div>
+        <div class="h3t-help-foot">
+          <span class="h3t-help-scope">These instructions cover only the controls on this tab.</span>
+          <button class="h3t-help-done" data-act="help-done" type="button">Got it</button>
+        </div>
+      </div>
     </div>
   `;
   state.root = root;
@@ -9033,7 +11488,21 @@ function buildUI(node) {
   });
   state.inspector = root.querySelector(".h3t-inspector");
   state.screenStack = root.querySelector(".h3t-screen-stack");
+  state.screenAdjustWeave = root.querySelector(".h3t-screen-adjust");
+  state.screenAdjustEdgeBlur = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="edge"]');
+  state.screenAdjustVignette = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="vignette"]');
+  state.screenAdjustGrain = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="grain"]');
+  state.screenAdjustScanLines = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="scan"]');
   state.screenTint = root.querySelector(".h3t-screen-tint");
+  state.screenEdgeBlur = root.querySelector('.h3t-screen-fx[data-fx="edge"]');
+  state.screenVignette = root.querySelector('.h3t-screen-fx[data-fx="vignette"]');
+  state.screenGrain = root.querySelector('.h3t-screen-fx[data-fx="grain"]');
+  state.screenScanLines = root.querySelector('.h3t-screen-fx[data-fx="scan"]');
+  state.screenCaFilterRed = root.querySelector("#h3t-ca-red");
+  state.screenCaFilterBlue = root.querySelector("#h3t-ca-blue");
+  state.screenCaAdjustRed = root.querySelector("#h3t-adjust-ca-red");
+  state.screenCaAdjustBlue = root.querySelector("#h3t-adjust-ca-blue");
+  state.screenMorph = root.querySelector(".h3t-screen-morph");
   state.screenEmpty = root.querySelector(".h3t-screen-empty");
   state.screenEmptyTitle = root.querySelector(".h3t-screen-title");
   state.screenEmptyText = root.querySelector(".h3t-screen-text");
@@ -9042,13 +11511,18 @@ function buildUI(node) {
   state.transportTotal = root.querySelector(".h3t-tc-total");
   state.transportShot = root.querySelector(".h3t-transport-shot");
   state.playButton = root.querySelector('[data-act="play"]');
-  state.bin = root.querySelector(".h3t-bin");
-  state.binTitle = state.bin?.querySelector(".h3t-bin-title");
-  state.binGrid = state.bin?.querySelector(".h3t-bin-grid");
+  state.cutButton = root.querySelector('[data-act="cut-playhead"]');
+  state.findCutsButton = root.querySelector('[data-act="find-cuts"]');
   state.lightbox = root.querySelector(".h3t-lightbox");
   state.lightboxImg = state.lightbox?.querySelector("img");
   state.lightboxVideo = state.lightbox?.querySelector("video");
   state.lightboxCaption = state.lightbox?.querySelector("figcaption");
+  state.help = root.querySelector(".h3t-help");
+  state.helpCard = state.help?.querySelector(".h3t-help-card");
+  state.helpTitle = state.help?.querySelector(".h3t-help-title");
+  state.helpBody = state.help?.querySelector(".h3t-help-body");
+  state.helpClose = state.help?.querySelector(".h3t-help-close");
+  state.helpDone = state.help?.querySelector('[data-act="help-done"]');
   state.dirDialog = root.querySelector(".h3t-dir-dialog");
   state.dirPath = root.querySelector(".h3t-dir-path");
   state.dirList = root.querySelector(".h3t-dir-list");
@@ -9068,16 +11542,36 @@ function buildUI(node) {
   state.storeInput = root.querySelector(".h3t-manager-store-path");
   state.confirmTitle = state.confirmDialog?.querySelector(".h3t-confirm-title");
   state.confirmBody = state.confirmDialog?.querySelector(".h3t-confirm-body");
+  state.transitionMenu = root.querySelector(".h3t-transition-menu");
+  state.transitionTitle = state.transitionMenu?.querySelector('[data-role="transition-title"]');
+  state.contextCut = null;
+  state.transitionMenu?.addEventListener("pointerdown", (event) => event.stopPropagation());
+  for (const button of state.transitionMenu?.querySelectorAll?.("[data-transition]") || []) {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      applyCutTransition(node, button.dataset.transition);
+    });
+  }
+  state.transitionMenu?.querySelector('[data-act="transition-close"]')
+    ?.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      closeTransitionMenu(node);
+    });
+  root.addEventListener("pointerdown", (event) => {
+    if (!event.target?.closest?.(".h3t-transition-menu")) closeTransitionMenu(node);
+  });
 
   for (const tab of TABS) {
     const button = el("button", "h3t-tab", tab.label);
     button.dataset.tab = tab.id;
-    button.addEventListener("click", () => {
+    const selectTab = () => {
       state.tab = tab.id;
       renderTabs(node);
       persistViewState(node);
-    });
-    state.tabBar.appendChild(button);
+    };
+    state.tabBar.appendChild(pillWrap(node, button, "tab", selectTab));
     state.tabButtons.push(button);
   }
 
@@ -9089,14 +11583,8 @@ function buildUI(node) {
 
   const domWidget = node.addDOMWidget(DOM_NAME, "film_auteur_studio", root, {
     hideOnZoom: false,
-    getMinHeight: () => 760,
   });
-  if (domWidget) {
-    domWidget.serialize = false;
-    domWidget.options = domWidget.options || {};
-    domWidget.options.getMinHeight = () => 760;
-  }
-
+  if (domWidget) domWidget.serialize = false;
   // Every declared setting is drawn in its tab; the native widget stays in the
   // node only as the serialized value behind the control.
   for (const widgetItem of node.widgets || []) {
@@ -9114,12 +11602,23 @@ function buildUI(node) {
     if (tab.id === "storyboards") state.paneStory = pane.querySelector('[data-role="refs"]');
   }
 
+  // The view bar is built from VIEWS, so adding a view or changing its order is
+  // one edit rather than one in the markup and one in the view state.
+  const viewsHost = root.querySelector(".h3t-views");
+  for (const view of VIEWS) {
+    const button = el("button", "h3t-view", view.label);
+    button.type = "button";
+    button.dataset.view = view.id;
+    button.title = view.title;
+    viewsHost.appendChild(button);
+  }
   state.viewButtons = [...root.querySelectorAll("[data-view]")];
   for (const button of state.viewButtons) {
-    button.addEventListener("click", () => {
+    const selectView = () => {
       setView(node, button.dataset.view);
       persistViewState(node);
-    });
+    };
+    pillWrap(node, button, "view", selectView);
   }
   state.writePane = root.querySelector(".h3t-write-pane");
   // The folds, the view and its tab come back from the project before the pane
@@ -9283,13 +11782,28 @@ function buildUI(node) {
   root.querySelector('[data-act="next"]').addEventListener("click", () => stepFrames(node, 1));
   state.playButton.addEventListener("click", () => togglePlayback(node));
   root.querySelector('[data-act="fullscreen"]').addEventListener("click", () => toggleMonitorFullscreen(node));
-  root.querySelector('[data-act="bin-close"]').addEventListener("click", () => closeBin(node));
-  state.bin?.addEventListener("click", (event) => {
-    if (event.target === state.bin) closeBin(node);
+  state.cutButton?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    splitShotAtPlayhead(node);
+  });
+  state.findCutsButton?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    findTimelineCuts(node);
   });
   root.querySelector('[data-act="lightbox-close"]').addEventListener("click", () => closeLightbox(node));
   state.lightbox?.addEventListener("click", (event) => {
     if (event.target === state.lightbox) closeLightbox(node);
+  });
+  root.querySelector('[data-act="help-close"]').addEventListener("click", () => closeTabHelp(node));
+  root.querySelector('[data-act="help-done"]').addEventListener("click", () => closeTabHelp(node));
+  state.help.addEventListener("pointerdown", (event) => {
+    if (event.target === state.help) closeTabHelp(node);
+  });
+  state.help?.addEventListener("pointerdown", (event) => event.stopPropagation());
+  state.help?.addEventListener("click", (event) => {
+    if (event.target === state.help) closeTabHelp(node);
   });
   state.screen?.addEventListener("dblclick", () => toggleMonitorFullscreen(node));
 
@@ -9300,16 +11814,17 @@ function buildUI(node) {
     state.observer.observe(root);
   }
 
-  const originalResize = node.onResize;
-  node.onResize = function onResize() {
-    const result = originalResize?.apply(this, arguments);
-    scheduleDraw(node);
-    return result;
-  };
-
   const originalConfigure = node.onConfigure;
   node.onConfigure = function onConfigure(info) {
     const result = originalConfigure?.apply(this, arguments);
+    // Restore the old Audio Drive boolean into the dropdown once, before the
+    // first paint, so an old workflow does not show Off while driving.
+    const legacyDrive = widget(node, "audio_drive");
+    const driveMode = widget(node, "audio_drive_mode");
+    if (legacyDrive && driveMode && Boolean(legacyDrive.value)
+        && audioDriveMode(driveMode.value) === "Off") {
+      driveMode.value = "Same as script";
+    }
     const loaded = readProject(node);
     if (loaded && Array.isArray(loaded.shots)) {
       state.project = loaded;
@@ -9324,6 +11839,8 @@ function buildUI(node) {
       // The view, its tab and the card folds come back with the project.
       restoreViewState(node, reconciled);
       resetHistory(node);
+      // A cut queued for the previous project cannot undo anything here.
+      state.pendingSplitUndo = null;
     } else {
       state.loaded = false;
       // Drop any write still in flight for the project this node had before.
@@ -9356,6 +11873,7 @@ function buildUI(node) {
     state.observer?.disconnect?.();
     if (state.keyHandler) window.removeEventListener("keydown", state.keyHandler);
     if (state.lightboxKey) document.removeEventListener("keydown", state.lightboxKey, true);
+    if (state.helpKey) document.removeEventListener("keydown", state.helpKey, true);
     const result = originalRemoved?.apply(this, arguments);
     return result;
   };
@@ -9364,6 +11882,7 @@ function buildUI(node) {
     const selectedNodes = app.canvas?.selected_nodes || {};
     const selected = Object.values(selectedNodes).includes(node) || app.canvas?.current_node === node;
     if (!selected || event.altKey) return;
+    if (!timelineShortcutsAllowed(node, event)) return;
     const target = event.target;
     if (target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName)) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
@@ -9387,6 +11906,9 @@ function buildUI(node) {
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
       stepFrames(node, 1);
+    } else if (event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      splitShotAtPlayhead(node);
     }
   };
   window.addEventListener("keydown", state.keyHandler);
@@ -9403,15 +11925,46 @@ function buildUI(node) {
 }
 
 // ---------------------------------------------------------------------------
-// Connection sockets: right-click → Collapse/Expand Connections.
+// Hook up.
 
-const COLLAPSED_MIN_HEIGHT = 760;
-
-function slotRowHeight() {
-  const configured = typeof LiteGraph !== "undefined" ? Number(LiteGraph.NODE_SLOT_HEIGHT) : 0;
-  return Number.isFinite(configured) && configured > 0 ? configured : 20;
+function hookPlanning(node) {
+  for (const name of ["prompt_text", "story_beats_text", "shot_lengths", "length_seconds", "fps", "shot_scope"]) {
+    const item = widget(node, name);
+    if (!item || item._h3tHooked) continue;
+    const original = item.callback;
+    item.callback = function onPlanInput() {
+      const result = original?.apply(this, arguments);
+      // Shot or scene is the unit one timeline row describes. Changing it
+      // changes the plan's shape, so the rows are rebuilt from the prompt
+      // instead of keeping the old unit's lengths.
+      schedulePlan(node, name === "shot_scope");
+      return result;
+    };
+    item._h3tHooked = true;
+  }
 }
 
+// A settings change belongs to the project, not just to the workflow: save it
+// in h3_project.json, which is what reopening the project reads back.
+function hookSettingWrites(node) {
+  for (const item of node.widgets || []) {
+    if (!item || !item.name || item._h3tSettingHooked) continue;
+    if (HIDDEN_WIDGETS.has(item.name) || item.serialize === false || item.type === "button") continue;
+    const original = item.callback;
+    item.callback = function onSettingChanged() {
+      const result = original?.apply(this, arguments);
+      // The Models tab saves globally; everything else belongs to the project.
+      if (isModelSetting(item.name)) scheduleModelSettingsSave(node);
+      else scheduleProjectFileSave(node);
+      return result;
+    };
+    item._h3tSettingHooked = true;
+  }
+}
+
+// Connection sockets: right-click → Collapse/Expand Connections. Hiding the
+// extra plugs is separate from node sizing: this only hides socket rows (widget
+// rows stay) and routes their wires to the first visible socket.
 function socketInputs(node) {
   return (node.inputs || []).filter((slot) => !slot.widget);
 }
@@ -9422,7 +11975,10 @@ function applyCollapseState(node) {
   const keepVisible = collapsed ? sockets[0] : null;
   (node.inputs || []).forEach((slot) => {
     // Widget inputs keep their rows: only real sockets collapse.
-    if (slot.widget) return;
+    if (slot.widget) {
+      slot.hidden = false;
+      return;
+    }
     slot.hidden = Boolean(collapsed && slot !== keepVisible);
   });
   (node.outputs || []).forEach((slot, index) => {
@@ -9430,65 +11986,49 @@ function applyCollapseState(node) {
   });
 }
 
-function resizeForCollapse(node, wasCollapsed) {
-  const collapsed = !!(node.properties && node.properties.collapse_connections);
-  if (!node.size || !node.setSize) return;
-  const hiddenRows = Math.max(0, socketInputs(node).length - 1);
-  const delta = hiddenRows * slotRowHeight();
-  const height = Number(node.size[1]) || COLLAPSED_MIN_HEIGHT;
-  if (!wasCollapsed && collapsed) {
-    node.properties.collapse_expanded_height = height;
-    node.setSize([node.size[0], Math.max(COLLAPSED_MIN_HEIGHT, height - delta)]);
-  } else if (wasCollapsed && !collapsed) {
-    const target = Number(node.properties.collapse_expanded_height) || height + delta;
-    node.setSize([node.size[0], Math.max(COLLAPSED_MIN_HEIGHT, target)]);
-  }
-}
-
 function toggleConnections(node) {
   node.properties = node.properties || {};
-  const wasCollapsed = Boolean(node.properties.collapse_connections);
-  node.properties.collapse_connections = !wasCollapsed;
+  node.properties.collapse_connections = !node.properties.collapse_connections;
   applyCollapseState(node);
-  resizeForCollapse(node, wasCollapsed);
   app.graph?.setDirtyCanvas?.(true, true);
 }
 
 function installCollapse(node) {
+  if (!node || node.__h3tCollapseInstalled) return;
+  node.__h3tCollapseInstalled = true;
   node.properties = node.properties || {};
 
   const originalMenu = node.getExtraMenuOptions;
   node.getExtraMenuOptions = function (canvas, options) {
-    originalMenu?.apply(this, arguments);
-    if (!options) return;
+    const extra = originalMenu?.apply(this, arguments);
+    if (!options) return extra;
+    const owner = this && this.properties ? this : node;
     const existing = options.find(
       (option) => option && typeof option.content === "string" && /connections/i.test(option.content)
     );
     if (existing) {
-      if (!existing.__h3tResizeWrapped && typeof existing.callback === "function") {
+      if (!existing.__h3tCollapseWrapped && typeof existing.callback === "function") {
         const originalCallback = existing.callback;
         existing.callback = function (...args) {
-          const before = Boolean(this.properties?.collapse_connections);
-          const result = originalCallback.apply(this, args);
-          const after = Boolean(this.properties?.collapse_connections);
-          if (before !== after) {
-            applyCollapseState(this);
-            resizeForCollapse(this, before);
+          const target = this && this.properties ? this : owner;
+          const before = Boolean(target.properties?.collapse_connections);
+          const result = originalCallback.apply(target, args);
+          if (Boolean(target.properties?.collapse_connections) !== before) {
+            applyCollapseState(target);
             app.graph?.setDirtyCanvas?.(true, true);
           }
           return result;
         };
-        existing.__h3tResizeWrapped = true;
+        existing.__h3tCollapseWrapped = true;
       }
-      return;
+      return extra;
     }
     options.push(null);
     options.push({
-      content: this.properties?.collapse_connections
-        ? "🟢 Expand Connections"
-        : "▶ Collapse Connections",
-      callback: () => toggleConnections(this),
+      content: owner.properties?.collapse_connections ? "🟢 Expand Connections" : "▶ Collapse Connections",
+      callback: () => toggleConnections(owner),
     });
+    return extra;
   };
 
   for (const method of ["getInputPos", "getOutputPos"]) {
@@ -9524,59 +12064,10 @@ function installCollapse(node) {
   applyCollapseState(node);
 }
 
-// ---------------------------------------------------------------------------
-// Hook up.
-
-function hookPlanning(node) {
-  for (const name of ["prompt_text", "story_beats_text", "shot_lengths", "length_seconds", "fps", "shot_scope"]) {
-    const item = widget(node, name);
-    if (!item || item._h3tHooked) continue;
-    const original = item.callback;
-    item.callback = function onPlanInput() {
-      const result = original?.apply(this, arguments);
-      // Shot or scene is the unit one timeline row describes. Changing it
-      // changes the plan's shape, so the rows are rebuilt from the prompt
-      // instead of keeping the old unit's lengths.
-      schedulePlan(node, name === "shot_scope");
-      return result;
-    };
-    item._h3tHooked = true;
-  }
-}
-
-// A settings change belongs to the project, not just to the workflow: save it
-// in h3_project.json, which is what reopening the project reads back.
-function hookSettingWrites(node) {
-  for (const item of node.widgets || []) {
-    if (!item || !item.name || item._h3tSettingHooked) continue;
-    if (HIDDEN_WIDGETS.has(item.name) || item.serialize === false || item.type === "button") continue;
-    const original = item.callback;
-    item.callback = function onSettingChanged() {
-      const result = original?.apply(this, arguments);
-      // A change to the unit is an explicit override of the writer's record:
-      // store it there, so planning and rendering read the same value the tab
-      // shows instead of silently ignoring the edit.
-      if (item.name === "shot_scope") {
-        const state = node._h3t;
-        const scope = String(item.value || "").trim().toLowerCase();
-        if (state?.project?.write && (scope === "shot" || scope === "scene")) {
-          state.project.write.shot_scope = scope;
-        }
-      }
-      // The Models tab saves globally; everything else belongs to the project.
-      if (isModelSetting(item.name)) scheduleModelSettingsSave(node);
-      else scheduleProjectFileSave(node);
-      return result;
-    };
-    item._h3tSettingHooked = true;
-  }
-}
-
 app.registerExtension({
   name: "Comfy.FilmAuteurStudio",
   nodeCreated(node) {
     if (!isTimelineNode(node)) return;
-    if (!node.size || node.size[0] < 400) node.setSize?.([1240, 980]);
     buildUI(node);
     hookPlanning(node);
     hookSettingWrites(node);
@@ -9660,7 +12151,12 @@ api.addEventListener("film_auteur_studio.export", (event) => {
 // for its side effects and ignores the exports.
 export {
   adjustShotEdge,
+  buildGenerateBar,
+  buildPane,
+  buildShotPromptsButton,
+  CONTROL_LABELS,
   adoptProject,
+  applyCollapseState,
   applyModelSettings,
   applyProjectSettings,
   applyPublishedProjectState,
@@ -9683,29 +12179,66 @@ export {
   beginEdgeDrag,
   bindCanvasPointerEvents,
   bindProjectFileStateEvents,
+  CSS,
+  timelineShortcutsAllowed,
   createProjectFromForm,
-  closeBin,
   closeGapInShots,
   deleteShot,
   laneGapClick,
   buildControl,
-  buildPane,
+  buildAudioDriveInline,
+  buildScriptSourceControl,
   buildWritePane,
+  audioDriveMode,
   buildReferenceNotice,
+  buildReferenceGroup,
+  pillWrap,
+  tabInfoButton,
   closeLightbox,
   collectModelSettings,
   collectProjectSettings,
-  crossfadeCuts,
+  touchingCuts,
+  timelineCutAt,
+  projectTransitions,
+  transitionForCut,
+  applyMonitorTransition,
+  applyMonitorFx,
+  scanLineLanes,
+  monitorEffectAt,
+  monitorMorphFrameIndex,
+  monitorMorphHandles,
+  monitorTransitionHeadSeconds,
+  monitorTransitionWindow,
+  exportTimelineShots,
+  timelineLayout,
+  shortenedTimelineShots,
+  exportTimelineDuration,
+  exportTimelineCutTime,
+  tintWash,
+  monitorMorphKey,
+  monitorMorphNotice,
+  monitorMorphPayload,
+  normalizeTransitionMode,
+  needsTransitionWarning,
+  openTransitionMenu,
+  applyCutTransition,
+  transitionsAfterCut,
+  closeTransitionMenu,
   deleteProject,
   drawAudioLane,
   drawTimeline,
+  fitZoom,
   gapsForShots,
   hookSettingWrites,
+  installCollapse,
   isModelSetting,
   LANE_TOP,
   layOutTracks,
   MAX_TRACKS,
-  needsCrossfadeWarning,
+  splitShotAtPlayhead,
+  shotAtPlayhead,
+  findTimelineCuts,
+  findSelectedShotCuts,
   PAD,
   planShots,
   collapseScenePlan,
@@ -9721,8 +12254,8 @@ export {
   collapseLoadedScenePlan,
   mergeProject,
   mergePublishedAssets,
+  pruneShotLatents,
   moveShotTo,
-  openBin,
   redoTimeline,
   resetHistory,
   shotAudioTrack,
@@ -9736,17 +12269,27 @@ export {
   shotSetupAndDescription,
   shotTypeDescription,
   shotSourceTime,
+  monitorSourceTime,
+  updateMonitor,
   splitShotCamera,
   varyShotCameras,
   CAMERA_ANGLE_TABLE,
   shotVideoTrack,
   shotsOnVideoTrack,
   timelineCanvasHeight,
+  toggleConnections,
   undoTimeline,
   videoLaneAtY,
   videoLaneTop,
   videoTrackCount,
   openLightbox,
+  referenceUploadButton,
+  referenceUploadTarget,
+  uploadReferenceImage,
+  uploadSourceFile,
+  uploadVoiceReference,
+  VOICE_BROWSE,
+  VIEWS,
   reorderShots,
   hasWrittenRecord,
   projectReferenceItems,
@@ -9768,12 +12311,15 @@ export {
   shotAtTime,
   shotEdgeNote,
   shotColorFx,
+  shotEffects,
+  hasShotEffects,
   shotFinishPassState,
   renderInspector,
   shotOpacity,
   shotVolume,
   projectAdjustments,
   adjustmentAt,
+  editableAdjustment,
   normalizeAdjustment,
   updateHeader,
   widgetTab,

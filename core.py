@@ -163,6 +163,11 @@ def explicit_transition_mode(text: str) -> str | None:
         return "crossfade"
     if _CUT_CUE.search(text):
         return "cut"
+    lowered = str(text or "").strip().lower()
+    if lowered == "cut":
+        return "cut"
+    if "cross dissolve" in lowered or "cross-dissolve" in lowered:
+        return "crossfade"
     return None
 
 
@@ -176,6 +181,46 @@ def transition_for_overlap(beats: list[dict], start_frame: int, end_frame: int) 
         if mode is not None and start_frame <= frame < end_frame:
             return {"mode": mode, "frame": frame}
     return None
+
+
+def window_join_mode(transition_mode, prompt_transition, cut_tokens,
+                     start_token, beats, start_frame, overlap_end_frame,
+                     enforce_cuts=False):
+    """How one H3 sliding window joins the window before it.
+
+    A scene cut is timeline data and always owns its window boundary. The
+    user's transition mode then wins over ``enforce_cuts``: continue and prompt
+    are explicit shot-join choices, so a screenplay beat cannot turn them into
+    a hard cut. Auto follows the beats when enforce_cuts is on and otherwise
+    follows the first explicitly cued transition in the overlap.
+    """
+    if cut_tokens and start_token in cut_tokens:
+        return "cut", start_frame
+    mode = str(transition_mode or "auto").strip().lower()
+    if mode == "cut":
+        return "cut", start_frame
+    if mode == "prompt":
+        return (prompt_transition, start_frame) if prompt_transition else (
+            "continue", None,
+        )
+    if mode == "continue":
+        return "continue", None
+    if mode == "crossfade":
+        return "crossfade", None
+    if enforce_cuts and beats:
+        cut = next((beat for beat in beats
+                    if start_frame <= int(round(beat["start"] * FPS))
+                    < overlap_end_frame), None)
+        if cut is None:
+            cut = next((beat for beat in beats
+                        if start_frame <= int(round(beat["start"] * FPS))
+                        <= overlap_end_frame), None)
+        if cut is not None:
+            return "cut", int(round(cut["start"] * FPS))
+    cue = transition_for_overlap(beats, start_frame, overlap_end_frame) if beats else None
+    if cue is not None:
+        return cue["mode"], cue["frame"]
+    return "continue", None
 
 
 def transition_offset_tokens(window_start: int, overlap_tokens: int, transition_frame: int) -> int:
@@ -202,6 +247,47 @@ def video_frames_for_latents(latent_frames: int) -> int:
     if latent_frames < 0:
         raise ValueError("latent_frames must be non-negative")
     return sum(FRAME_PER_TOKEN[i % len(FRAME_PER_TOKEN)] for i in range(latent_frames))
+
+
+def latent_step_for_frame(total: int, frame: int) -> int:
+    """The H3 latent step that holds a pixel frame.
+
+    H3 packs the first two steps with five frames before every five steps
+    covers another seventeen. A render length is a grid length, so a window
+    edge is a step edge. This is the one mapping both the studio's shot
+    latent window and the upscale engine's latent decode use.
+    """
+    total = max(1, int(total))
+    frame = max(0, int(frame))
+    first_steps = 2
+    frames_per_group = sum(FRAME_PER_TOKEN)
+    latents_per_group = len(FRAME_PER_TOKEN)
+    first_frames = sum(FRAME_PER_TOKEN[:first_steps])
+    step = (
+        first_steps + latents_per_group
+        * ((frame - first_frames) // frames_per_group)
+        if frame >= first_frames else 0
+    )
+    step = max(0, min(step, total - 1))
+    while step + 1 < total and video_frames_for_latents(step + 1) <= frame:
+        step += 1
+    while step > 0 and video_frames_for_latents(step) > frame:
+        step -= 1
+    return step
+
+
+def latent_step_range_for_frames(total: int, first: int, last: int) -> tuple[int, int]:
+    """The H3 step range [step_from, step_to) that a pixel-frame window needs.
+
+    The decode has to include the step that holds the last frame plus one as
+    its right edge, so every boundary is a step edge.
+    """
+    total = max(1, int(total))
+    first = max(0, int(first))
+    last = max(first, int(last))
+    step_from = latent_step_for_frame(total, first)
+    step_to = min(total, latent_step_for_frame(total, max(first, last - 1)) + 1)
+    return step_from, step_to
 
 
 def select_beats_for_latent_window(beats: list[dict], start: int, end: int) -> str:

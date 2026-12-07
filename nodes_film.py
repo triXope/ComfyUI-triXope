@@ -53,11 +53,13 @@ from .core import (
     h3_reference_rows,
     h3_reference_sizes,
     h3_video_latents_for_frames,
+    latent_step_range_for_frames,
     parse_timestamp,
     parse_timestamped_beats,
     plan_cut_windows,
     plan_windows,
     transition_for_overlap,
+    window_join_mode,
     transition_offset_tokens,
     remap_keyframes_for_window,
     requested_frames_to_latents,
@@ -930,8 +932,10 @@ class H3SlidingSampler:
         model = _apply_h3_sigma_shift(model)
 
         beats = parse_timestamped_beats(story_beats) if story_beats.strip() else None
-        if transition_mode not in {"auto", "continue", "crossfade"}:
-            raise ValueError("transition_mode must be auto, continue, or crossfade")
+        if transition_mode not in {"auto", "continue", "cut", "prompt", "crossfade"}:
+            raise ValueError(
+                "transition_mode must be auto, continue, cut, prompt, or crossfade"
+            )
         prompt_transition = explicit_transition_mode(transition_prompt)
         if beats is not None and clip is None:
             raise ValueError("Connect the MiniMax H3 CLIP input to encode timestamped story beats")
@@ -1072,25 +1076,14 @@ class H3SlidingSampler:
                 overlap_tokens = windows[index - 1][1] - start
                 start_frame = video_frames_for_latents(start)
                 overlap_end_frame = video_frames_for_latents(windows[index - 1][1])
-                if cut_tokens and start in cut_tokens:
-                    # A scene cut owns its window start: no context crosses it,
-                    # and its frames replace everything from the cut onward, so
-                    # the old take cannot bleed through the boundary.
-                    join_mode, transition = "cut", start_frame
-                elif enforce_cuts and beats:
-                    cut = next((beat for beat in beats if start_frame <= int(round(beat["start"] * FPS)) < overlap_end_frame), None)
-                    if cut is None:
-                        cut = next((beat for beat in beats if start_frame <= int(round(beat["start"] * FPS)) <= overlap_end_frame), None)
-                    if cut is not None:
-                        join_mode, transition = "cut", int(round(cut["start"] * FPS))
-                if join_mode == "continue" and transition_mode == "crossfade":
-                    join_mode = "crossfade"
-                elif join_mode == "continue" and transition_mode == "auto":
-                    cue = transition_for_overlap(beats, start_frame, overlap_end_frame) if beats else None
-                    if cue is not None:
-                        join_mode, transition = cue["mode"], cue["frame"]
-                    elif prompt_transition is not None:
-                        join_mode, transition = prompt_transition, start_frame
+                # A scene cut owns its window start: no context crosses it.
+                # Otherwise the explicit H3 mode wins over enforce_cuts, so
+                # continue and prompt are not silently turned into hard cuts by
+                # a screenplay beat. Auto still follows the beats.
+                join_mode, transition = window_join_mode(
+                    transition_mode, prompt_transition, cut_tokens, start,
+                    beats, start_frame, overlap_end_frame, enforce_cuts,
+                )
 
             if sliding_windows:
                 start_frame = video_frames_for_latents(start)
@@ -9626,6 +9619,109 @@ def _model_samples_audio(model):
     return isinstance(sampling, comfy.model_sampling.ModelSamplingAV)
 
 
+def _conditioning_for_upscale_tile(conditioning, tile=None, latent_hw=None):
+    """Keep identity guides and crop keyframes to one spatial upscale tile.
+
+    Reference images steer identity independently of where the output tile
+    sits, so they stay whole. A keyframe is anchored to a frame position and
+    its latent is laid out on the full canvas, so its spatial rows are cropped
+    to the same fraction the tile covers. Without this crop the guide rows and
+    the tile update disagree; dropping every visual guide fixed that mismatch
+    by removing the identity the finishing pass is meant to preserve.
+    """
+    if not conditioning or tile is None:
+        return conditioning
+    try:
+        y1, y2, x1, x2, target_h, target_w = (int(value) for value in tile)
+    except (TypeError, ValueError):
+        return conditioning
+    if target_h <= 0 or target_w <= 0:
+        return conditioning
+    target_latent = None
+    if latent_hw is not None:
+        try:
+            target_latent = (int(latent_hw[0]), int(latent_hw[1]))
+        except (TypeError, ValueError, IndexError):
+            target_latent = None
+        if target_latent and (target_latent[0] < 1 or target_latent[1] < 1):
+            target_latent = None
+    filtered = []
+    for entry in conditioning:
+        if not (isinstance(entry, (list, tuple)) and len(entry) > 1
+                and isinstance(entry[1], dict)):
+            filtered.append(entry)
+            continue
+        metadata = entry[1]
+        keyframes = metadata.get("minimax_keyframes") or []
+        if not keyframes:
+            filtered.append(entry)
+            continue
+        remapped = []
+        changed = False
+        for guide in keyframes:
+            if not isinstance(guide, dict) or guide.get("latent") is None:
+                remapped.append(guide)
+                continue
+            latent = guide["latent"]
+            shape = getattr(latent, "shape", None)
+            if shape is None or len(shape) != 5:
+                remapped.append(guide)
+                continue
+            height, width = int(shape[-2]), int(shape[-1])
+            if height < 1 or width < 1:
+                remapped.append(guide)
+                continue
+            top = max(0, min(height, int(round(y1 * height / float(target_h)))))
+            bottom = max(top, min(height, int(round(y2 * height / float(target_h)))))
+            left = max(0, min(width, int(round(x1 * width / float(target_w)))))
+            right = max(left, min(width, int(round(x2 * width / float(target_w)))))
+            if bottom <= top or right <= left:
+                changed = True
+                continue
+            full = top == 0 and left == 0 and bottom == height and right == width
+            cropped = latent if full else latent[:, :, :, top:bottom, left:right]
+            guide_changed = not full
+            # The finishing target can differ from the base render's
+            # megapixel target. H3 packs guide rows against the tile's own
+            # latent shape, so a surviving keyframe is fitted to it.
+            if target_latent is not None:
+                shape_now = getattr(cropped, "shape", None)
+                if (shape_now is not None and len(shape_now) == 5
+                        and (int(shape_now[-2]), int(shape_now[-1])) != target_latent):
+                    try:
+                        import torch
+                        cropped = torch.nn.functional.interpolate(
+                            cropped,
+                            size=(int(shape_now[2]), target_latent[0],
+                                  target_latent[1]),
+                            mode="trilinear",
+                            align_corners=False,
+                        )
+                        guide_changed = True
+                    except Exception:
+                        changed = True
+                        continue
+            if not guide_changed:
+                remapped.append(guide)
+                continue
+            try:
+                cropped = cropped.contiguous()
+            except Exception:
+                pass
+            changed = True
+            copied = dict(guide)
+            copied["latent"] = cropped
+            remapped.append(copied)
+        if not changed:
+            filtered.append(entry)
+        else:
+            copied = list(entry)
+            copied[1] = metadata.copy()
+            copied[1]["minimax_keyframes"] = remapped
+            filtered.append(copied)
+    return filtered
+
+
 class H3UpscaleEngine:
     """H3 upscale / face-detail / DLSS / Color FX pass for Film Auteur Studio.
 
@@ -10030,7 +10126,8 @@ class H3UpscaleEngine:
         return decoded.to(device=image.device, dtype=torch.float32)
 
     def _diffuse_sequence(self, vae, model, positive, negative, images, steps, cfg, sampler_name, scheduler,
-                          denoise, seed, noise_offset=0.0, pin_frames=0):
+                          denoise, seed, noise_offset=0.0, pin_frames=0,
+                          conditioning_tile=None):
         """Diffuse an IMAGE batch as one temporal sequence; images are [T,H,W,C]."""
         seed = int(seed) & 0xffffffffffffffff
         frame_count = images.shape[0]
@@ -10061,6 +10158,13 @@ class H3UpscaleEngine:
 
         # Keep the latent's native [B,C,T,H,W] ordering for the H3 sampler.
         latent_samples = latent_samples.contiguous()
+        tile_latent_hw = None
+        if conditioning_tile is not None:
+            # Capture this before wrapping for sampling: the wrapper has no
+            # [B,C,T,H,W] shape of its own.
+            tile_latent_hw = (
+                int(latent_samples.shape[3]), int(latent_samples.shape[4]),
+            )
 
         # VAE wrappers may encode a spatial batch as B>1; this path deliberately
         # represents one ordered sequence, not independent videos.
@@ -10109,54 +10213,12 @@ class H3UpscaleEngine:
 
         noise = comfy.sample.prepare_noise(latent_samples, seed)
 
-        # Spatial H3 keyframe/reference latents are packed against the full
-        # conditioning layout, but this path samples only a cropped tile. Their
-        # rows can therefore disagree with the tile's update mask. The input
-        # tile sequence itself supplies the visual source; omit external visual
-        # guide latents for this tiled call while retaining audio-only refs.
-        def conditioning_for_tile(conditioning):
-            if conditioning is None:
-                return None
-            filtered = []
-            removed_visual_guides = 0
-            for entry in conditioning:
-                if len(entry) > 1 and isinstance(entry[1], dict):
-                    metadata = entry[1]
-                    keyframes = metadata.get("minimax_keyframes") or []
-                    refs = metadata.get("minimax_refs") or []
-                    visual_refs = [ref for ref in refs if ref.get("latent") is not None]
-                    audio_only_refs = []
-                    for ref in refs:
-                        if ref.get("latent") is None:
-                            audio_only_refs.append(ref)
-                        elif ref.get("audio_latent") is not None:
-                            audio_only_refs.append({
-                                "kind": "audio",
-                                "ref_audio_t": ref.get("ref_audio_t", ref["audio_latent"].shape[-1]),
-                                "audio_latent": ref["audio_latent"],
-                            })
-                    if keyframes or visual_refs:
-                        entry = list(entry)
-                        metadata = metadata.copy()
-                        metadata.pop("minimax_keyframes", None)
-                        if refs:
-                            if audio_only_refs:
-                                metadata["minimax_refs"] = audio_only_refs
-                            else:
-                                metadata.pop("minimax_refs", None)
-                        entry[1] = metadata
-                        removed_visual_guides += len(keyframes) + len(visual_refs)
-                filtered.append(entry)
-            if removed_visual_guides:
-                logger.warning(
-                    "[H3 Upscale] Ignoring %d spatial keyframe/reference guide(s) "
-                    "during tiled video diffusion; the input tile supplies the visual source",
-                    removed_visual_guides,
-                )
-            return filtered
-
-        sequence_positive = conditioning_for_tile(positive)
-        sequence_negative = conditioning_for_tile(negative)
+        sequence_positive = _conditioning_for_upscale_tile(
+            positive, conditioning_tile, tile_latent_hw,
+        )
+        sequence_negative = _conditioning_for_upscale_tile(
+            negative, conditioning_tile, tile_latent_hw,
+        )
 
         def run_sample(mask):
             extra = {} if mask is None else {"noise_mask": mask}
@@ -10257,6 +10319,7 @@ class H3UpscaleEngine:
                     vae, model, positive, negative, tile_sequence, steps, cfg,
                     sampler_name, scheduler, denoise, seed + tile_index,
                     noise_offset=latent_noise_offset, pin_frames=pin_frames,
+                    conditioning_tile=(y1, y2, x1, x2, target_h, target_w),
                 )
                 tile_index += 1
                 if decoded_sequence.shape[1:3] != (curr_h, curr_w):
@@ -10499,20 +10562,6 @@ class H3UpscaleEngine:
                 f"received {tuple(samples.shape)}")
         return samples
 
-    @staticmethod
-    def _latent_step_at(total, frame):
-        """The latent step that holds a pixel frame: 2 steps cover the first 5 frames, then 5
-        steps cover every 17. Render lengths are grid lengths, so a window edge is a step edge."""
-        total = max(1, int(total))
-        frame = max(0, int(frame))
-        step = 2 + 5 * ((frame - 5) // 17) if frame >= 5 else 0
-        step = max(0, min(step, total - 1))
-        while step + 1 < total and video_frames_for_latents(step + 1) <= frame:
-            step += 1
-        while step > 0 and video_frames_for_latents(step) > frame:
-            step -= 1
-        return step
-
     def _decode_latent_window(self, vae, samples, first, last):
         """Pixel frames [first, last) of a video latent, decoded from the steps that hold them.
 
@@ -10526,8 +10575,7 @@ class H3UpscaleEngine:
                 "pixel segments from a latent needs the vae input to decode each window")
         total = int(samples.shape[2])
         first, last = int(first), int(last)
-        step_from = self._latent_step_at(total, first)
-        step_to = min(total, self._latent_step_at(total, max(first, last - 1)) + 1)
+        step_from, step_to = latent_step_range_for_frames(total, first, last)
         decoded = vae.decode(samples[:, :, step_from:step_to])
         if isinstance(decoded, dict):
             decoded = decoded["samples"]

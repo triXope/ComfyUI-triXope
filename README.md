@@ -47,11 +47,13 @@ bottom of that file.
 2. Open **Screenwriter** in the node, paste or write a script, pick genre, structure, flow, style
    and length, then press **Write/Process Screenplay**. Leaving the script empty lets the AI write
    an original one.
-3. Open **Cast & Locations** and press **Generate references**: every character, prop and location gets
-   its own image, with a ↻ on each thumbnail to re-roll one.
-4. Open **Storyboards** and build the keyframe for each shot.
-5. Check the **Shot List** — durations, camera phrases and per-shot seeds are editable, and
-   **More** shows the exact H3 prompt the shot will be fed.
+3. Open **Assets** and press **Generate References**: every character, prop and location gets
+   its own image, with a ↻ on each thumbnail to re-roll one. A 📁 on any card or placeholder loads an
+   image you already have instead.
+4. Open **Storyboards** and press **Generate Storyboards** to draw the missing keyframe for each shot.
+5. Check the **Shot List** — **✎** edits each shot's description (camera phrase included), its story
+   beats and where everyone and everything stands at its first and last frame, and **More** shows the
+   exact H3 prompt the shot will be fed.
 6. Queue the node. Every shot that is not finished yet is rendered; finished shots are kept, so a
    stopped run resumes where it left off.
 7. Open **Timeline** to arrange, trim and score the cut, then **Export** to write the MP4.
@@ -83,16 +85,33 @@ keeps its plan, its settings and everything it generated.
 
 #### Film Auteur Studio
 
-Six views in the node head, and every one of them remembers its state in the project:
+Seven views in the node head, and every one of them remembers its state in the project.
+Each view name has a circled **i** on its right that opens that tab's own instructions;
+click outside, press Escape, or choose **Got it** to close them:
 
 - **Screenwriter** — write, load or transcribe a script, set genre, structure, flow and period,
   premise, cast, style and trigger words, and watch the formatted preview as you type.
   **Write/Process Screenplay** produces the screenplay, the shot list, the story beats, the shot
-  lengths and the character, prop and location lists, and locks them into the project.
-- **Cast & Locations** — character, prop and location bins. **Generate references** builds the whole set;
-  each thumbnail has a ↻ that re-rolls just that image with a new seed. If there is nothing to
+  lengths and the character, prop and location lists, and locks them into the project. 📁 beside
+  Script Override loads a screenplay text file when the source is text, or an audio file when it is
+  audio; the server copies the chosen file into the project's `sources/` folder without touching the
+  original, overwriting an earlier copy of the same name. Text fills the override, while audio is
+  transcribed into a screenplay. Writing
+  again replaces the film: the previous screenplay's timeline, edited shots, rendered clips,
+  references, storyboards and voices are cleared from the project folder (exports are kept),
+  and the new screenplay plans the film from scratch.
+- **Assets** — one card per character, prop and location, with a named placeholder for each asset
+  that has not been generated yet. **Generate References** builds the whole set; each thumbnail has a ↻
+  that re-rolls just that image with a new seed. A 📁 on any thumbnail or placeholder loads a stored
+  image for that asset: the server copies it into the project folder, and that card keeps the copy until
+  its ↻ or **Reset** replaces or removes it, so generating the rest of the set leaves it alone. On a place
+  used at more than one time of day, the untimed placeholder fills a plate for each hour; a plate that
+  shows an hour replaces only that hour. If there is nothing to
   build yet (no lists, or no shot list for storyboards), the tab says so and offers a button that
-  runs the writing pass. **Reset** beside it asks first, then deletes every generated file of
+  runs the writing pass. The **Audio Drive** dropdown can stay **Off**, follow the audio loaded for
+  Script Override (**Same as script**, falling back to off when none is loaded), or copy an audio
+  file into the project folder and drive the whole film with it (**Load from file**). **Reset**
+  beside it asks first, then deletes every generated file of
   that set — including images earlier runs left behind — from the project folder and ComfyUI's
   output, so the next Generate renders a fresh batch.
 - **Shot List** — one row per shot: the location line, then a description opening with the shot
@@ -109,30 +128,54 @@ Six views in the node head, and every one of them remembers its state in the pro
   returns to the one-line row. The edit opens on the description the row shows, shot type included; the
   saved description is what that shot's storyboard and clip both render from, so the two always
   agree, and an edited row is marked **edited**. The beats field edits only that shot's `[Shot N]`
-  block in the film's beat sheet, so the other shots' beats never move. The first-frame arrangement stages the storyboard,
+  block in the film's beat sheet, so the other shots' beats never move. The row's **✕** removes that
+  shot from the Shot List and Timeline after asking, and Re-plan returns it as a placeholder; when the
+  film has more than one video or audio track, the row's pickers choose where its clip and sound sit.
+  The first-frame arrangement stages the storyboard,
   while the last-frame arrangement places the next shot's storyboard across the cut and is the
   arrangement the clip itself animates to.
-- **Storyboards** — the same bin for each shot's keyframe, with the same ↻. Every keyframe is
+- **Storyboards** — one card per shot in Shot List order, with a named placeholder until its keyframe exists and
+  the same ↻. A 📁 on a card or placeholder loads a stored image as that shot's keyframe; the copy lives in
+  the project folder until its ↻ or **Reset** replaces or removes it. Every keyframe is
   drawn at its shot's first-frame arrangement; a shot's last-frame arrangement places the
   storyboard after it. **Reset** wipes every keyframe the same way, and the shots render again from
   the fresh ones.
+- **Blocking** — Coming Soon!
 - **Timeline** — monitor, transport and a multitrack editor, with a control panel to the left of
-  the monitor whenever a video or audio clip is selected (and no panel when nothing is). A video
-  clip gets opacity and live Color FX (exposure, contrast, saturation, temperature, tint), an audio
-  clip its volume (the monitor plays the full gain range, above 100% included), and an adjustment
-  layer its strength and grade. A clip's panel also holds its seed, **↻** (Regenerate) and
-  **New seed**; Regenerate rebuilds that entire clip. An **adjustment layer**
-  track sits above every video track, holds no picture, and grades whatever the tracks below it
-  composite to. Drag a clip to slide it, Alt-drag to reorder, drag an edge to trim or extend
-  (extending renders only the new seconds from the clip's own context window, at least 22 frames and
-  default 192, or its first frames for a head extension; the extended span stays hatched on the
-  timeline until **Extend** in the clip's
-  panel generates just those seconds), several video and audio
-  tracks, playhead
-  scrub, zoom/fit, fullscreen monitor, undo/redo, and empty space that exports as black and
-  silence.
-  **Re-plan** in the node head asks first, then restores every clip's planned length, puts the
-  shots back in number order and closes every gap between them.
+  the monitor whenever a video clip, audio clip or adjustment layer is selected (and no panel when
+  nothing is). A video clip gets opacity and live Color FX (exposure, contrast, saturation,
+  temperature, tint) plus its own **Effects** section, kept apart from the grade: film grain,
+  vertical scan lines, gate weave, colour aberration, edge blur and a vignette. An audio clip gets
+  its volume (the monitor plays the full gain range, above 100% included), and an adjustment layer
+  its strength, grade and effects; click an adjustment layer's lane to select it. A clip's panel also holds its seed, **↻** (Regenerate), **New seed**, **Extend** and
+  **Delete**; Regenerate rebuilds that entire clip, Extend generates just the seconds a clip's edge gained as a continuation of its own material at that edge, feeding H3 the identity and style guidance without the shot's action line (a changed prompt or setting rebuilds the whole clip instead),
+  and Delete asks first before removing it from the Timeline and Shot List. A rendered clip's
+  **Finishing** section offers **Upscale** and **DLSS5**, each disappearing once applied. An
+  **adjustment layer** track sits above every video track, holds no picture, and grades whatever
+  the tracks below it composite to. **Queue all** renders every dirty shot and reuses finished
+  ones, **Cancel** stops the queue and keeps finished shots, and **Re-plan** asks first, restores
+  every clip's planned order and length, closes gaps and returns deleted clips as placeholders.
+  **Right-click a cut** between two video clips to open the transition menu; both clips must be
+  rendered before a transition can be chosen, and a gap is not a cut. **Crossfade** blends them
+  evenly, **Dip to color** fades through Sampling's Dip color, and **Morph cut** morphs the
+  outgoing tail into the incoming head, aligning a talking head separately. **Remove transition**
+  deletes the saved transition; **Close** leaves it unchanged. Effect transitions need one video
+  and one audio track, and extra used tracks hard-cut with a warning. Drag a clip to slide it (its
+  space exports as black and silence) or up or down onto another video track, Alt-drag to reorder,
+  drag an edge to trim or extend
+  (extending keeps the clip's own last visible frame as the continuation's first frame and renders
+  only the new seconds from its edge, with at least 22 frames and by default 192 of its tail as
+  motion context; its prompt keeps the definitions, retention and style but drops the shot's action
+  line, any shot soundscape and the color chart's own definition, describing only carrying the
+  pinned edge forward. The color chart is also left out of the attached references, so its swatch
+  row cannot be painted into the new seconds; the pinned edge already carries the grade. The new
+  seconds are color-matched to that edge, and the generated pinned frame becomes the seam, blended
+  briefly into the original edge frame it replaces instead of cutting from one to the other. A head
+  extension bridges from the clip before into this clip's first frame. The
+  extended span stays hatched on the timeline until **Extend** in the clip's panel generates just
+  those seconds), several video and audio
+  tracks, playhead scrub, zoom/fit, fullscreen monitor, undo/redo, and empty space that exports as
+  black and silence. **Download export** appears when an export is ready.
 - **Settings** — Models, Render, Sampling, Upscale, Face Detailer, DLSS5, Color FX, Output and
   Advanced.
 
@@ -145,7 +188,10 @@ What it can do:
   character is always shown alone with empty hands, so no prop ends up baked into a face or
   wardrobe reference. Locations are shown as an empty set first, then as a ten-second orbit clip.
   Each character can carry a voice reference: a local audio file, or an AI voice generated and
-  locked for that character, with a player and a ↻ that re-rolls the voice only.
+  locked for that character. The selector sits in the character's own card, under its thumbnail
+  and name; its **Load local voice file...** option opens a file browser and copies the chosen
+  file into ComfyUI's input folder. An AI voice also gets a player and a ↻ that re-rolls the
+  voice only.
 - **Storyboards** — every shot is rendered as its own storyboard image, and nothing is composed:
   each storyboard is generated at exactly 10752x4608, reduced to exactly 7392x3168, then DLSS5
   runs at 1x and the face detailer takes that frame as it is, so there is no upscale stage and no
@@ -198,18 +244,38 @@ What it can do:
   storyboards.
 - **Render** — renders every unrendered shot and reuses the finished ones; a shot whose
   description was rewritten in the Shot List renders from that text; continues the previous
-  shot's picture and voice across a cut so a film plays continuously; offers automatic,
-  continuation and crossfade transitions.
-- **Color and audio on the timeline** — every clip carries its own opacity, Color FX and audio
-  gain, and the adjustment layer carries a grade over a span of the film; the monitor previews
+  shot's picture and voice across a cut so a film plays continuously. H3's transition
+  mode is automatic, continuation (seamless), a hard cut, or a prompt, and it only
+  decides how the sampled windows inside a shot join. Crossfade, Dip to color and
+  Morph cut are effect transitions between two finished clips: right-click a touching
+  cut on the Timeline to add, change or remove one. A morph cut takes the last half
+  second of the outgoing clip and the first half second of the incoming clip. It
+  freezes the first held tail frame and the last incoming head frame, analyses
+  their optical flow once, and builds every transition frame between those two
+  pictures: both move part of the way and are blended, instead of one being warped
+  onto the other and faded. If both held frames carry a face, the talking head is
+  tracked in its own feathered layer and morphed with its own local flow while the
+  background keeps the whole-frame flow, so the head is aligned separately. The
+  monitor asks the node for that same pair of frozen
+  pictures and the same half-second of frames, so its preview is the exported
+  morph; while the frames are prepared it holds the outgoing handle with a
+  "preparing" label, and a flow pass that fails, or a preview the node cannot
+  serve, shows the frozen cross-blend labelled as an approximation instead of
+  quietly standing in for the morph. A failed flow pass in an export is an eased
+  cross-dissolve, reported once.
+- **Color and audio on the timeline** — every clip carries its own opacity, Color FX, optical
+  Effects (film grain, vertical scan lines, gate weave, colour aberration, edge blur, vignette) and
+  audio gain, and the adjustment layer carries a grade and effects over a span of the film; the monitor previews
   them live, the monitor plays any gain the slider sets (above 100% too) and the export applies
-  the same grade, opacity and gain to the picture and the mix.
-- **Guard rails** — optional limits on frames and VRAM per shot, a colour-continuity check, and a
-  warning when characters have no generated references. Models can be flushed between shots to
+  the same grade, effects, opacity and gain to the picture and the mix.
+- **Guard rails** — optional limits on frames and VRAM per shot, an identity guard that blocks a
+  multi-shot render when a character list has no generated references, and a warning when references
+  exist without a reference face while the detailer is off. Models can be flushed between shots to
   free memory.
-- **Export** — joins the shots into one MP4 (H.264 + AAC), crossfading or mixing a multitrack film,
-  and takes a poster frame from the first shot. A partial film exports as long as one shot is
-  rendered.
+- **Export** — joins the shots into one MP4 (H.264 + AAC), applying each cut's effect
+  transition on one video and audio track and mixing a film whose clips actually use more
+  than one track; extra used tracks hard-cut and warn. It takes a poster frame from the
+  first shot. A partial film exports as long as one shot is rendered.
 
 Sockets (all optional, each one replaces something the node would make itself): `script_override`
 (screenplay text), `audio_override` (a performance to drive the film, or audio to transcribe),
