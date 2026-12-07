@@ -784,6 +784,7 @@ const TAB_HELP = {
       "Use + ADJ / − ADJ for adjustment layers; an adjustment layer sits above the video tracks and applies its grade and effects to everything below it.",
       "Wheel zooms, Fit fits the whole film, and − and + zoom.",
       "Fullscreen expands the monitor; the ⛶ beside Re-plan fills the ComfyUI window with the studio, and pressing it again or Escape returns it.",
+      "A circular percentage ring in the bottom-right shows the running render's progress while the studio is expanded or the monitor is fullscreen; the overlay hides ComfyUI's own progress bars.",
       "Undo and Redo (Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z) cover timeline edits.",
       "Export joins every rendered shot and its audio into one MP4 with each cut's transition; a partial film exports as long as one shot is rendered.",
       "Download export appears when an export is ready and opens the finished MP4.",
@@ -1055,6 +1056,14 @@ const CSS = `
 .h3t-expanded{position:fixed;inset:0;z-index:100000;display:flex;background:#0b0d11}
 .h3t-expanded>.h3t-root{flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0}
 .h3t-actions button[data-act="expand"][aria-pressed="true"]{background:#2e4462;border-color:#54749c;color:#eef6ff}
+.h3t-progress-ring{display:none;position:fixed;right:18px;bottom:18px;width:64px;height:64px;z-index:40;align-items:center;justify-content:center;background:rgba(12,14,18,.86);border:1px solid #2c3441;border-radius:50%;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#dbe3ee;font:600 12px/1 ui-monospace,monospace;pointer-events:none}
+.h3t-progress-ring[data-visible="1"]{display:flex}
+.h3t-progress-ring svg{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg);transform-origin:50% 50%}
+.h3t-progress-track,.h3t-progress-value{fill:none;stroke-width:5}
+.h3t-progress-track{stroke:#2a3340}
+.h3t-progress-value{stroke:#6f8fd8;stroke-linecap:round;stroke-dasharray:100;stroke-dashoffset:100;transition:stroke-dashoffset .18s linear}
+.h3t-progress-pct{position:relative;z-index:1;font-variant-numeric:tabular-nums}
+.h3t-screen>.h3t-progress-ring{position:absolute;right:16px;bottom:16px;z-index:8}
 .h3t-transport{display:flex;align-items:center;gap:10px;padding:5px 8px;border-top:1px solid #222833;flex-wrap:wrap}
 .h3t-transport-left,.h3t-transport-right{display:flex;align-items:center;gap:5px;min-width:0}
 .h3t-transport-right{margin-left:auto}
@@ -9837,6 +9846,7 @@ function toggleStudioExpanded(node) {
   // it can close its own Escape before this fallback sees a clean keypress.
   document.addEventListener("keydown", state.expandKey, true);
   state.expandButton?.focus?.();
+  updateStudioProgressView(node);
   requestAnimationFrame(() => scheduleDraw(node));
 }
 
@@ -9863,7 +9873,131 @@ function collapseStudioExpanded(node) {
     }
   }
   host.remove();
+  updateStudioProgressView(node);
   requestAnimationFrame(() => scheduleDraw(node));
+}
+
+// A compact percentage ring mirrors the progress bars the expanded studio or
+// a fullscreen monitor covers. It follows ComfyUI's node progress and the H3
+// engine's own per-shot step events.
+function updateStudioProgressView(node) {
+  const state = node?._h3t;
+  const ring = state?.progressRing;
+  if (!ring) return;
+  const fullscreen = Boolean(state.screen && document.fullscreenElement === state.screen);
+  const host = fullscreen ? state.screen : state.root;
+  if (host && ring.parentNode !== host) host.appendChild(ring);
+  const visible = Boolean(state.progress?.active)
+    && (Boolean(state.studioHost) || fullscreen);
+  ring.dataset.visible = visible ? "1" : "0";
+}
+
+function setStudioProgress(node, ratio) {
+  const state = node?._h3t;
+  const ring = state?.progressRing;
+  if (!ring) return;
+  const pct = Math.round(clamp(Number(ratio) || 0, 0, 1) * 100);
+  clearTimeout(state.progress.hideTimer);
+  state.progress.hideTimer = 0;
+  state.progress.active = true;
+  state.progress.value = pct;
+  if (state.progressLabel) state.progressLabel.textContent = `${pct}%`;
+  if (state.progressValue) {
+    state.progressValue.style.strokeDashoffset = String(100 - pct);
+  }
+  ring.setAttribute("aria-valuenow", String(pct));
+  ring.setAttribute("aria-valuetext", `${pct}%`);
+  updateStudioProgressView(node);
+}
+
+function finishStudioProgress(node) {
+  const state = node?._h3t;
+  if (!state?.progress?.active) return;
+  setStudioProgress(node, 1);
+  state.progress.hideTimer = setTimeout(() => hideStudioProgress(node), 1400);
+}
+
+function hideStudioProgress(node) {
+  const state = node?._h3t;
+  if (!state?.progress) return;
+  clearTimeout(state.progress.hideTimer);
+  state.progress.hideTimer = 0;
+  state.progress.active = false;
+  updateStudioProgressView(node);
+}
+
+function bindStudioProgress(node) {
+  const state = node?._h3t;
+  if (!state || state.progressHandlers) return;
+  const handlers = {
+    execution_start() {
+      setStudioProgress(node, 0);
+    },
+    progress(event) {
+      const detail = event?.detail || {};
+      const max = Number(detail.max);
+      const value = Number(detail.value);
+      if (max > 0 && Number.isFinite(value)) setStudioProgress(node, value / max);
+    },
+    progress_state(event) {
+      const nodes = event?.detail?.nodes;
+      if (!nodes || typeof nodes !== "object") return;
+      for (const item of Object.values(nodes)) {
+        if (!item || item.state !== "running") continue;
+        const max = Number(item.max);
+        const value = Number(item.value);
+        if (max > 0 && Number.isFinite(value)) {
+          setStudioProgress(node, value / max);
+          return;
+        }
+      }
+    },
+    ltxv_eta_update(event) {
+      const detail = event?.detail || {};
+      const ids = Array.isArray(detail.node_id) ? detail.node_id : [detail.node_id];
+      // The studio calls H3FilmEngine without a ComfyUI UNIQUE_ID, so its
+      // per-shot step events arrive with node_id null. A named id belongs to a
+      // canvas node and must match this one; null is this internal pass.
+      const known = ids.filter((id) => id !== undefined && id !== null);
+      if (known.length && !known.some((id) => String(id) === String(node.id))) return;
+      const total = Number(detail.total_global_steps);
+      const value = Number(detail.global_step);
+      if (total > 0 && Number.isFinite(value)) setStudioProgress(node, value / total);
+    },
+    executing(event) {
+      if (event?.detail == null) finishStudioProgress(node);
+    },
+    execution_success() {
+      finishStudioProgress(node);
+    },
+    execution_error() {
+      hideStudioProgress(node);
+    },
+    execution_interrupted() {
+      hideStudioProgress(node);
+    },
+  };
+  for (const [type, handler] of Object.entries(handlers)) {
+    api.addEventListener(type, handler);
+  }
+  state.progressHandlers = handlers;
+  state.fullscreenKey = () => updateStudioProgressView(node);
+  document.addEventListener("fullscreenchange", state.fullscreenKey);
+}
+
+function unbindStudioProgress(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  for (const [type, handler] of Object.entries(state.progressHandlers || {})) {
+    api.removeEventListener?.(type, handler);
+  }
+  state.progressHandlers = null;
+  if (state.fullscreenKey) {
+    document.removeEventListener("fullscreenchange", state.fullscreenKey);
+    state.fullscreenKey = null;
+  }
+  if (state.progress?.hideTimer) clearTimeout(state.progress.hideTimer);
+  if (state.progress) state.progress.hideTimer = 0;
 }
 
 function zoomBy(node, factor) {
@@ -11245,6 +11379,12 @@ function buildUI(node) {
     studioHost: null,
     studioHome: null,
     expandKey: null,
+    progress: { active: false, value: 0, hideTimer: 0 },
+    progressRing: null,
+    progressLabel: null,
+    progressValue: null,
+    progressHandlers: null,
+    fullscreenKey: null,
     confirmDialog: null,
     confirmGoButton: null,
     cancelButton: null,
@@ -11530,9 +11670,19 @@ function buildUI(node) {
         </div>
       </div>
     </div>
+    <div class="h3t-progress-ring" data-visible="0" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+        <circle class="h3t-progress-track" cx="24" cy="24" r="20"></circle>
+        <circle class="h3t-progress-value" pathLength="100" cx="24" cy="24" r="20"></circle>
+      </svg>
+      <span class="h3t-progress-pct">0%</span>
+    </div>
   `;
   state.root = root;
   state.expandButton = root.querySelector('[data-act="expand"]');
+  state.progressRing = root.querySelector(".h3t-progress-ring");
+  state.progressLabel = root.querySelector(".h3t-progress-pct");
+  state.progressValue = root.querySelector(".h3t-progress-value");
   state.canvas = root.querySelector(".h3t-canvas");
   state.meta = root.querySelector(".h3t-meta");
   state.fileState = root.querySelector(".h3t-file-state");
@@ -11827,6 +11977,7 @@ function buildUI(node) {
     requestReplan(node);
   });
   state.expandButton?.addEventListener("click", () => toggleStudioExpanded(node));
+  bindStudioProgress(node);
   state.queueAllButton?.addEventListener("click", () => void queueNodeAction(node, "render"));
   state.cancelButton?.addEventListener("click", () => void cancelQueue(node));
   state.exportButton?.addEventListener("click", () => void queueNodeAction(node, "export"));
@@ -11952,6 +12103,7 @@ function buildUI(node) {
   const originalRemoved = node.onRemoved;
   node.onRemoved = function onRemoved() {
     collapseStudioExpanded(node);
+    unbindStudioProgress(node);
     stopPlayback(node, false);
     clearTimeout(state.planTimer);
     clearTimeout(state.writeTimer);
@@ -12365,6 +12517,7 @@ export {
   timelineCanvasHeight,
   toggleConnections,
   toggleStudioExpanded,
+  setStudioProgress,
   undoTimeline,
   videoLaneAtY,
   videoLaneTop,
