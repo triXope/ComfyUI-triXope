@@ -24,7 +24,7 @@ const NODE_TYPE = "triXope FilmAuteurStudio";
 // Says which build the browser actually loaded: a stale cache or a second copy
 // of the pack in custom_nodes shows up here as an older marker (or none), which
 // is a different problem from the editor itself misbehaving.
-const BUILD = "2026-12-07.source-picker";
+const BUILD = "2026-12-07.scene-headings";
 // Only the browser needs this line: node tooling imports the module to read
 // its exported helpers and expects a clean stdout, so it stays silent there.
 if (typeof process === "undefined") {
@@ -681,15 +681,6 @@ const SECTION_START = {
 };
 
 const TAB_HELP = {
-  settings: {
-    title: "Settings",
-    summary: "Every setting for this film is grouped into the sub-tabs below.",
-    points: [
-      "Models holds model files, loading and LoRAs; the other sub-tabs hold render, sampling, post and export settings.",
-      "Each sub-tab has its own (i) button with instructions for just the controls inside it.",
-      "Model choices are saved for this machine; every other setting belongs to the open project.",
-    ],
-  },
   write: {
     title: "Screenwriter",
     summary: "Write the screenplay here, then build the film from it.",
@@ -1055,6 +1046,8 @@ const CSS = `
 .h3t-screen:fullscreen{height:100vh;width:100vw;background:#000}
 .h3t-expanded{position:fixed;inset:0;z-index:100000;display:flex;background:#0b0d11}
 .h3t-expanded>.h3t-root{flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0}
+.h3t-actions button.h3t-settings-toggle{font-size:14px;line-height:1;padding:4px 8px}
+.h3t-actions button.h3t-settings-toggle[data-active="1"]{background:#2e4462;border-color:#54749c;color:#eef6ff}
 .h3t-actions button[data-act="expand"][aria-pressed="true"]{background:#2e4462;border-color:#54749c;color:#eef6ff}
 .h3t-progress-ring{display:none;position:fixed;right:18px;bottom:18px;width:64px;height:64px;z-index:40;align-items:center;justify-content:center;background:rgba(12,14,18,.86);border:1px solid #2c3441;border-radius:50%;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#dbe3ee;font:600 12px/1 ui-monospace,monospace;pointer-events:none}
 .h3t-progress-ring[data-visible="1"]{display:flex}
@@ -2175,6 +2168,7 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     // cards. All of it is view state, so it never creates an undo step.
     view: typeof state?.view === "string" ? state.view : "write",
     tab: typeof state?.tab === "string" ? state.tab : "models",
+    settings_return: normalizeSettingsReturn(state?.settings_return),
     card_open: state?.card_open && typeof state.card_open === "object"
       ? { ...state.card_open }
       : {},
@@ -2347,6 +2341,7 @@ function historySignature(project) {
   delete copy.settings_open;
   delete copy.view;
   delete copy.tab;
+  delete copy.settings_return;
   delete copy.card_open;
   delete copy.updated;
   return JSON.stringify(copy);
@@ -2367,7 +2362,7 @@ function resetHistory(node) {
 // history (or the redo branch the user may still be walking).
 const PUBLISHED_PROJECT_FIELDS = new Set([
   "assets", "missing_segments", "duration", "updated", "playhead", "selected", "zoom",
-  "settings_open", "view", "tab", "card_open",
+  "settings_open", "view", "tab", "settings_return", "card_open",
 ]);
 const PUBLISHED_SHOT_FIELDS = new Set([
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash",
@@ -2925,6 +2920,7 @@ function applyPublishedProjectState(node, project) {
   next.card_open = { ...(state.cardOpen || {}) };
   next.view = state.view;
   next.tab = state.tab;
+  next.settings_return = normalizeSettingsReturn(state.settingsReturn);
   // Derivative of the files on disk, refreshed with every publish: never saved
   // onto a shot, so it cannot go stale the way a stored marker did.
   state.missingSegments = Array.isArray(next.missing_segments)
@@ -3060,11 +3056,12 @@ function writeProject(node) {
   const state = node._h3t;
   if (!state?.project) return;
   const target = widget(node, "project_json");
-  // The view, its tab and every card fold travel with the project, so a
-  // workflow reload opens the node the way it was left.
+  // The view, its tab, the view Settings returns to and every card fold travel
+  // with the project, so a workflow reload opens the node the way it was left.
   state.project.settings_open = true;
   state.project.view = state.view;
   state.project.tab = state.tab;
+  state.project.settings_return = normalizeSettingsReturn(state.settingsReturn);
   state.project.card_open = { ...(state.cardOpen || {}) };
   const snapshot = JSON.stringify(state.project);
   if (!state.historyApplying && state.project) {
@@ -3122,6 +3119,32 @@ const VIEWS = [
 ];
 const VIEW_IDS = new Set(VIEWS.map((view) => view.id));
 
+// The view Settings returns to when its gear is pressed again. It is view
+// state like the view itself, so a reload comes back to the same place.
+function normalizeSettingsReturn(value) {
+  return VIEW_IDS.has(value) && value !== "settings" ? value : "write";
+}
+
+function settingsReturnView(node) {
+  return normalizeSettingsReturn(node?._h3t?.settingsReturn);
+}
+
+function viewLabel(id) {
+  return VIEWS.find((view) => view.id === id)?.label || "Screenwriter";
+}
+
+function toggleSettingsView(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  if (state.view === "settings") {
+    setView(node, settingsReturnView(node));
+  } else {
+    state.settingsReturn = state.view;
+    setView(node, "settings");
+  }
+  persistViewState(node);
+}
+
 // The view, the settings tab and every card fold are view state: the project
 // carries them, so a reload comes back exactly where the editor was left.
 function normalizeViewState(project) {
@@ -3133,7 +3156,8 @@ function normalizeViewState(project) {
   const cardOpen = project?.card_open && typeof project.card_open === "object"
     ? project.card_open
     : {};
-  return { view, tab, cardOpen };
+  const settingsReturn = normalizeSettingsReturn(project?.settings_return);
+  return { view, tab, cardOpen, settingsReturn };
 }
 
 function adoptViewState(node, project) {
@@ -3142,6 +3166,7 @@ function adoptViewState(node, project) {
   const next = normalizeViewState(project);
   state.view = next.view;
   state.tab = next.tab;
+  state.settingsReturn = next.settingsReturn;
   state.cardOpen = { ...next.cardOpen };
 }
 
@@ -3150,6 +3175,7 @@ function persistViewState(node) {
   if (!state?.project) return;
   state.project.view = state.view;
   state.project.tab = state.tab;
+  state.project.settings_return = normalizeSettingsReturn(state.settingsReturn);
   state.project.card_open = { ...(state.cardOpen || {}) };
   scheduleWrite(node);
 }
@@ -3248,6 +3274,13 @@ function setView(node, view) {
   if (!state) return;
   state.view = VIEW_IDS.has(view) ? view : "write";
   if (state.root) state.root.dataset.view = state.view;
+  if (state.settingsButton) {
+    const open = state.view === "settings";
+    const label = open ? `Back to ${viewLabel(settingsReturnView(node))}` : "Settings";
+    state.settingsButton.setAttribute("aria-pressed", open ? "true" : "false");
+    state.settingsButton.title = label;
+    state.settingsButton.setAttribute("aria-label", label);
+  }
   if (VIEW_PANES.includes(state.view)) {
     // References, Storyboards and Shots are panes that used to live behind the
     // settings tab bar; the view selects them directly.
@@ -4923,6 +4956,35 @@ function sceneHeadingForShot(shot) {
   return "";
 }
 
+// A project written before shot lines carried headings can still describe a
+// one-scene film: every shot in it plays in that scene, so its single locked
+// screenplay heading is the shot's heading too.
+function soleScreenplayHeading(project) {
+  const raw = String(project?.write?.script || project?.script || "");
+  const text = raw
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|h[1-6]|tr)>/gi, "\n")
+    .replace(/<[^>]*>/g, " ");
+  const headings = [];
+  for (const line of text.split(/\r?\n/)) {
+    const clean = line.replace(/\s+/g, " ").trim().toUpperCase();
+    if (!SCENE_SLUG.test(clean)) continue;
+    const heading = sceneHeadingAt(clean, 0).replace(/\s+/g, " ").trim();
+    if (heading) headings.push(heading);
+  }
+  const unique = [...new Set(headings)];
+  return unique.length === 1 ? unique[0] : "";
+}
+
+function shotListHeading(shot, fallbackHeading = "") {
+  const label = String(shot?.label || "").trim();
+  const heading = (sceneHeadingForShot(shot) || fallbackHeading)
+    .replace(/\s+/g, " ").trim().toUpperCase();
+  if (!label) return heading;
+  if (!heading) return label;
+  return label.toUpperCase().includes(heading) ? label : `${label} - ${heading}`;
+}
+
 function sceneHourForShot(shot) {
   const heading = sceneHeadingForShot(shot);
   const found = SCENE_HOUR_SUFFIX.exec(heading);
@@ -5591,7 +5653,17 @@ function shotSetupAndDescription(shot, shots) {
     .filter(Boolean);
   let setup = String(shot.heading || shot.setup || shot.scene_heading || "").trim();
   const body = [];
-  for (const line of lines) {
+  for (const raw of lines) {
+    let line = raw;
+    // A planned action keeps its heading so the line can be re-planned from;
+    // the row has already named it, so the description starts after it.
+    if (setup && body.length === 0) {
+      const own = findSceneHeading(line);
+      if (own && own.index === 0) {
+        line = line.slice(own.text.length).replace(/^[\s,;:.\-\u2013\u2014]+/, "").trim();
+        if (!line) continue;
+      }
+    }
     if (!setup) {
       const match = findSceneHeading(line);
       if (match) {
@@ -6117,6 +6189,7 @@ function renderShotsPane(node) {
     list.appendChild(el("div", "h3t-empty", "No shots yet. Press Re-plan to plan the film from the prompt."));
     return;
   }
+  const fallbackHeading = soleScreenplayHeading(project);
   for (const shot of shots) {
     const row = el("div", "h3t-shot");
     row.dataset.id = shot.id;
@@ -6135,10 +6208,17 @@ function renderShotsPane(node) {
     });
     select.appendChild(el("span", "h3t-shot-idx", String(shot.index).padStart(2, "0")));
     const main = el("div", "h3t-shot-main");
-    main.appendChild(el("b", "", shot.label));
+    const heading = shotListHeading(shot, fallbackHeading);
+    main.appendChild(el("b", "", heading));
     main.appendChild(el("small", "", `${Number(shot.duration).toFixed(2)}s · ${shot.status || "placeholder"} · starts ${timecode(shot.start)}${shotEdgeNote(shot, shots, missing)}`));
     const display = shotSetupAndDescription(shot, shots);
-    if (display.setup) main.appendChild(el("span", "h3t-shot-setup", display.setup));
+    // The heading is already in the bold label when the shot has one; only a
+    // setup line that adds something else is drawn again.
+    const shownHeading = heading.toUpperCase().replace(/\s+/g, " ");
+    const shownSetup = String(display.setup || "").toUpperCase().replace(/\s+/g, " ").trim();
+    if (shownSetup && !shownHeading.includes(shownSetup)) {
+      main.appendChild(el("span", "h3t-shot-setup", display.setup));
+    }
     main.appendChild(shotDescriptionBlock(node, shot, shots, display));
     select.appendChild(main);
     select.addEventListener("click", () => selectShot(node, shot.id, true));
@@ -9674,12 +9754,59 @@ function referenceUploadButton(node, item, asset, name, shotId = "") {
   return button;
 }
 
-function buildReferenceCard(node, item, pair, voiceContext) {
+function locationNameKey(value) {
+  return String(value || "")
+    .toUpperCase()
+    .replace(/^THE\s+/, "")
+    .replace(/\s+ENVIRONMENT$/, "")
+    .replace(/^(?:INT\.?\/EXT\.?|EXT\.?\/INT\.?|INT\.?|EXT\.?|I\/E\.?|EST\.?)\s+/, "")
+    .replace(/[^A-Z0-9]+/g, " ")
+    .trim();
+}
+
+function locationIntExtMap(node) {
+  const map = new Map();
+  const add = (name, where) => {
+    const key = locationNameKey(name);
+    const prefix = /^(INT|EXT)$/.exec(String(where || "").trim().toUpperCase().replace(/\.$/, ""));
+    if (!key || !prefix || map.has(key)) return;
+    map.set(key, prefix[1]);
+  };
+  for (const entry of readJsonList(node, "write_locations_json")) {
+    add(entry?.name, entry?.int_ext);
+  }
+  // A place the screenplay introduced rather than the authored list still
+  // takes its prefix from the scene heading the planner recorded for it.
+  for (const shot of node?._h3t?.project?.shots || []) {
+    const place = scenePlaceForShot(shot);
+    const slug = /^(INT\.|EXT\.|INT\.\/EXT\.|EXT\.\/INT\.|I\/E\.|EST\.)/i.exec(place);
+    if (!slug || slug[1].toUpperCase().startsWith("EST")) continue;
+    add(
+      place.slice(slug[0].length),
+      slug[1].toUpperCase().startsWith("EXT") ? "EXT" : "INT",
+    );
+  }
+  return map;
+}
+
+function locationAssetLabel(name, where) {
+  const base = String(name || "").trim();
+  const prefix = String(where || "").trim().toUpperCase().replace(/\.$/, "");
+  if (!base || !/^(?:INT|EXT)$/.test(prefix)) return base;
+  return /^(?:INT|EXT)\.?\s/i.test(base) ? base : `${prefix}. ${base}`;
+}
+
+function buildReferenceCard(node, item, pair, voiceContext, locationContext = null) {
   const asset = pair.asset;
-  const name = pair.name || item.label || prettyName(item.key);
+  const baseName = String(pair.name || item.label || prettyName(item.key) || "").trim();
+  const where = item.key === "location_list"
+    ? (locationContext?.get(locationNameKey(baseName))
+      || String(asset?.int_ext || "").trim().toUpperCase())
+    : "";
+  const name = item.key === "location_list" ? locationAssetLabel(baseName, where) : baseName;
   const card = el("div", "h3t-ref");
   card.dataset.key = item.key;
-  card.dataset.name = name;
+  card.dataset.name = baseName;
   if (asset?.time_of_day) {
     card.dataset.hour = String(asset.time_of_day).trim().toUpperCase();
   }
@@ -9718,7 +9845,7 @@ function buildReferenceCard(node, item, pair, voiceContext) {
         kind: isVideo ? "video" : (asset.kind || "image"),
       });
     });
-    const regen = referenceRegenerateButton(node, item, asset, name);
+    const regen = referenceRegenerateButton(node, item, asset, baseName);
     if (regen) thumb.appendChild(regen);
     if (Number(asset.count) > 1) thumb.appendChild(el("span", "h3t-ref-badge", `×${asset.count}`));
   } else {
@@ -9727,7 +9854,7 @@ function buildReferenceCard(node, item, pair, voiceContext) {
     placeholder.appendChild(el("span", "", "Not generated"));
     thumb.appendChild(placeholder);
   }
-  const upload = referenceUploadButton(node, item, asset, name, pair.shotId);
+  const upload = referenceUploadButton(node, item, asset, baseName, pair.shotId);
   if (upload) {
     thumb.className = `${thumb.className} has-upload`.trim();
     thumb.appendChild(upload);
@@ -9756,7 +9883,8 @@ function buildReferenceGroup(node, item) {
       referenceEmptyText(item, item.kind === "list" ? "No entries in this list" : "Nothing generated yet")));
   }
   const voiceContext = item.key === "character_list" ? characterVoiceContext(node) : null;
-  for (const pair of pairs) grid.appendChild(buildReferenceCard(node, item, pair, voiceContext));
+  const locationContext = item.key === "location_list" ? locationIntExtMap(node) : null;
+  for (const pair of pairs) grid.appendChild(buildReferenceCard(node, item, pair, voiceContext, locationContext));
   group.appendChild(grid);
   return group;
 }
@@ -11456,6 +11584,8 @@ function buildUI(node) {
     tabButtons: [],
     viewButtons: [],
     view: "write",
+    settingsReturn: "write",
+    settingsButton: null,
     writePane: null,
     writeEditors: [],
     panes: [],
@@ -11580,6 +11710,7 @@ function buildUI(node) {
           <button class="h3t-queue-all" data-act="queue-all" title="Queue every dirty shot; finished shots are reused from the hash cache">Queue all</button>
           <button data-act="cancel" title="Cancel the running ComfyUI queue; finished shots are kept for resume">Cancel</button>
           <button data-act="replan" title="Re-plan the shots from the prompt and apply the planned lengths">Re-plan</button>
+          <button class="h3t-settings-toggle" data-act="settings" data-view="settings" type="button" title="Settings" aria-label="Settings" aria-pressed="false">⚙</button>
           <button data-act="expand" type="button" title="Expand the studio to fill the window" aria-label="Expand the studio to fill the window" aria-pressed="false">⛶</button>
         </div>
       </div>
@@ -11787,6 +11918,7 @@ function buildUI(node) {
   `;
   state.root = root;
   state.expandButton = root.querySelector('[data-act="expand"]');
+  state.settingsButton = root.querySelector('[data-act="settings"]');
   state.progressRing = root.querySelector(".h3t-progress-ring");
   state.progressLabel = root.querySelector(".h3t-progress-pct");
   state.progressValue = root.querySelector(".h3t-progress-value");
@@ -11947,6 +12079,9 @@ function buildUI(node) {
   // one edit rather than one in the markup and one in the view state.
   const viewsHost = root.querySelector(".h3t-views");
   for (const view of VIEWS) {
+    // Settings lives as a gear in the head actions, between Re-plan and the
+    // expand button, instead of a labelled pill in the view bar.
+    if (view.id === "settings") continue;
     const button = el("button", "h3t-view", view.label);
     button.type = "button";
     button.dataset.view = view.id;
@@ -11955,12 +12090,20 @@ function buildUI(node) {
   }
   state.viewButtons = [...root.querySelectorAll("[data-view]")];
   for (const button of state.viewButtons) {
+    // The gear has no instruction control and its click toggles back to the
+    // view it was opened from, so it is wired separately below.
+    if (button === state.settingsButton) continue;
     const selectView = () => {
       setView(node, button.dataset.view);
       persistViewState(node);
     };
     pillWrap(node, button, "view", selectView);
   }
+  state.settingsButton?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    toggleSettingsView(node);
+  });
   state.writePane = root.querySelector(".h3t-write-pane");
   // The folds, the view and its tab come back from the project before the pane
   // is built, so the first paint is already where the editor was left.
@@ -12547,6 +12690,14 @@ export {
   audioDriveMode,
   buildReferenceNotice,
   buildReferenceGroup,
+  shotListHeading,
+  soleScreenplayHeading,
+  normalizeViewState,
+  normalizeSettingsReturn,
+  settingsReturnView,
+  toggleSettingsView,
+  locationAssetLabel,
+  locationIntExtMap,
   pillWrap,
   tabInfoButton,
   closeLightbox,
