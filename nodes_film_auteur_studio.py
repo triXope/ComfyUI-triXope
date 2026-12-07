@@ -274,8 +274,9 @@ VOICE_EXTENDED_PASS_SECONDS = 12.0
 #: noise floor of a failed pass, so faint hiss is reported as a failure instead
 #: of being normalized into a loud reference.
 VOICE_AUDIBILITY_FLOOR = 0.01
-#: Panels and bins show this small thumbnail instead of the full-resolution
-#: still, which is what made navigating a large project slow.
+#: Panels and bins show a thumbnail whose shortest side is this many pixels
+#: instead of the full-resolution still, which is what made navigating a large
+#: project slow. The longer side follows the source's aspect ratio.
 THUMBNAIL_SIZE = 64
 #: A locked voice is a reference, not a mix: it is scaled to this peak so the
 #: player is audible at its default volume.
@@ -2526,18 +2527,53 @@ def _face_boxes(image, profiles=False):
 def _thumbnail_record(directory, filename, subfolder, image):
     """Save a small JPEG beside an image without cropping it.
 
-    The whole picture is fitted inside a THUMBNAIL_SIZE box, so a card shows
-    the same frame as the asset instead of a square centre or face crop.
+    The shortest side is THUMBNAIL_SIZE and the longer side follows the
+    source's aspect ratio, so a card shows the same frame as the asset
+    instead of a square centre or face crop.
     """
     from PIL import Image
 
     thumb_name = "%s_thumb.jpg" % os.path.splitext(filename)[0]
     path = os.path.join(directory, thumb_name)
     thumb = image.copy() if image.mode == "RGB" else image.convert("RGB")
-    thumb.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.LANCZOS)
+    width, height = thumb.size
+    shortest = max(1, min(width, height))
+    if shortest != THUMBNAIL_SIZE:
+        scale = THUMBNAIL_SIZE / float(shortest)
+        thumb = thumb.resize(
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            Image.LANCZOS,
+        )
     thumb.save(path, "JPEG", quality=82)
     record = _asset_record(directory, thumb_name, subfolder)
     return {"thumb": record["url"], "thumb_file": record["file"]}, path
+
+
+def _thumbnail_needs_resize(path):
+    """True when a saved thumbnail predates shortest-side sizing."""
+    try:
+        from PIL import Image
+
+        with Image.open(path) as thumb:
+            return min(thumb.size) != THUMBNAIL_SIZE
+    except Exception:
+        return True
+
+
+def _reversion_thumbnail(asset):
+    """Rebuild an asset's thumbnail URL from the file on disk."""
+    thumb_file = str(asset.get("thumb_file") or "")
+    thumb_path = _asset_path({"file": thumb_file}) if thumb_file else ""
+    if not thumb_path or not os.path.isfile(thumb_path):
+        return False
+    subfolder = (
+        "" if os.path.isabs(thumb_file)
+        else thumb_file.replace("\\", "/").rpartition("/")[0]
+    )
+    asset["thumb"] = _asset_record(
+        os.path.dirname(thumb_path), os.path.basename(thumb_path), subfolder,
+    )["url"]
+    return True
 
 
 #: Files a thumbnail can be cut from. A video asset is never opened as a still:
@@ -2546,10 +2582,12 @@ IMAGE_FILE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tif
 
 
 def _attach_missing_thumbnails(assets):
-    """Write missing square thumbnails and re-version the ones already saved.
+    """Write or upgrade proportional thumbnails and re-version saved ones.
 
     A regenerated asset rewrites its thumbnail under the same name; publishing
-    it again must hand the editor a URL that the browser has not cached.
+    it again must hand the editor a URL that the browser has not cached. A
+    thumbnail made by the old longest-side sizing is rebuilt from its source
+    here, so existing projects pick up the new size on their next publish.
     """
     if not isinstance(assets, dict):
         return
@@ -2560,21 +2598,14 @@ def _attach_missing_thumbnails(assets):
         for asset in generated:
             if not isinstance(asset, dict):
                 continue
-            if asset.get("thumb"):
+            thumb_file = str(asset.get("thumb_file") or "")
+            thumb_path = _asset_path({"file": thumb_file}) if thumb_file else ""
+            if (thumb_path and os.path.isfile(thumb_path)
+                    and not _thumbnail_needs_resize(thumb_path)):
                 # Regeneration rewrites the thumbnail under its old name. Rebuild
                 # its versioned URL on every publish, so a card that still holds
                 # the URL from before the rewrite cannot serve the old picture.
-                thumb_file = str(asset.get("thumb_file") or "")
-                thumb_path = _asset_path({"file": thumb_file}) if thumb_file else ""
-                if thumb_path and os.path.isfile(thumb_path):
-                    subfolder = (
-                        "" if os.path.isabs(thumb_file)
-                        else thumb_file.replace("\\", "/").rpartition("/")[0]
-                    )
-                    asset["thumb"] = _asset_record(
-                        os.path.dirname(thumb_path), os.path.basename(thumb_path),
-                        subfolder,
-                    )["url"]
+                _reversion_thumbnail(asset)
                 continue
             source = str(asset.get("file") or "")
             if asset.get("kind") == "video" or asset.get("video_url") or asset.get("poster"):
@@ -2582,11 +2613,14 @@ def _attach_missing_thumbnails(assets):
                 # one there is no still to shrink, and that is not an error.
                 source = str(asset.get("poster") or "")
             if not source:
+                _reversion_thumbnail(asset)
                 continue
             if os.path.splitext(source)[1].lower() not in IMAGE_FILE_EXTENSIONS:
+                _reversion_thumbnail(asset)
                 continue
             path = _asset_path({"file": source})
             if not path or not os.path.isfile(path):
+                _reversion_thumbnail(asset)
                 continue
             try:
                 from PIL import Image
@@ -2599,16 +2633,18 @@ def _attach_missing_thumbnails(assets):
                     )
             except Exception as error:
                 print("[FilmAuteurStudio] could not thumbnail %s: %s" % (source, error))
+                _reversion_thumbnail(asset)
                 continue
             asset.update(fields)
 
 
 def _attach_shot_thumbnails(shots):
-    """Give every rendered shot its 64px poster thumbnail and refresh its URL.
+    """Give every rendered shot its shortest-side-64px poster thumbnail.
 
     The poster is rewritten when the shot renders again, so the URL is rebuilt
     from the thumbnail file on every publish rather than trusting a recorded
-    URL that may predate the rewrite.
+    URL that may predate the rewrite. A thumbnail from the old longest-side
+    sizing is rebuilt from the poster once.
     """
     for shot in shots if isinstance(shots, list) else []:
         if not isinstance(shot, dict):
@@ -2623,17 +2659,20 @@ def _attach_shot_thumbnails(shots):
         raw = segment.replace("\\", "/")
         subfolder = "" if os.path.isabs(segment) else raw.rpartition("/")[0]
         try:
-            if not os.path.isfile(thumb):
-                if not os.path.isfile(poster):
-                    continue
+            if os.path.isfile(thumb) and not _thumbnail_needs_resize(thumb):
+                pass
+            elif os.path.isfile(poster):
                 from PIL import Image
 
                 with Image.open(poster) as still:
-                    # Older projects get their segment thumbnails here, once.
+                    # Older projects, and thumbnails from the old sizing, are
+                    # rebuilt here from the poster.
                     _thumbnail_record(
                         os.path.dirname(poster), os.path.basename(poster), subfolder,
                         still.convert("RGB"),
                     )
+            else:
+                continue
             shot["thumb_image"] = _asset_record(
                 os.path.dirname(poster), os.path.basename(thumb), subfolder,
             )["url"]
