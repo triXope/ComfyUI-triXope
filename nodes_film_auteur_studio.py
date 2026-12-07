@@ -274,7 +274,7 @@ VOICE_EXTENDED_PASS_SECONDS = 12.0
 #: noise floor of a failed pass, so faint hiss is reported as a failure instead
 #: of being normalized into a loud reference.
 VOICE_AUDIBILITY_FLOOR = 0.01
-#: Panels and bins show this square thumbnail instead of the full-resolution
+#: Panels and bins show this small thumbnail instead of the full-resolution
 #: still, which is what made navigating a large project slow.
 THUMBNAIL_SIZE = 64
 #: A locked voice is a reference, not a mix: it is scaled to this peak so the
@@ -2523,36 +2523,19 @@ def _face_boxes(image, profiles=False):
         return []
 
 
-def _leftmost_face(image):
-    """The thumbnail's left-most frontal face, or None without opencv."""
-    boxes = _face_boxes(image)
-    if not boxes:
-        return None
-    return min(boxes, key=lambda box: box[0])
-
-
-def _square_crop(image, face=False):
-    """The 1:1 window a thumbnail shows: centred on the left-most face."""
-    width, height = image.size
-    side = max(1, min(width, height))
-    left, top = (width - side) // 2, (height - side) // 2
-    box = _leftmost_face(image) if face else None
-    if box:
-        fx, fy, fw, fh = box
-        left = int(round(min(max(fx + fw / 2.0 - side / 2.0, 0.0), width - side)))
-        top = int(round(min(max(fy + fh / 2.0 - side / 2.0, 0.0), height - side)))
-    return image.crop((left, top, left + side, top + side))
-
-
 def _thumbnail_record(directory, filename, subfolder, image):
-    """Save a THUMBNAIL_SIZE square JPEG beside an image and describe it."""
+    """Save a small JPEG beside an image without cropping it.
+
+    The whole picture is fitted inside a THUMBNAIL_SIZE box, so a card shows
+    the same frame as the asset instead of a square centre or face crop.
+    """
     from PIL import Image
 
     thumb_name = "%s_thumb.jpg" % os.path.splitext(filename)[0]
     path = os.path.join(directory, thumb_name)
-    image.resize((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.LANCZOS).save(
-        path, "JPEG", quality=82,
-    )
+    thumb = image.copy() if image.mode == "RGB" else image.convert("RGB")
+    thumb.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.LANCZOS)
+    thumb.save(path, "JPEG", quality=82)
     record = _asset_record(directory, thumb_name, subfolder)
     return {"thumb": record["url"], "thumb_file": record["file"]}, path
 
@@ -2563,7 +2546,11 @@ IMAGE_FILE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tif
 
 
 def _attach_missing_thumbnails(assets):
-    """Write the square thumbnails that assets from older projects lack."""
+    """Write missing square thumbnails and re-version the ones already saved.
+
+    A regenerated asset rewrites its thumbnail under the same name; publishing
+    it again must hand the editor a URL that the browser has not cached.
+    """
     if not isinstance(assets, dict):
         return
     for key in ("character_list", "prop_list", "location_list", "storyboards"):
@@ -2571,15 +2558,29 @@ def _attach_missing_thumbnails(assets):
         if not isinstance(generated, list):
             continue
         for asset in generated:
-            if not isinstance(asset, dict) or asset.get("thumb"):
+            if not isinstance(asset, dict):
+                continue
+            if asset.get("thumb"):
+                # Regeneration rewrites the thumbnail under its old name. Rebuild
+                # its versioned URL on every publish, so a card that still holds
+                # the URL from before the rewrite cannot serve the old picture.
+                thumb_file = str(asset.get("thumb_file") or "")
+                thumb_path = _asset_path({"file": thumb_file}) if thumb_file else ""
+                if thumb_path and os.path.isfile(thumb_path):
+                    subfolder = (
+                        "" if os.path.isabs(thumb_file)
+                        else thumb_file.replace("\\", "/").rpartition("/")[0]
+                    )
+                    asset["thumb"] = _asset_record(
+                        os.path.dirname(thumb_path), os.path.basename(thumb_path),
+                        subfolder,
+                    )["url"]
                 continue
             source = str(asset.get("file") or "")
-            face = key == "character_list"
             if asset.get("kind") == "video" or asset.get("video_url") or asset.get("poster"):
                 # A segment/location clip is thumbnailed from its poster. Without
-                # one there is no still to crop, and that is not an error.
+                # one there is no still to shrink, and that is not an error.
                 source = str(asset.get("poster") or "")
-                face = False
             if not source:
                 continue
             if os.path.splitext(source)[1].lower() not in IMAGE_FILE_EXTENSIONS:
@@ -2594,7 +2595,7 @@ def _attach_missing_thumbnails(assets):
                 with Image.open(path) as still:
                     fields, _thumb_path = _thumbnail_record(
                         os.path.dirname(path), os.path.basename(path), subfolder,
-                        _square_crop(still.convert("RGB"), face),
+                        still.convert("RGB"),
                     )
             except Exception as error:
                 print("[FilmAuteurStudio] could not thumbnail %s: %s" % (source, error))
@@ -2603,9 +2604,14 @@ def _attach_missing_thumbnails(assets):
 
 
 def _attach_shot_thumbnails(shots):
-    """Give every rendered shot the 64px poster thumbnail the shot views load."""
+    """Give every rendered shot its 64px poster thumbnail and refresh its URL.
+
+    The poster is rewritten when the shot renders again, so the URL is rebuilt
+    from the thumbnail file on every publish rather than trusting a recorded
+    URL that may predate the rewrite.
+    """
     for shot in shots if isinstance(shots, list) else []:
-        if not isinstance(shot, dict) or shot.get("thumb_image"):
+        if not isinstance(shot, dict):
             continue
         segment = str(shot.get("segment") or "")
         path = _asset_path({"file": segment})
@@ -2626,7 +2632,7 @@ def _attach_shot_thumbnails(shots):
                     # Older projects get their segment thumbnails here, once.
                     _thumbnail_record(
                         os.path.dirname(poster), os.path.basename(poster), subfolder,
-                        _square_crop(still.convert("RGB")),
+                        still.convert("RGB"),
                     )
             shot["thumb_image"] = _asset_record(
                 os.path.dirname(poster), os.path.basename(thumb), subfolder,
@@ -2637,7 +2643,7 @@ def _attach_shot_thumbnails(shots):
 
 
 def _save_image_asset(node_id, images, category, index, name, created_files=None,
-                      project_path="", face_crop=False):
+                      project_path=""):
     from PIL import Image
     array = _first_image_array(images)
     directory, subfolder = _output_paths(node_id, category, project_path)
@@ -2656,7 +2662,7 @@ def _save_image_asset(node_id, images, category, index, name, created_files=None
         still.save(path, "PNG")
         try:
             thumb_fields, _thumb_path = _thumbnail_record(
-                directory, filename, subfolder, _square_crop(still, face_crop),
+                directory, filename, subfolder, still,
             )
         except Exception as error:
             # A thumbnail is only a panel convenience; the still still saves.
@@ -4190,7 +4196,7 @@ def _save_video_asset(node_id, frames, category, index, name, reference_batch=No
             poster_record = _asset_record(directory, poster_name, subfolder)
             try:
                 thumb_fields, _thumb_path = _thumbnail_record(
-                    directory, poster_name, subfolder, _square_crop(poster),
+                    directory, poster_name, subfolder, poster,
                 )
             except Exception as error:
                 # A thumbnail is only a list convenience; the poster still saves.
@@ -15215,7 +15221,6 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                     asset = _save_image_asset(
                         node_id, images, key, index, entry["name"],
                         created_files=created_files, project_path=project_path,
-                        face_crop=key == "character_list",
                     )
                     asset["hash"] = digest
                     if use_h3_image:
@@ -16759,8 +16764,7 @@ def _save_custom_reference(node_id, project, raw, *, key, name, hour="",
             }
             image.save(path, "PNG")
             thumb_fields, _thumb_path = _thumbnail_record(
-                directory, filename, subfolder,
-                _square_crop(image, key == "character_list"),
+                directory, filename, subfolder, image,
             )
             record = _asset_record(directory, filename, subfolder)
             asset["url"] = record["url"]
