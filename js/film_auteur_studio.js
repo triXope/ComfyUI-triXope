@@ -1302,6 +1302,12 @@ const CSS = `
 .h3t-ref-regen:disabled{opacity:.4;cursor:default}
 .h3t-ref-meta{display:block;min-width:0;padding:6px 8px}
 .h3t-ref-meta b{display:block;color:#d7dbe3;font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3t-asset-progress{position:absolute;left:0;right:0;bottom:0;z-index:4;display:flex;align-items:center;gap:6px;padding:4px 6px;background:linear-gradient(180deg,rgba(8,10,14,0),rgba(8,10,14,.88));box-sizing:border-box;pointer-events:none}
+.h3t-asset-progress-track{position:relative;flex:1 1 auto;height:4px;border-radius:2px;background:rgba(255,255,255,.18);overflow:hidden}
+.h3t-asset-progress-fill{display:block;width:0;height:100%;border-radius:2px;background:#6fa8ff;transition:width .18s linear}
+.h3t-asset-progress-label{flex:0 0 auto;color:#dfe7f3;font-size:9.5px;font-variant-numeric:tabular-nums;text-shadow:0 1px 2px #000}
+.h3t-asset-progress[data-indeterminate="1"] .h3t-asset-progress-fill{width:35%!important;animation:h3t-asset-progress-sweep 1.1s ease-in-out infinite}
+@keyframes h3t-asset-progress-sweep{from{margin-left:-35%}to{margin-left:100%}}
 .h3t-ref-empty{grid-column:1/-1;color:#7f8b9d;font-size:11px;padding:10px 2px}
 .h3t-ref-notice{grid-column:1/-1;display:flex;align-items:center;gap:10px;margin:0 0 8px;padding:9px 11px;border:1px solid #55411f;border-radius:8px;background:#2a2114;color:#e8d9b5;box-sizing:border-box}
 .h3t-ref-notice-text{flex:1 1 auto;font-size:11px;line-height:1.45}
@@ -8902,6 +8908,91 @@ function selectShot(node, id, seek) {
 function renderReferences(node) {
   renderReferenceTab(node, "references", node._h3t.paneRefs);
   renderReferenceTab(node, "storyboards", node._h3t.paneStory);
+  renderAssetProgress(node);
+}
+
+// A run builds one asset at a time. The server names the card before it starts
+// sampling, so the editor can draw a bar over that asset while the corner ring
+// keeps showing the prompt's own progress. Matching is by key and name, with
+// the hour for a place and the shot id for a storyboard when both are known.
+function assetProgressCard(node, progress) {
+  const key = progress.key === "storyboards" ? "keyframes" : progress.key;
+  const cards = [...(node?._h3t?.root?.querySelectorAll?.(".h3t-ref") || [])];
+  let fallback = null;
+  for (const card of cards) {
+    if (card.dataset?.key !== key) continue;
+    if (String(card.dataset?.name || "") !== progress.name) continue;
+    if (progress.key === "storyboards" && progress.shotId
+        && card.dataset?.shot && card.dataset.shot !== progress.shotId) continue;
+    const hour = String(card.dataset?.hour || "");
+    if (progress.hour && hour && hour !== progress.hour) {
+      fallback = fallback || card;
+      continue;
+    }
+    return card;
+  }
+  return fallback;
+}
+
+function updateAssetProgressBar(node, ratio) {
+  const state = node?._h3t;
+  const progress = state?.assetProgress;
+  if (!progress) return;
+  const pct = Math.round(clamp(Number(ratio) || 0, 0, 1) * 100);
+  progress.value = pct;
+  const bar = state.assetProgressBar;
+  if (!bar) return;
+  bar.dataset.indeterminate = pct > 0 ? "0" : "1";
+  bar.setAttribute("aria-valuenow", String(pct));
+  bar.setAttribute("aria-valuetext", `${pct}%`);
+  if (state.assetProgressFill) state.assetProgressFill.style.width = `${pct}%`;
+  if (state.assetProgressLabel) {
+    state.assetProgressLabel.textContent = pct > 0 ? `${pct}%` : "…";
+  }
+}
+
+function renderAssetProgress(node) {
+  const state = node?._h3t;
+  if (!state?.root) return;
+  state.assetProgressBar?.remove?.();
+  state.assetProgressBar = null;
+  state.assetProgressFill = null;
+  state.assetProgressLabel = null;
+  const progress = state.assetProgress;
+  if (!progress) return;
+  const thumb = assetProgressCard(node, progress)?.querySelector?.(".h3t-ref-thumb");
+  if (!thumb) return;
+  const bar = el("div", "h3t-asset-progress");
+  bar.setAttribute("role", "progressbar");
+  bar.setAttribute("aria-label", `${progress.name || "Asset"} progress`);
+  bar.setAttribute("aria-valuemin", "0");
+  bar.setAttribute("aria-valuemax", "100");
+  const track = el("span", "h3t-asset-progress-track");
+  const fill = el("span", "h3t-asset-progress-fill");
+  const label = el("span", "h3t-asset-progress-label", "…");
+  track.appendChild(fill);
+  bar.appendChild(track);
+  bar.appendChild(label);
+  thumb.appendChild(bar);
+  state.assetProgressBar = bar;
+  state.assetProgressFill = fill;
+  state.assetProgressLabel = label;
+  updateAssetProgressBar(node, (Number(progress.value) || 0) / 100);
+}
+
+function setAssetProgress(node, asset) {
+  const state = node?._h3t;
+  if (!state) return;
+  state.assetProgress = asset && typeof asset === "object" ? {
+    key: String(asset.key || ""),
+    name: String(asset.name || ""),
+    hour: String(asset.hour || "").trim().toUpperCase(),
+    shotId: String(asset.shot_id || ""),
+    index: Number(asset.index) || 0,
+    total: Number(asset.total) || 0,
+    value: 0,
+  } : null;
+  renderAssetProgress(node);
 }
 
 // The project's copy of every character plus the local audio choices, built
@@ -9589,6 +9680,10 @@ function buildReferenceCard(node, item, pair, voiceContext) {
   const card = el("div", "h3t-ref");
   card.dataset.key = item.key;
   card.dataset.name = name;
+  if (asset?.time_of_day) {
+    card.dataset.hour = String(asset.time_of_day).trim().toUpperCase();
+  }
+  if (pair.shotId) card.dataset.shot = String(pair.shotId).trim();
   const thumb = el("div", "h3t-ref-thumb");
   if (asset) {
     const source = referenceAssetVideo(asset);
@@ -9894,8 +9989,7 @@ function updateStudioProgressView(node) {
 
 function setStudioProgress(node, ratio) {
   const state = node?._h3t;
-  const ring = state?.progressRing;
-  if (!ring) return;
+  if (!state?.progress) return;
   const pct = Math.round(clamp(Number(ratio) || 0, 0, 1) * 100);
   clearTimeout(state.progress.hideTimer);
   state.progress.hideTimer = 0;
@@ -9905,9 +9999,12 @@ function setStudioProgress(node, ratio) {
   if (state.progressValue) {
     state.progressValue.style.strokeDashoffset = String(100 - pct);
   }
-  ring.setAttribute("aria-valuenow", String(pct));
-  ring.setAttribute("aria-valuetext", `${pct}%`);
+  if (state.progressRing) {
+    state.progressRing.setAttribute("aria-valuenow", String(pct));
+    state.progressRing.setAttribute("aria-valuetext", `${pct}%`);
+  }
   updateStudioProgressView(node);
+  updateAssetProgressBar(node, pct / 100);
 }
 
 function finishStudioProgress(node) {
@@ -9932,6 +10029,7 @@ function bindStudioProgress(node) {
   const handlers = {
     execution_start() {
       setStudioProgress(node, 0);
+      setAssetProgress(node, null);
     },
     progress(event) {
       const detail = event?.detail || {};
@@ -9969,12 +10067,15 @@ function bindStudioProgress(node) {
     },
     execution_success() {
       finishStudioProgress(node);
+      setAssetProgress(node, null);
     },
     execution_error() {
       hideStudioProgress(node);
+      setAssetProgress(node, null);
     },
     execution_interrupted() {
       hideStudioProgress(node);
+      setAssetProgress(node, null);
     },
   };
   for (const [type, handler] of Object.entries(handlers)) {
@@ -10748,6 +10849,7 @@ function adoptProject(node, payload, options = {}) {
   state.fileError = "";
   setManagerError(node, "");
   state.references = [];
+  state.assetProgress = null;
   for (const status of Object.values(state.generateStatus || {})) {
     if (status) status.textContent = "";
   }
@@ -10817,6 +10919,7 @@ function resetProjectState(node) {
   state.loaded = false;
   setProjectFileState(node, "idle");
   state.references = [];
+  state.assetProgress = null;
   state.selected = null;
   state.zoom = DEFAULT_ZOOM;
   state.project = mergeProject(
@@ -11384,6 +11487,10 @@ function buildUI(node) {
     progressLabel: null,
     progressValue: null,
     progressHandlers: null,
+    assetProgress: null,
+    assetProgressBar: null,
+    assetProgressFill: null,
+    assetProgressLabel: null,
     fullscreenKey: null,
     confirmDialog: null,
     confirmGoButton: null,
@@ -12366,6 +12473,16 @@ api.addEventListener("film_auteur_studio.references", (event) => {
   renderReferences(node);
 });
 
+api.addEventListener("film_auteur_studio.asset_progress", (event) => {
+  const payload = event.detail || {};
+  const node = nodeById(payload.node_id);
+  if (!isTimelineNode(node) || !node._h3t) return;
+  setAssetProgress(
+    node,
+    payload.asset && typeof payload.asset === "object" ? payload.asset : null,
+  );
+});
+
 api.addEventListener("film_auteur_studio.export", (event) => {
   const payload = event.detail || {};
   const node = nodeById(payload.node_id);
@@ -12517,6 +12634,7 @@ export {
   timelineCanvasHeight,
   toggleConnections,
   toggleStudioExpanded,
+  setAssetProgress,
   setStudioProgress,
   undoTimeline,
   videoLaneAtY,
