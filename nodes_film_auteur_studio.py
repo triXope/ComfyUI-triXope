@@ -2080,6 +2080,27 @@ def _publish_export(node_id, asset):
         print("[FilmAuteurStudio] could not publish the export: %s" % error)
 
 
+def _publish_asset_progress(node_id, asset):
+    """Name the one asset a generation run is building right now.
+
+    The corner ring follows the whole prompt, but the reference cards need to
+    know which of them is being drawn so they can show their own bar. ``asset``
+    is ``None`` when the run stops building, which clears that bar.
+    """
+    try:
+        from server import PromptServer
+    except Exception:
+        # Unit tests and headless imports have no ComfyUI server to update.
+        return
+    try:
+        PromptServer.instance.send_sync(
+            "film_auteur_studio.asset_progress",
+            {"node_id": node_id, "asset": asset},
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] could not publish asset progress: %s" % error)
+
+
 #: Records for stopping this node's runs. ComfyUI's interrupt is one flag that is
 #: cleared at the start of every prompt and only reaches the call it landed in,
 #: so the node keeps the stop itself.
@@ -14708,6 +14729,14 @@ def _ensure_character_voice(*, node_id, asset, old, entry, index, seed, steps,
     # Keep this WAV attempt local: a failed voice must not leave a partial file,
     # overwrite the previous voice, or consume the whole-run cleanup tracker.
     voice_files = _AssetFileTracker()
+    # A standalone voice run, and the voice half of a full reference run, both
+    # belong to this character's card, so name it for the editor's bar.
+    _publish_asset_progress(node_id, {
+        "key": "character_list",
+        "name": entry["name"],
+        "index": index,
+        "total": 0,
+    })
     try:
         print("[FilmAuteurStudio] character voice: generate %s" % entry["name"])
         if refs is None and refs_asset is not None:
@@ -14783,6 +14812,8 @@ def _ensure_character_voice(*, node_id, asset, old, entry, index, seed, steps,
     except BaseException:
         voice_files.rollback()
         raise
+    finally:
+        _publish_asset_progress(node_id, None)
 
 
 def _regenerate_character_voice(*, node_id, project, values, assets, target,
@@ -15025,6 +15056,17 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
         except Exception as error:
             print("[FilmAuteurStudio] could not publish the previous assets: %s" % error)
 
+    def announce_asset(key, name, index, total, hour="", shot_id=""):
+        """Put the editor's bar on the card this run is about to draw."""
+        _publish_asset_progress(node_id, {
+            "key": key,
+            "name": str(name or ""),
+            "hour": str(hour or ""),
+            "shot_id": str(shot_id or ""),
+            "index": int(index),
+            "total": int(total),
+        })
+
     def publish_progress(key, generated):
         """Show each completed asset immediately while the set is still building."""
         staged[key] = generated
@@ -15201,6 +15243,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                                 project_path=project_path,
                             )
                         continue
+                    announce_asset(key, entry["name"], index, len(entries))
                     print(
                         "[FilmAuteurStudio] %s %d/%d: %s" % (label, index, len(entries), entry["name"])
                     )
@@ -15437,6 +15480,10 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                         cached, entry["name"], entry.get("time_of_day"),
                     ))
                     continue
+                announce_asset(
+                    "location_list", entry["name"], index, len(entries),
+                    hour=plate_time or entry.get("time_of_day") or "",
+                )
                 print(
                     "[FilmAuteurStudio] location %d/%d: %s (transient still, then filtered video)"
                     % (index, len(entries), entry["name"])
@@ -15592,6 +15639,12 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                         "generation interrupted while building storyboards"
                     )
                 cell = position % STORYBOARD_BATCH_SIZE
+                # The batch's sheet is the long pass and happens before the
+                # per-frame reuse checks, so name the frame it starts with here.
+                announce_asset(
+                    "storyboards", shot.get("label") or shot["id"],
+                    position + 1, len(prompts), shot_id=shot["id"],
+                )
                 if cell == 0:
                     batch_end = min(position + STORYBOARD_BATCH_SIZE, len(prompts))
                     panel_texts = [
@@ -15858,6 +15911,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
             project_root=project.get("project_path") or "",
             prompt_links=True,
         )
+        _publish_asset_progress(node_id, None)
         _flush_runtime(settings, "asset generation")
         _release_generation_memory()
         created_files.discard()
@@ -15875,6 +15929,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
             # storage, and the list keeps the asset that file belongs to.
             created_files.discard()
             keep_finished_assets()
+            _publish_asset_progress(node_id, None)
             _release_generation_memory()
             print(
                 "[FilmAuteurStudio] %s; finished references and storyboards kept" % error
@@ -15883,6 +15938,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
         restore_previous()
         created_files.rollback()
         publish_previous()
+        _publish_asset_progress(node_id, None)
         print(
             "[FilmAuteurStudio] asset generation failed; previous references and "
             "storyboards restored: %s" % error
