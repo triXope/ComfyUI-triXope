@@ -783,7 +783,8 @@ const TAB_HELP = {
       "Use + V / − V for video tracks and + A / − A for audio tracks.",
       "Use + ADJ / − ADJ for adjustment layers; an adjustment layer sits above the video tracks and applies its grade and effects to everything below it.",
       "Wheel zooms, Fit fits the whole film, and − and + zoom.",
-      "Fullscreen expands the monitor; Undo and Redo (Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z) cover timeline edits.",
+      "Fullscreen expands the monitor; the ⛶ beside Re-plan fills the ComfyUI window with the studio, and pressing it again or Escape returns it.",
+      "Undo and Redo (Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z) cover timeline edits.",
       "Export joins every rendered shot and its audio into one MP4 with each cut's transition; a partial film exports as long as one shot is rendered.",
       "Download export appears when an export is ready and opens the finished MP4.",
       "Drag the playhead or the ruler to scrub.",
@@ -1051,6 +1052,9 @@ const CSS = `
 .h3t-screen-tag[data-note="morph-preparing"]{color:#aebbd0;border-color:#3a4759;background:rgba(12,14,18,.78)}
 .h3t-screen-tag[data-note="morph-approximate"]{background:#3a2a12;border-color:#8a6a35;color:#f2cf8e}
 .h3t-screen:fullscreen{height:100vh;width:100vw;background:#000}
+.h3t-expanded{position:fixed;inset:0;z-index:100000;display:flex;background:#0b0d11}
+.h3t-expanded>.h3t-root{flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0}
+.h3t-actions button[data-act="expand"][aria-pressed="true"]{background:#2e4462;border-color:#54749c;color:#eef6ff}
 .h3t-transport{display:flex;align-items:center;gap:10px;padding:5px 8px;border-top:1px solid #222833;flex-wrap:wrap}
 .h3t-transport-left,.h3t-transport-right{display:flex;align-items:center;gap:5px;min-width:0}
 .h3t-transport-right{margin-left:auto}
@@ -9790,6 +9794,78 @@ function toggleMonitorFullscreen(node) {
   else target.requestFullscreen?.()?.catch?.(() => {});
 }
 
+// The node's DOM widget is mounted on the LiteGraph canvas, whose transform
+// would keep a position:fixed child inside the node. Moving the studio into a
+// body-level host lets it cover ComfyUI without rebuilding the UI or losing
+// playback, selections or focus.
+function toggleStudioExpanded(node) {
+  const state = node?._h3t;
+  if (!state?.root) return;
+  if (state.studioHost) {
+    collapseStudioExpanded(node);
+    return;
+  }
+  const parent = state.root.parentNode;
+  if (!parent) return;
+  const host = el("div", "h3t-expanded");
+  host.dataset.role = "expanded-studio";
+  state.studioHome = { parent, nextSibling: state.root.nextSibling || null };
+  state.studioHost = host;
+  // Hide the node's DOM widget while its element lives in the overlay. ComfyUI
+  // remounts a visible widget element on a visibility change; hidden keeps it
+  // from pulling the studio back onto the canvas mid-expansion.
+  if (state.domWidget) state.domWidget.hidden = true;
+  host.appendChild(state.root);
+  document.body.appendChild(host);
+  state.root.dataset.expanded = "1";
+  state.expandButton?.setAttribute("aria-pressed", "true");
+  state.expandButton?.setAttribute("title", "Return the studio to its node");
+  state.expandButton?.setAttribute("aria-label", "Return the studio to its node");
+  state.expandKey = (event) => {
+    // Escape closes the topmost dialog first; the expansion is the fallback.
+    const dialogOpen = state.lightbox?.dataset.open === "1"
+      || state.help?.dataset.open === "1"
+      || state.manager?.dataset.open === "1"
+      || state.confirmDialog?.dataset.open === "1"
+      || state.dirDialog?.dataset.open === "1";
+    if (event.key !== "Escape" || event.defaultPrevented
+        || dialogOpen || document.fullscreenElement) return;
+    event.preventDefault();
+    collapseStudioExpanded(node);
+  };
+  // Capture runs while a dialog opened later in this expansion is still open;
+  // it can close its own Escape before this fallback sees a clean keypress.
+  document.addEventListener("keydown", state.expandKey, true);
+  state.expandButton?.focus?.();
+  requestAnimationFrame(() => scheduleDraw(node));
+}
+
+function collapseStudioExpanded(node) {
+  const state = node?._h3t;
+  if (!state?.studioHost) return;
+  const { studioHost: host, studioHome: home } = state;
+  state.studioHost = null;
+  state.studioHome = null;
+  if (state.expandKey) {
+    document.removeEventListener?.("keydown", state.expandKey, true);
+    state.expandKey = null;
+  }
+  state.root.dataset.expanded = "0";
+  if (state.domWidget) state.domWidget.hidden = false;
+  state.expandButton?.setAttribute("aria-pressed", "false");
+  state.expandButton?.setAttribute("title", "Expand the studio to fill the window");
+  state.expandButton?.setAttribute("aria-label", "Expand the studio to fill the window");
+  if (home?.parent) {
+    if (home.nextSibling && home.nextSibling.parentNode === home.parent) {
+      home.parent.insertBefore(state.root, home.nextSibling);
+    } else {
+      home.parent.appendChild(state.root);
+    }
+  }
+  host.remove();
+  requestAnimationFrame(() => scheduleDraw(node));
+}
+
 function zoomBy(node, factor) {
   const state = node._h3t;
   const viewport = state.scroller;
@@ -11164,6 +11240,11 @@ function buildUI(node) {
     generateStatus: {},
     renderStatus: null,
     queueAllButton: null,
+    expandButton: null,
+    domWidget: null,
+    studioHost: null,
+    studioHome: null,
+    expandKey: null,
     confirmDialog: null,
     confirmGoButton: null,
     cancelButton: null,
@@ -11252,6 +11333,7 @@ function buildUI(node) {
           <button class="h3t-queue-all" data-act="queue-all" title="Queue every dirty shot; finished shots are reused from the hash cache">Queue all</button>
           <button data-act="cancel" title="Cancel the running ComfyUI queue; finished shots are kept for resume">Cancel</button>
           <button data-act="replan" title="Re-plan the shots from the prompt and apply the planned lengths">Re-plan</button>
+          <button data-act="expand" type="button" title="Expand the studio to fill the window" aria-label="Expand the studio to fill the window" aria-pressed="false">⛶</button>
         </div>
       </div>
     </div>
@@ -11450,6 +11532,7 @@ function buildUI(node) {
     </div>
   `;
   state.root = root;
+  state.expandButton = root.querySelector('[data-act="expand"]');
   state.canvas = root.querySelector(".h3t-canvas");
   state.meta = root.querySelector(".h3t-meta");
   state.fileState = root.querySelector(".h3t-file-state");
@@ -11585,6 +11668,7 @@ function buildUI(node) {
     hideOnZoom: false,
   });
   if (domWidget) domWidget.serialize = false;
+  state.domWidget = domWidget;
   // Every declared setting is drawn in its tab; the native widget stays in the
   // node only as the serialized value behind the control.
   for (const widgetItem of node.widgets || []) {
@@ -11742,6 +11826,7 @@ function buildUI(node) {
     // The one path that applies the newly planned lengths, so it asks first.
     requestReplan(node);
   });
+  state.expandButton?.addEventListener("click", () => toggleStudioExpanded(node));
   state.queueAllButton?.addEventListener("click", () => void queueNodeAction(node, "render"));
   state.cancelButton?.addEventListener("click", () => void cancelQueue(node));
   state.exportButton?.addEventListener("click", () => void queueNodeAction(node, "export"));
@@ -11866,6 +11951,7 @@ function buildUI(node) {
 
   const originalRemoved = node.onRemoved;
   node.onRemoved = function onRemoved() {
+    collapseStudioExpanded(node);
     stopPlayback(node, false);
     clearTimeout(state.planTimer);
     clearTimeout(state.writeTimer);
@@ -12278,6 +12364,7 @@ export {
   shotsOnVideoTrack,
   timelineCanvasHeight,
   toggleConnections,
+  toggleStudioExpanded,
   undoTimeline,
   videoLaneAtY,
   videoLaneTop,
