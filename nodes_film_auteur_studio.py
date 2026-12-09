@@ -587,8 +587,8 @@ def _ui_action(raw):
     """Split ``ui_action`` into its action word and its target.
 
     The editor queues one action per run. ``shot:<id>``, ``regenerate:<id>``,
-    ``upscale:<id>``, ``dlss:<id>``, ``asset:<key>:<name>``, ``voice:<name>``
-    and ``reset:<scope>`` carry a
+    ``upscale:<id>``, ``dlss:<id>``, ``asset:<key>:<name>``,
+    ``asset_edit:<json>``, ``voice:<name>`` and ``reset:<scope>`` carry a
     target; the aliases (``render_shot``, ``regenerate_asset``,
     ``regenerate_voice``) take the same target in the same place. Reading the
     word once here is what keeps an aliased action with a target from being
@@ -1327,6 +1327,8 @@ class FilmAuteurStudio(io.ComfyNode):
         needs_media = action not in (
             "export", "join", "write", "write_script", "reset", "preview",
             "split", "find_cuts",
+            # A revert only changes saved asset fields; it samples nothing.
+            "asset_revert", "revert_asset",
         )
         # Only a run that can render a clip loads the control patch: reference
         # and storyboard passes use the image model alone.
@@ -1818,6 +1820,47 @@ class FilmAuteurStudio(io.ComfyNode):
                 "[FilmAuteurStudio] reset %s: %d file(s) removed"
                 % (reset_scope or "references", removed)
             )
+            return io.NodeOutput(json.dumps([]), None)
+        if node_id and action in ("asset_edit", "edit_asset"):
+            # The pencil on a character or prop card: redraw that one picture
+            # from itself and the instruction, then publish the same card.
+            try:
+                _edit_asset(
+                    node_id=node_id, project=project, values=values, assets=assets,
+                    target=action_target, model=model,
+                    image_model=image_model,
+                    clip=clip, vae=video_vae, image_vae=image_vae,
+                    settings=kwargs,
+                )
+            finally:
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            print("[FilmAuteurStudio] asset edit finished; shot render skipped")
+            return io.NodeOutput(json.dumps([]), None)
+        if node_id and action in ("asset_revert", "revert_asset"):
+            # The Revert control: put the card back on the picture the edit
+            # saved beside its own, so a bad edit never destroys the original.
+            try:
+                _revert_asset(
+                    project=project, values=values, assets=assets,
+                    target=action_target,
+                )
+            finally:
+                project["assets"] = assets
+                _publish_project(node_id, project)
+                _publish_references(
+                    node_id, values, assets=assets,
+                    keyframes=assets.get("storyboards") or [],
+                    project_root=project.get("project_path") or "",
+                    prompt_links=True,
+                )
+            print("[FilmAuteurStudio] asset revert finished; shot render skipped")
             return io.NodeOutput(json.dumps([]), None)
         if node_id and action in ("asset", "regenerate_asset"):
             try:
@@ -2395,7 +2438,7 @@ def _register_project_root(project_path):
         _PROJECT_ROOTS.add(os.path.normcase(os.path.realpath(root)))
 
 
-def _output_paths(node_id, category, project_path=""):
+def _output_paths(node_id, category, project_path="", create=True):
     """Resolve one media category under the selected folder or ComfyUI output.
 
     The second return value is the legacy ComfyUI subfolder. It is empty for a
@@ -2407,14 +2450,16 @@ def _output_paths(node_id, category, project_path=""):
         if not relative:
             relative = "images/%s" % _safe_component(category, "assets")
         directory = os.path.join(root, *relative.split("/"))
-        os.makedirs(directory, exist_ok=True)
+        if create:
+            os.makedirs(directory, exist_ok=True)
         return directory, ""
     import folder_paths
     subfolder = "film_auteur_studio/%s/%s" % (
         _safe_component(node_id, "node"), _safe_component(category, "assets"),
     )
     directory = os.path.join(folder_paths.get_output_directory(), *subfolder.split("/"))
-    os.makedirs(directory, exist_ok=True)
+    if create:
+        os.makedirs(directory, exist_ok=True)
     return directory, subfolder
 
 
@@ -2871,11 +2916,15 @@ def _attach_shot_thumbnails(shots):
 
 
 def _save_image_asset(node_id, images, category, index, name, created_files=None,
-                      project_path=""):
+                      project_path="", filename=""):
     from PIL import Image
     array = _first_image_array(images)
     directory, subfolder = _output_paths(node_id, category, project_path)
-    filename = "%02d_%s.png" % (int(index), _safe_component(name, "asset"))
+    # An edit keeps the card's own file name, so its picture is replaced in
+    # place and its thumbnail is rebuilt beside it.
+    filename = str(filename or "").strip() or (
+        "%02d_%s.png" % (int(index), _safe_component(name, "asset"))
+    )
     path = os.path.join(directory, filename)
     thumb_path = os.path.join(directory, "%s_thumb.jpg" % os.path.splitext(filename)[0])
     if created_files is not None:
@@ -5624,7 +5673,14 @@ def _reference_hash(assets, keys=("character_list", "prop_list")):
     for key in keys:
         for asset in assets.get(key, []):
             if isinstance(asset, dict) and _asset_exists(asset):
-                parts.append("%s:%s" % (asset.get("name"), asset.get("hash")))
+                # A card edited in place keeps its generation key, so the edit
+                # is its own token: a dependent shot or storyboard rebuilds,
+                # while a later reference pass still reuses the edited file.
+                revision = str(asset.get("edit_revision") or "")
+                parts.append("%s:%s%s" % (
+                    asset.get("name"), asset.get("hash"),
+                    (":%s" % revision) if revision else "",
+                ))
     return _hash_text("|".join(parts))
 
 
@@ -7963,7 +8019,11 @@ def _storyboard_sheet_reference_assets(assets, panel_texts):
 def _storyboard_sheet_reference_key(pictures, chain=None):
     """What a sheet attaches, for its cache key."""
     parts = [
-        "%s:%s" % (asset.get("name"), asset.get("hash") or asset.get("file"))
+        "%s:%s%s" % (
+            asset.get("name"), asset.get("hash") or asset.get("file"),
+            (":%s" % asset.get("edit_revision"))
+            if asset.get("edit_revision") else "",
+        )
         for asset in pictures or ()
     ]
     if isinstance(chain, dict):
@@ -12044,6 +12104,7 @@ _TIMELINE_EDIT_ACTIONS = ("split", "find_cuts")
 #: the shared pass must not build the same text before it starts.
 _ASSET_GENERATION_ACTIONS = (
     "references", "generate_references", "storyboards", "generate_storyboards",
+    "asset_edit", "asset_revert",
 )
 
 
@@ -15129,6 +15190,450 @@ def _regenerate_character_voice(*, node_id, project, values, assets, target,
     return asset
 
 
+#: How far one instruction edit may move a generated still by default. A
+#: low value keeps the subject and the framing; the edit needs enough room to
+#: change what the instruction names. The pencil's Strength control can set
+#: any value in the range for one edit, so a weak or strong result can be
+#: corrected from the card.
+ASSET_EDIT_STRENGTH = 0.5
+ASSET_EDIT_MIN_STRENGTH = 0.05
+ASSET_EDIT_MAX_STRENGTH = 1.0
+ASSET_EDIT_MAX_INSTRUCTION = 300
+
+
+def _asset_edit_request(target):
+    """The pencil's action target as a clean request, or a message to the user.
+
+    The card sends one JSON object in ``ui_action`` because the instruction is
+    free text: a colon-separated string would split on the user's own colons.
+    """
+    text = str(target or "").strip()
+    if not text:
+        raise ValueError("type an instruction for the edit")
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        raise ValueError("the asset edit request is not valid JSON")
+    if not isinstance(data, dict):
+        raise ValueError("the asset edit request is not valid JSON")
+    key = str(data.get("key") or "").strip()
+    if key not in ("character_list", "prop_list"):
+        raise ValueError("choose a character or prop image to edit")
+    name = " ".join(str(data.get("name") or "").split())
+    if not name:
+        raise ValueError("choose an asset to edit")
+    instruction = " ".join(str(data.get("instruction") or "").split())
+    if not instruction:
+        raise ValueError("type an instruction for the edit")
+    if len(instruction) > ASSET_EDIT_MAX_INSTRUCTION:
+        raise ValueError(
+            "keep the edit instruction under %d characters"
+            % ASSET_EDIT_MAX_INSTRUCTION
+        )
+    strength = data.get("strength", ASSET_EDIT_STRENGTH)
+    if isinstance(strength, bool) or not isinstance(strength, (int, float)):
+        raise ValueError(
+            "the edit strength must be a number from %.2f to %.2f"
+            % (ASSET_EDIT_MIN_STRENGTH, ASSET_EDIT_MAX_STRENGTH)
+        )
+    try:
+        strength = float(strength)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(
+            "the edit strength must be a number from %.2f to %.2f"
+            % (ASSET_EDIT_MIN_STRENGTH, ASSET_EDIT_MAX_STRENGTH)
+        )
+    if (not math.isfinite(strength)
+            or not ASSET_EDIT_MIN_STRENGTH <= strength <= ASSET_EDIT_MAX_STRENGTH):
+        raise ValueError(
+            "the edit strength must be a number from %.2f to %.2f"
+            % (ASSET_EDIT_MIN_STRENGTH, ASSET_EDIT_MAX_STRENGTH)
+        )
+    return {
+        "key": key, "name": name, "instruction": instruction,
+        "strength": strength,
+    }
+
+
+def _asset_edit_prompt(instruction):
+    """The prompt of one instruction edit: keep the picture, change one thing."""
+    text = str(instruction or "").strip().rstrip(".!? ")
+    return (
+        "Edit this reference picture. %s. Keep the same subject, identity, "
+        "pose, framing, background and light. Change only what the instruction "
+        "asks for; do not add anything else." % text
+    )
+
+
+def _asset_edit_reference_weight(strength):
+    """The H3 Image reference weight for one edit strength.
+
+    A higher reference weight binds the still more to the card, so the
+    instruction changes less. Edit strength is the opposite, so it lowers the
+    weight; a small hold stays at the top of the range so the model always
+    starts from the card.
+    """
+    return round(max(0.05, 1.0 - float(strength)), 2)
+
+
+def _asset_card_for_edit(values, assets, key, name):
+    """The saved character or prop card a name points at, and its 1-based index."""
+    entries = _list_entries(values.get(key))
+    matches = [
+        entry for entry in entries
+        if entry["name"] == name or name in _entry_legacy_names(entry)
+    ]
+    if not matches:
+        raise ValueError("%s not found in %s" % (name, key))
+    identity = _entry_asset_identity(key, matches[0])
+    asset = next(
+        (
+            item for item in (assets.get(key) or [])
+            if isinstance(item, dict) and _asset_identity(key, item) == identity
+        ),
+        None,
+    )
+    if asset is None or not _asset_exists(asset):
+        raise ValueError("%s has no generated image to edit" % name)
+    return asset, entries.index(matches[0]) + 1
+
+
+def _asset_revert_request(target):
+    """The Revert control's target: the same JSON object without an instruction."""
+    text = str(target or "").strip()
+    if not text:
+        raise ValueError("choose an asset to revert")
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        raise ValueError("the asset revert request is not valid JSON")
+    if not isinstance(data, dict):
+        raise ValueError("the asset revert request is not valid JSON")
+    key = str(data.get("key") or "").strip()
+    if key not in ("character_list", "prop_list"):
+        raise ValueError("choose a character or prop image to revert")
+    name = " ".join(str(data.get("name") or "").split())
+    if not name:
+        raise ValueError("choose an asset to revert")
+    return {"key": key, "name": name}
+
+
+def _next_edit_filename(directory, index, name, serial):
+    """A fresh file name for one edit: the card's current picture is untouched."""
+    stem = "%02d_%s" % (int(index), _safe_component(name, "asset"))
+    serial = max(1, int(serial or 1))
+    while True:
+        filename = "%s~edit%d.png" % (stem, serial)
+        if not os.path.exists(os.path.join(directory, filename)):
+            return filename
+        serial += 1
+
+
+def _previous_picture_label(asset, history):
+    """What the picture a new edit pushes is, in words the card can show.
+
+    The first edit pushes the original picture. A later edit pushes the result
+    of the edit before it, so the instruction that made it is the name the
+    Revert confirmation uses.
+    """
+    if not history:
+        return "original picture"
+    instruction = " ".join(str(asset.get("edit_instruction") or "").split())
+    if instruction:
+        return "picture from “%s”" % instruction
+    return "previous edited picture"
+
+
+#: How many previous pictures one card keeps. The first is always the
+#: original; the latest edits follow it, so Revert can walk back.
+EDIT_HISTORY_LIMIT = 12
+#: Files an edit writes: `<stem>~edit<N>.png` and its thumbnail. Only these
+#: names are removed by the cleanup, never an original or a loaded picture.
+#: `~` never appears in a generated name (``_safe_component`` allows only
+#: letters, digits, ``-`` and ``_``), so a card called "edit1" cannot be
+#: mistaken for an edit file by the cleanup.
+_EDIT_FILE_RE = re.compile(r"^.+~edit\d+(?:_thumb)?\.(?:png|jpg)$", re.IGNORECASE)
+
+
+def _trim_edit_history(history):
+    """The history a card keeps, and the old entries a trim drops."""
+    entries = [entry for entry in (history or []) if isinstance(entry, dict)]
+    if len(entries) <= EDIT_HISTORY_LIMIT:
+        return entries, []
+    keep_recent = EDIT_HISTORY_LIMIT - 1
+    return (
+        entries[:1] + entries[-keep_recent:],
+        entries[1:-keep_recent],
+    )
+
+
+def _edit_picture_paths(entry):
+    """The absolute picture and thumbnail paths one history record names."""
+    if not isinstance(entry, dict):
+        return []
+    paths = []
+    for field in ("file", "thumb_file"):
+        path = _asset_path({"file": entry.get(field) or ""})
+        if path:
+            paths.append(os.path.abspath(path))
+    return paths
+
+
+def _delete_edit_pictures(entries, keep=()):
+    """Delete edit pictures that no card field or remaining history names."""
+    kept = {os.path.abspath(path) for path in keep if path}
+    seen = set()
+    removed = 0
+    for entry in entries or ():
+        for path in _edit_picture_paths(entry):
+            if path in kept or path in seen:
+                continue
+            seen.add(path)
+            if not _EDIT_FILE_RE.match(os.path.basename(path)):
+                continue
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                    removed += 1
+            except OSError as error:
+                print(
+                    "[FilmAuteurStudio] could not remove trimmed edit "
+                    "picture %s: %s" % (path, error)
+                )
+    return removed
+
+
+def _remove_edit_pictures(directory):
+    """Delete every edit picture in one folder; Reset uses this on its set.
+
+    Reset takes the whole set, so a folder scan is what catches every file a
+    revert or an older build could leave behind. The edit name is the marker,
+    and a non-edit file is never touched.
+    """
+    removed = 0
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return 0
+    for name in names:
+        if not _EDIT_FILE_RE.match(name):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                removed += 1
+        except OSError as error:
+            print(
+                "[FilmAuteurStudio] could not remove edit picture %s: %s"
+                % (path, error)
+            )
+    return removed
+
+
+def _restore_previous_edit(asset):
+    """Point a card at its previous picture; False when none is left.
+
+    An edit writes a new file and pushes the old record, so restoring is a
+    change of fields, not a copy: the old picture was never overwritten.
+    """
+    if not isinstance(asset, dict):
+        return False
+    history = [
+        entry for entry in (asset.get("edit_history") or [])
+        if isinstance(entry, dict)
+    ]
+    previous = None
+    while history:
+        candidate = history.pop()
+        if _asset_exists(candidate):
+            previous = candidate
+            break
+    if previous is None:
+        asset.pop("edit_history", None)
+        return False
+    for field in ("url", "file", "width", "height", "thumb", "thumb_file"):
+        if field in previous:
+            asset[field] = previous[field]
+    # The restored picture carries the strength that made it, so reopening
+    # the pencil shows that value instead of the default.
+    strength = previous.get("strength")
+    if strength is None:
+        asset.pop("edit_strength", None)
+    else:
+        try:
+            asset["edit_strength"] = min(
+                ASSET_EDIT_MAX_STRENGTH,
+                max(ASSET_EDIT_MIN_STRENGTH, float(strength)),
+            )
+        except (TypeError, ValueError):
+            asset.pop("edit_strength", None)
+    instruction = " ".join(str(previous.get("instruction") or "").split())
+    if instruction:
+        asset["edit_instruction"] = instruction
+    else:
+        asset.pop("edit_instruction", None)
+    # A revert changes the picture too, so dependent storyboards and shots
+    # must rebuild from the restored one.
+    asset["edit_revision"] = int(asset.get("edit_revision") or 0) + 1
+    if history:
+        asset["edit_history"] = history
+    else:
+        for field in ("edit_history", "edit_instruction", "edit_count"):
+            asset.pop(field, None)
+    return True
+
+
+def _edit_asset(*, node_id, project, values, assets, target, model,
+                image_model=None, clip, vae=None, image_vae=None, settings=None):
+    """Redraw one generated character or prop still from itself and a sentence.
+
+    The card's own picture is a reference picture in the same H3 Image pass
+    that draws a still, so the model starts from the card and changes what the
+    instruction names. Strength sets that pass's reference weight; there is no
+    pixel blend and no upscale pass. The saved file becomes the card's picture
+    and the old file is kept for Revert, while the card's cache key, seed and
+    prompt fields stay as they were, so a later Generate pass keeps the edit
+    instead of rebuilding the asset from its list entry.
+    """
+    request = _asset_edit_request(target)
+    key, name = request["key"], request["name"]
+    strength = request["strength"]
+    asset, index = _asset_card_for_edit(values, assets, key, name)
+    image_model = model if image_model is None else image_model
+    image_vae = vae if image_vae is None else image_vae
+    missing = [
+        name for name, value in (
+            ("image_model", image_model), ("clip", clip),
+            ("image_vae", image_vae),
+        ) if value is None
+    ]
+    if missing:
+        raise ValueError(
+            "editing a generated asset needs " + ", ".join(missing)
+            + " connected to the node"
+        )
+    source = _load_asset_tensor(asset)
+    prompt = _asset_edit_prompt(request["instruction"])
+    edit_settings = dict(settings if isinstance(settings, dict) else {})
+    reference_weight = _asset_edit_reference_weight(strength)
+    print(
+        "[FilmAuteurStudio] editing %s %s at strength %.2f: %s"
+        % ("character" if key == "character_list" else "prop", name,
+           strength, request["instruction"])
+    )
+    # Use the same H3 Image path as a character or prop still: the card is
+    # the reference picture, the instruction is the prompt, and the model
+    # builds a new still with the card as its base. The strength is the
+    # pass's reference weight, not a blend of two finished pictures, and no
+    # upscale pass is used.
+    edited = _run_h3_image_pass(
+        model=image_model, clip=clip, vae=image_vae,
+        prompt=prompt, refs=source, seed=secrets.randbits(63),
+        settings=edit_settings,
+        aspect_ratio=REFERENCE_IMAGE_ASPECT,
+        reference_weight=reference_weight,
+        dlss=False,
+    )
+    # The new picture is written beside the card's current one, never over
+    # it: the old file stays on disk and Revert can point the card back.
+    previous = {
+        field: asset.get(field)
+        for field in ("url", "file", "width", "height", "thumb", "thumb_file")
+        if field in asset
+    }
+    history = [
+        entry for entry in (asset.get("edit_history") or [])
+        if isinstance(entry, dict)
+    ]
+    previous["label"] = _previous_picture_label(asset, history)
+    # The instruction that made this picture travels with it, so a revert can
+    # put both the picture and its own name back before another edit runs.
+    previous["instruction"] = str(asset.get("edit_instruction") or "")
+    if "edit_strength" in asset:
+        previous["strength"] = asset["edit_strength"]
+    history.append(previous)
+    # Keep the first picture (the generated original) and the recent edits,
+    # so a long chain cannot grow the project file without a bound.
+    history, dropped = _trim_edit_history(history)
+    serial = int(asset.get("edit_count") or 0) + 1
+    directory, _subfolder = _output_paths(
+        node_id, key, project.get("project_path") or "",
+    )
+    saved = _save_image_asset(
+        node_id, edited, key, index, name,
+        project_path=project.get("project_path") or "",
+        filename=_next_edit_filename(directory, index, name, serial),
+    )
+    for field in ("url", "file", "width", "height", "thumb", "thumb_file"):
+        if field in saved:
+            asset[field] = saved[field]
+    asset["edit_history"] = history
+    if dropped:
+        # A trimmed entry is no longer on the card, so its files are garbage.
+        kept_paths = _edit_picture_paths({
+            "file": asset.get("file"),
+            "thumb_file": asset.get("thumb_file"),
+        })
+        for entry in history:
+            kept_paths.extend(_edit_picture_paths(entry))
+        removed = _delete_edit_pictures(dropped, keep=kept_paths)
+        if removed:
+            print(
+                "[FilmAuteurStudio] removed %d trimmed edit picture(s)"
+                % removed
+            )
+    asset["edit_instruction"] = request["instruction"]
+    asset["edit_strength"] = strength
+    asset["edit_count"] = serial
+    # Dependent storyboards and shots keep their cache keys otherwise, and
+    # would stay on the picture this edit replaced.
+    asset["edit_revision"] = int(asset.get("edit_revision") or 0) + 1
+    project["assets"] = assets
+    print(
+        "[FilmAuteurStudio] %s edited: %s (%d edit%s)"
+        % (name, asset.get("file") or "", serial,
+           "" if serial == 1 else "s")
+    )
+    return asset
+
+
+def _revert_asset(*, project, values, assets, target):
+    """Put one edited character or prop card back on its previous picture."""
+    request = _asset_revert_request(target)
+    asset, _index = _asset_card_for_edit(
+        values, assets, request["key"], request["name"],
+    )
+    # The picture the revert replaces is not kept as a redo state, so remove
+    # its file rather than leaving it unreferenced in the project folder.
+    replaced = {
+        "file": asset.get("file"),
+        "thumb_file": asset.get("thumb_file"),
+    }
+    if not _restore_previous_edit(asset):
+        raise ValueError(
+            "%s has no earlier picture to restore" % request["name"]
+        )
+    kept = _edit_picture_paths({
+        "file": asset.get("file"),
+        "thumb_file": asset.get("thumb_file"),
+    })
+    for entry in asset.get("edit_history") or []:
+        kept.extend(_edit_picture_paths(entry))
+    removed = _delete_edit_pictures([replaced], keep=kept)
+    if removed:
+        print(
+            "[FilmAuteurStudio] removed %d reverted edit picture(s)"
+            % removed
+        )
+    project["assets"] = assets
+    print(
+        "[FilmAuteurStudio] %s reverted to its previous picture: %s"
+        % (request["name"], asset.get("file") or "")
+    )
+    return asset
+
+
 def _regenerate_asset(*, node_id, project, values, assets, target, model,
                       image_model=None, location_model=None, clip, vae, audio_vae,
                       image_vae=None, seed, steps, sampler_name, scheduler,
@@ -17536,8 +18041,29 @@ def _reset_generated_assets(*, node_id, project, assets, scope):
             "reset takes references or storyboards, not %s"
             % (scope or "nothing")
         )
-    removed = _clear_asset_folders(
-        node_id, project.get("project_path") or "", _RESET_MEDIA[scope],
+    project_path = project.get("project_path") or ""
+    root = _clean_project_path(project_path)
+    # Reset takes the whole set, so every edit picture in the two image
+    # folders is unreferenced. Remove them first, then remove the folders;
+    # the scan also catches a file an earlier revert could not delete.
+    edit_removed = 0
+    if not root or _allowed_project_file(root):
+        for key in keys:
+            if key not in ("character_list", "prop_list"):
+                continue
+            try:
+                directory, _subfolder = _output_paths(
+                    node_id, key, project_path, create=False,
+                )
+            except Exception as error:
+                print(
+                    "[FilmAuteurStudio] could not scan %s for edit pictures: %s"
+                    % (key, error)
+                )
+                continue
+            edit_removed += _remove_edit_pictures(directory)
+    removed = edit_removed + _clear_asset_folders(
+        node_id, project_path, _RESET_MEDIA[scope],
     )
     for key in keys:
         assets[key] = []

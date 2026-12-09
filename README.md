@@ -129,7 +129,17 @@ instructions control of its own:
   and the new screenplay plans the film from scratch.
 - **Assets** — one card per character, prop and location, with a named placeholder for each asset
   that has not been generated yet. **Generate References** builds the whole set; each thumbnail has a ↻
-  that re-rolls just that image with a new seed. A 📁 on any thumbnail or placeholder loads a stored
+  that re-rolls just that image with a new seed. A ✎ at the end of a character's or prop's name row
+  opens a one-line edit: the instruction, such as “remove the hand from the image”, sends that card's
+  own picture as the reference picture to the same H3 Image pass that draws a still, so the model starts
+  from the card and changes what the sentence names. A **Strength** slider sets how strongly the H3 Image
+  pass follows the card: 0.5 is the default, lower keeps more of the picture, and higher changes more.
+  Reopening the pencil shows the strength that made the current picture, so a weak edit can be
+  corrected with one change. The edit is written to a new file and the old picture is kept; a **Revert** control on that
+  card asks first, names the picture that comes back, then puts it back and removes the edited picture.
+  A trimmed history removes the old edit pictures it drops, and Reset removes every edit picture in the
+  set. The card keeps its prompt and cache key, so a later Generate pass keeps the edit.
+  A 📁 on any thumbnail or placeholder loads a stored
   image for that asset: the server copies it into the project folder, and that card keeps the copy until
   its ↻ or **Reset** replaces or removes it, so generating the rest of the set leaves it alone. On a place
   used at more than one time of day, the untimed placeholder fills a plate for each hour; a plate that
