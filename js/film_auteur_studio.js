@@ -768,7 +768,7 @@ const TAB_HELP = {
       `${CONTROL_LABELS.generateReferences} builds assets for the writer's lists; anything not built yet stays as a placeholder.`,
       `Assets Reset, beside ${CONTROL_LABELS.generateReferences}, asks first before wiping every generated reference and locked AI voice from ComfyUI and disk; the screenplay, shot list and timeline stay, and the next ${CONTROL_LABELS.generateReferences} run renders a fresh batch.`,
       "Click a finished thumbnail to view it fullscreen, or ↻ to regenerate just that asset with a new seed.",
-      "✎ at the end of a character's or prop's name row redraws that same picture with a written instruction, such as “remove the hand from the image”. The card's picture is the reference picture of the same H3 Image pass that draws a still, so the model starts from it. The Strength slider sets how strongly the H3 Image pass follows the card; 0.5 is the default, higher lets the instruction change more, and lower keeps more of the picture. Reopening the pencil shows the value that made the current picture. It writes a new file and keeps the old one, and the Revert control beside it asks first, names the returning picture, then puts that picture back and removes the edited one.",
+      "✎ at the end of a character's or prop's name row redraws that same picture with a written instruction, such as “remove the hand from the image”. The card's picture is <Picture 1> of the same H3 Image pass that draws a still. The edit prompt defines the subject as <Subject 1>, states what stays and what changes, and keeps a character card's four panels. The pass renders at the card's own size, so the edit keeps the picture's shape. The edit always runs at full strength, because a lower strength does not change the picture. It writes a new file and keeps the old one, and the undo control beside it asks first, names the returning picture, then puts that picture back and removes the edited one.",
       "Each generated character's voice selector sits in that character's card, under its thumbnail and name.",
       "Load local voice file... in that selector opens a file browser; the server copies the chosen audio into ComfyUI's input folder and uses it as that character's reference.",
       "The Audio Drive dropdown can stay Off, follow the audio loaded for Script Mode, or load its own audio file; each chosen file is copied into the project folder, and the track replaces every character's locked voice and drives the performance.",
@@ -999,10 +999,6 @@ const CSS = `
 .h3t-edit-card p{margin:0;color:#aab6c8;font-size:11.5px;line-height:1.5}
 .h3t-edit-input{width:100%;box-sizing:border-box;min-height:64px;resize:vertical;background:#0e1218;border:1px solid #333c4a;border-radius:5px;color:#e3e9f3;padding:7px 8px;font:11.5px/1.45 inherit}
 .h3t-edit-input:focus{outline:none;border-color:#54749c}
-.h3t-edit-strength{display:flex;align-items:center;gap:8px;color:#aab6c8;font-size:11px}
-.h3t-edit-strength span{flex:0 0 52px}
-.h3t-edit-strength input{flex:1;min-width:0;accent-color:#3f8f63;cursor:pointer}
-.h3t-edit-strength output{flex:0 0 34px;text-align:right;color:#e3e9f3;font-variant-numeric:tabular-nums}
 .h3t-edit-card .h3t-edit-hint{color:#7f8b9d;font-size:10.5px}
 .h3t-edit-status{min-height:14px;color:#e0b36a;font-size:10.5px;line-height:1.35}
 .h3t-dir-dialog{position:absolute;inset:0;z-index:80;display:none;align-items:center;justify-content:center;background:rgba(6,8,11,.82);padding:18px;box-sizing:border-box}
@@ -1473,7 +1469,7 @@ const CSS = `
 .h3t-ref-edit{flex:0 0 auto;width:22px;height:22px;padding:0;border:1px solid #3b4657;border-radius:4px;background:#232933;color:#cfd6e2;font-size:12px;line-height:20px;cursor:pointer}
 .h3t-ref-edit:hover{background:#2a3a55;border-color:#5877a8;color:#fff}
 .h3t-ref-edit:disabled{opacity:.4;cursor:default}
-.h3t-ref-revert{flex:0 0 auto;height:22px;padding:0 7px;border:1px solid #5a4a2b;border-radius:4px;background:#2a2416;color:#e0c88a;font:600 10px/20px inherit;cursor:pointer}
+.h3t-ref-revert{flex:0 0 auto;width:22px;height:22px;padding:0;border:1px solid #5a4a2b;border-radius:4px;background:#2a2416;color:#e0c88a;font-size:13px;line-height:20px;cursor:pointer}
 .h3t-ref-revert:hover{background:#3a3120;border-color:#8a7440;color:#fff3cf}
 .h3t-ref-revert:disabled{opacity:.4;cursor:default}
 .h3t-asset-progress{position:absolute;left:0;right:0;bottom:0;z-index:4;display:flex;align-items:center;gap:6px;padding:4px 6px;background:linear-gradient(180deg,rgba(8,10,14,0),rgba(8,10,14,.88));box-sizing:border-box;pointer-events:none}
@@ -4906,7 +4902,7 @@ async function queueNodeAction(node, action, target = "") {
       : action === "split" ? `Cutting ${label} at the playhead...`
         : action === "find_cuts" ? `Scanning ${label} for hard cuts...`
           : action === "asset_edit" ? `Editing ${label}...`
-          : action === "asset_revert" ? `Reverting ${label}...`
+          : action === "asset_revert" ? `Undoing ${label}...`
           : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
   const actionWidget = widget(node, "ui_action");
   node._h3tQueuedAction = queuedAction;
@@ -4930,7 +4926,7 @@ async function queueNodeAction(node, action, target = "") {
       : renderAll ? "Queued all shots."
       : action === "export" ? "Queued export."
         : action === "asset_edit" ? `Queued the edit of ${label}.`
-        : action === "asset_revert" ? `Queued the revert of ${label}.`
+        : action === "asset_revert" ? `Queued the undo of ${label}.`
         : action === "split" ? `Queued the cut of ${label} at the playhead.`
           : action === "find_cuts" ? `Queued a hard-cut scan of ${label}.`
             : `Queued ${label}.`;
@@ -10418,9 +10414,6 @@ function referenceRegenerateButton(node, item, asset, name) {
 // instruction. Places are not offered: their card is an orbit video, not one
 // still, so an edit would have to rebuild the clip as well.
 const ASSET_EDIT_LIMIT = 300;
-const ASSET_EDIT_STRENGTH = 0.5;
-const ASSET_EDIT_MIN_STRENGTH = 0.05;
-const ASSET_EDIT_MAX_STRENGTH = 1;
 
 function assetEditTarget(item, asset, name) {
   if (!asset || !String(asset.url || "").trim()) return null;
@@ -10447,27 +10440,18 @@ function assetRevertMessage(asset) {
   return `The ${label} will come back to this card. The edited picture is removed.`;
 }
 
-function assetEditStrength(value) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return ASSET_EDIT_STRENGTH;
-  return Math.min(
-    ASSET_EDIT_MAX_STRENGTH,
-    Math.max(ASSET_EDIT_MIN_STRENGTH, Math.round(number * 100) / 100),
-  );
-}
-
-function assetEditAction(target, instruction, strength = ASSET_EDIT_STRENGTH) {
+function assetEditAction(target, instruction) {
   const text = String(instruction || "").replace(/\s+/g, " ").trim().slice(0, ASSET_EDIT_LIMIT);
   if (!target?.key || !target?.name || !text) return "";
+  // The edit is locked to full strength, so the payload carries no strength.
   return JSON.stringify({
     key: target.key,
     name: target.name,
     instruction: text,
-    strength: assetEditStrength(strength),
   });
 }
 
-function openAssetEdit(node, target, strength = ASSET_EDIT_STRENGTH) {
+function openAssetEdit(node, target) {
   const state = node?._h3t;
   if (!state?.editDialog || !target) return;
   state.editTarget = target;
@@ -10475,11 +10459,6 @@ function openAssetEdit(node, target, strength = ASSET_EDIT_STRENGTH) {
   if (state.editInput) {
     state.editInput.value = "";
     state.editInput.placeholder = "e.g. Remove the hand from the image";
-  }
-  const prior = assetEditStrength(strength);
-  if (state.editStrength) state.editStrength.value = String(prior);
-  if (state.editStrengthValue) {
-    state.editStrengthValue.textContent = prior.toFixed(2);
   }
   if (state.editStatus) state.editStatus.textContent = "";
   state.editDialog.dataset.open = "1";
@@ -10509,8 +10488,7 @@ async function applyAssetEdit(node) {
     if (state.editStatus) state.editStatus.textContent = "Wait for the running pass to finish.";
     return;
   }
-  const strength = state.editStrength?.value || ASSET_EDIT_STRENGTH;
-  const payload = assetEditAction(target, instruction, strength);
+  const payload = assetEditAction(target, instruction);
   if (!payload) {
     if (state.editStatus) state.editStatus.textContent = "The instruction could not be read.";
     return;
@@ -10531,7 +10509,7 @@ function referenceEditButton(node, item, asset, name) {
   button.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openAssetEdit(node, target, asset?.edit_strength);
+    openAssetEdit(node, target);
   });
   return button;
 }
@@ -10539,21 +10517,21 @@ function referenceEditButton(node, item, asset, name) {
 function referenceRevertButton(node, item, asset, name) {
   const target = assetRevertTarget(item, asset, name);
   if (!target) return null;
-  const button = el("button", "h3t-ref-revert", "Revert");
+  const button = el("button", "h3t-ref-revert", "↶");
   button.type = "button";
-  button.title = `Revert ${target.name} to the picture before its last edit`;
+  button.title = `Undo the last edit on ${target.name}`;
   button.setAttribute("aria-label", button.title);
   button.addEventListener("pointerdown", (event) => event.stopPropagation());
   button.addEventListener("dblclick", (event) => event.stopPropagation());
   button.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    // Revert changes what the card shows, so a single click must ask first
+    // Undo changes what the card shows, so a single click must ask first
     // and name the picture that takes the edited one's place.
     openConfirm(node, {
-      title: `Revert ${target.name}?`,
+      title: `Undo the last edit on ${target.name}?`,
       body: assetRevertMessage(asset),
-      confirmLabel: "Revert",
+      confirmLabel: "Undo",
       onConfirm: () => {
         closeConfirm(node);
         const payload = assetRevertAction(target);
@@ -12672,8 +12650,6 @@ function buildUI(node) {
     editDialog: null,
     editTitle: null,
     editInput: null,
-    editStrength: null,
-    editStrengthValue: null,
     editStatus: null,
     editTarget: null,
     cancelButton: null,
@@ -12900,12 +12876,7 @@ function buildUI(node) {
         <b class="h3t-edit-title">Edit asset</b>
         <p>This redraws the same picture from itself, not from a new seed. Say what to change and press Apply.</p>
         <textarea class="h3t-edit-input" rows="3" maxlength="300" spellcheck="false" placeholder="e.g. Remove the hand from the image" aria-label="Edit instruction"></textarea>
-        <label class="h3t-edit-strength">
-          <span>Strength</span>
-          <input class="h3t-edit-strength-input" type="range" min="0.05" max="1" step="0.05" value="0.5" aria-label="Edit strength">
-          <output class="h3t-edit-strength-value">0.50</output>
-        </label>
-        <p class="h3t-edit-hint">An edited card shows the strength that made its current picture. 0.5 is the default; lower keeps more, higher changes more.</p>
+        <p class="h3t-edit-hint">The edit redraws <Picture 1> at the card's own size and keeps its shape. It always runs at full strength, because a lower strength does not change the picture.</p>
         <div class="h3t-edit-status" role="status"></div>
         <div class="h3t-confirm-actions">
           <button data-act="edit-cancel" type="button">Cancel</button>
@@ -13089,8 +13060,6 @@ function buildUI(node) {
   state.editDialog = root.querySelector(".h3t-edit");
   state.editTitle = state.editDialog?.querySelector(".h3t-edit-title");
   state.editInput = state.editDialog?.querySelector(".h3t-edit-input");
-  state.editStrength = state.editDialog?.querySelector(".h3t-edit-strength-input");
-  state.editStrengthValue = state.editDialog?.querySelector(".h3t-edit-strength-value");
   state.editStatus = state.editDialog?.querySelector(".h3t-edit-status");
   state.transitionMenu = root.querySelector(".h3t-transition-menu");
   state.transitionTitle = state.transitionMenu?.querySelector('[data-role="transition-title"]');
@@ -13285,11 +13254,6 @@ function buildUI(node) {
     if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
     event.preventDefault();
     void applyAssetEdit(node);
-  });
-  state.editStrength?.addEventListener("input", () => {
-    if (state.editStrengthValue) {
-      state.editStrengthValue.textContent = Number(state.editStrength.value).toFixed(2);
-    }
   });
 
   root.querySelector('[data-act="dir-close"]').addEventListener("click", () => closeDirectoryPicker(node));
