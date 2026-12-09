@@ -2454,6 +2454,241 @@ def _style_block(preset, custom_style=""):
     return _collapse(custom_style or "")
 
 
+# A preset describes both the look of the frame and, in many cases, the people
+# in it. The shared shot-list style is read by every shot, so a sentence such
+# as "real people" pulls a person into a shot that has none. These helpers
+# split a style into a look (no person or body wording) and the cast sentences
+# that belong only to shots which name a character. The full preset still
+# styles the screenplay and the character reference sheets.
+_STYLE_CUE_RE = re.compile(
+    r"\b(?:people|persons?|humans?|characters?|subjects?|figures?|actors?|"
+    r"actresses?|men|women|man|woman|children|child|family|families|"
+    r"skin|faces?|eyes?|hair|hands?|fingers?|arms?|arm['\u2019]s|"
+    r"bodies|body|shoulders?|clothing|wardrobe|costumes?|anatomy|"
+    r"thumb|thumbprints?|fingerprints?|sweat|blood|stubble|handling|"
+    r"portraits?|likeness|hand-?held)\b",
+    re.IGNORECASE,
+)
+# These are not people cues even though they contain a body word.
+_STYLE_SAFE_RE = re.compile(
+    r"\b(?:hand[- ](?:made|painted|drawn|printed|crafted|cut|mixed|altered|"
+    r"felted|fabricated|tinted|wrought|placed|animated|manipulated|built)|"
+    r"by hand|man[- ]made|hair in the gate|hair and emulsion|per face|"
+    r"eye[- ]level|eye[- ]line|armatured|body of water)\b",
+    re.IGNORECASE,
+)
+_STYLE_NEGATIVE_CUE_RE = re.compile(
+    r"\b(?:no|without|never)\s+(?:any\s+)?(?:people|persons?|humans?|"
+    r"characters?|figures?)\b",
+    re.IGNORECASE,
+)
+
+# Rewrite a mixed sentence so its look survives in a shot with no people. The
+# original sentence still travels in the cast layer, so a character shot keeps
+# the full wording. Only the visual meaning changes: a skin tone becomes a
+# colour tone, a distant subject becomes a distant plane, and so on.
+_STYLE_LOOK_REPLACEMENTS = (
+    ("Skin shows real pores, fine facial hair, tiny blemishes and true subsurface scattering",
+     "Surfaces show fine texture, tiny variations and true light scattering"),
+    ("how it creases on a moving body", "how it creases in motion"),
+    ("true skin tones", "true colour tones"),
+    ("Every shot reads as captured footage of real people in a real place",
+     "Every frame reads as captured footage of a real place"),
+    ("with no people, ", ""),
+    ("with no figures, sets or recognisable objects",
+     "with no sets or recognisable objects"),
+    ("Figures are elongated and decorative", "Line work is elongated and decorative"),
+    ("stylised waves, clouds and figures", "stylised waves, clouds and forms"),
+    ("forming silhouetted figures and landscapes",
+     "forming silhouetted shapes and landscapes"),
+    ("figures as black cut-paper or jointed puppet shapes",
+     "black cut-paper or jointed puppet shapes"),
+    ("silhouetted figures", "silhouetted shapes"),
+    ("Figures are silhouetted", "Shapes are silhouetted"),
+    ("crowd forms multiplied", "repeated forms multiplied"),
+    ("carving figures out of near-total darkness",
+     "carving forms out of near-total darkness"),
+    ("faces emerge half-lit", "edges emerge half-lit"),
+    ("subject dissolves into atmosphere", "form dissolves into atmosphere"),
+    ("key on the subject", "key on the main form"),
+    ("a distant subject", "a distant plane"),
+    ("warm skin pushed orange", "warm highlights pushed orange"),
+    ("glowing skin", "glowing highlights"),
+    ("unretouched faces", "unretouched texture"),
+    ("shot at human scale so people look small beside them",
+     "shot at architectural scale so the machines feel vast"),
+    ("Characters are stylized CG models with appealing rounded proportions, "
+     "large expressive eyes, simplified faces and clean silhouettes",
+     "The design uses appealing rounded proportions, large expressive shapes "
+     "and clean silhouettes"),
+    ("skin is smooth and softly shaded with a subtle warm subsurface glow, "
+     "hair and fur are groomed clumps rather than strands, and clothing is "
+     "simplified cloth",
+     "surfaces are smooth and softly shaded with a subtle warm glow, fur and "
+     "fibres are groomed clumps rather than strands, and cloth is simplified"),
+    ("no real skin texture", "no realistic surface texture"),
+    ("no realistic skin", "no realistic surface detail"),
+    ("no real skin", "no realistic surface detail"),
+    ("Characters have small bead or embroidered eyes, stitched seams and "
+     "simple felt clothing with visible blanket stitches",
+     "Details use small bead or embroidered accents, stitched seams and "
+     "simple felt pieces with visible blanket stitches"),
+    ("Characters are jointed paper puppets with visible rivets, brass "
+     "fasteners or glued tabs at the shoulders, hips and knees",
+     "Jointed paper forms have visible rivets, brass fasteners or glued tabs "
+     "at the joints"),
+    ("Every character, creature, prop and set is built",
+     "Every prop and set element is built"),
+    ("Every character, prop and set element", "Every prop and set element"),
+    ("Characters are gentle and simplified, described by shape and wash "
+     "rather than anatomy",
+     "Forms are gentle and simplified, described by shape and wash rather "
+     "than fine detail"),
+    ("Characters are inked on cels", "The artwork is inked on cels"),
+    ("never a gradient on the figure", "never a gradient on a form"),
+    ("character paint", "cel paint"),
+    ("Characters and sets are drawn", "The drawing uses"),
+    ("Characters are drawn with confident clean line work",
+     "The drawing uses confident clean line work"),
+    ("Characters have long-limbed proportions, sharp angular faces, big "
+     "reflective eyes and spiky or voluminous hair built from flat shapes",
+     "The drawing uses long-limbed proportions, sharp angular shapes, big "
+     "reflective highlights and spiky or voluminous forms built from flat shapes"),
+    ("characters drawn with warm, simple, rounded line work and expressive "
+     "open faces",
+     "line work is warm, simple and rounded, with expressive open shapes"),
+    ("Characters are small sprites with readable silhouettes, short idle "
+     "loops, chunky shaded forms and expressive tiny faces",
+     "Sprites are small, with readable silhouettes, short idle loops, chunky "
+     "shaded forms and expressive tiny details"),
+    ("live actors moved frame by frame like stop-motion puppets",
+     "live-action footage moved frame by frame like stop-motion puppets"),
+    ("People float, teleport and glide", "Forms float, teleport and glide"),
+    ("live-action footage traced frame by frame into drawn figures, keeping "
+     "real human motion",
+     "live-action footage traced frame by frame into drawn artwork, keeping "
+     "naturalistic motion"),
+    ("Silhouettes and movement are naturalistic", "Movement is naturalistic"),
+    ("pale faces", "pale highlights"),
+    ("faces are small and indistinct", "details are small and indistinct"),
+    ("Skin is warm, blacks are lifted", "Highlights are warm, blacks are lifted"),
+    ("Skin goes waxy and pale", "Highlights go waxy and pale"),
+    ("vivid skin", "vivid highlights"),
+    ("glowing eyes", "glowing highlights"),
+    ("a hand draws and writes in real time",
+     "drawing and writing happen in real time"),
+    ("noodle limbs with no elbows or knees, pie-cut eyes, white gloves, "
+     "bouncing exaggerated motion and simple round bodies",
+     "noodle-like curves, round shapes, white accents and bouncing "
+     "exaggerated motion"),
+    ("cartoonish figures", "cartoonish forms"),
+    ("a person floating, an object breathing",
+     "an object floating, another object breathing"),
+    ("a family in the yard", "a yard"),
+    ("the camera briefly losing its subject",
+     "the camera briefly losing its framing"),
+    ("working lives in real locations", "real locations"),
+    ("unglamorous wardrobe and unretouched faces", "unglamorous texture"),
+    ("costumes, hair and sets", "textiles, adornment and sets"),
+    ("unglamorous wardrobe and unretouched texture", "unglamorous texture"),
+    ("objects and faces broken into faceted planes",
+     "objects and forms broken into faceted planes"),
+    ("green faces", "green forms"),
+    ("so figures glow amber", "so shapes glow amber"),
+    ("assembled into characters and sets", "assembled into forms and sets"),
+    ("with fingers and tools", "with tools"),
+    ("finger and brush marks", "tool and brush marks"),
+    ("smudged thumb shading", "smudged shading"),
+    ("visible thumbprints, tool gouges, fingerprints",
+     "visible tool gouges and surface marks"),
+    ("mixing and fingerprints", "mixing and surface marks"),
+    ("lurid red blood", "lurid red accents"),
+    ("sweat drops", "moisture drops"),
+    ("dust, sweat, ponchos and stubble", "dust, ponchos and worn leather"),
+    ("surfaces show handling", "surfaces show wear"),
+    ("Sets and characters are single sheets", "Sets and forms are single sheets"),
+    ("fabric clothing", "fabric covering"),
+    ("Caricature: faces and bodies exaggerated to a comic extreme, with "
+     "oversized noses, chins and hands while the likeness stays recognisable",
+     "Caricature: shapes exaggerated to a comic extreme, with oversized "
+     "features while the form stays recognisable"),
+    ("Chibi and kawaii character design: oversized heads, tiny bodies, huge "
+     "sparkling eyes, rounded stubby limbs and simplified features in soft "
+     "pastel candy colours",
+     "Chibi and kawaii design: oversized shapes, tiny proportions, huge "
+     "sparkling highlights, rounded stubby forms and simplified detail in "
+     "soft pastel candy colours"),
+    ("Raw handheld documentary footage captured on a small consumer camera "
+     "or phone.",
+     "Raw documentary footage captured on a small consumer camera."),
+    ("A single continuous take held at arm's length with visible hand shake, "
+     "imperfect framing, late reframes and hunt-for-focus",
+     "A single locked-off plate with steady framing and deep focus"),
+    ("Everything is unstaged and unglamorous: real people with unretouched "
+     "skin, sweat, wrinkles and rumpled everyday clothing, and real rooms",
+     "Everything is unstaged and unglamorous: real rooms"),
+    ("handheld or on a lightweight tripod", "on a lightweight tripod or a small rig"),
+    ("Movement is handheld with awkward zooms",
+     "Movement is loose with awkward zooms"),
+    ("handheld spontaneity", "spontaneous framing"),
+    ("Cinema-verite and found-footage variants keep the same unstaged "
+     "handheld capture.",
+     "Cinema-verite and found-footage variants keep the same unstaged "
+     "documentary capture."),
+)
+
+
+def _style_has_cue(sentence):
+    """True when a sentence names a person or a body part."""
+    probe = _STYLE_SAFE_RE.sub(" ", str(sentence or ""))
+    return bool(_STYLE_CUE_RE.search(probe))
+
+
+def _style_neutral(sentence):
+    """One sentence with its person wording replaced by look wording."""
+    text = str(sentence or "")
+    for old, new in _STYLE_LOOK_REPLACEMENTS:
+        text = re.sub(re.escape(old), new, text, flags=re.IGNORECASE)
+    return _collapse(text)
+
+
+def _style_layers(text):
+    """(look, cast) of one style text.
+
+    The look keeps every sentence a shot without people can use, with mixed
+    sentences rewritten to remove the person wording. The cast keeps the
+    original person sentences for the shots that do name a character. A
+    sentence that says there are no people is kept as look wording only, so
+    it cannot contradict a character shot.
+    """
+    clean = _collapse(text)
+    if not clean:
+        return "", ""
+    look, cast = [], []
+    for sentence in re.split(r"(?<=[.!?])\s+", clean):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if _STYLE_NEGATIVE_CUE_RE.search(sentence):
+            neutral = _style_neutral(sentence)
+            if not _style_has_cue(neutral):
+                look.append(neutral)
+            continue
+        if not _style_has_cue(sentence):
+            look.append(sentence)
+            continue
+        cast.append(sentence)
+        neutral = _style_neutral(sentence)
+        if neutral != sentence and not _style_has_cue(neutral):
+            look.append(neutral)
+    return _collapse(" ".join(look)), _collapse(" ".join(cast))
+
+
+def _style_look(text):
+    """The part of a style a shot with no people can use."""
+    return _style_layers(text)[0]
+
+
 _STYLE_FIRST_SENTENCE_RE = re.compile(r"^(.+?[.!?])(?:\s|$)")
 # Long enough to describe a look in one breath, short enough to sit under the dropdown.
 _STYLE_DESCRIPTION_MAX = 180
@@ -2659,8 +2894,13 @@ def _continuity_clause(shot, max_words=28):
     return _short_desc(text, max_words)
 
 
-def _shot_prompt_line(number, camera, action, continuity="", heading=""):
-    """'[Shot N] [scene heading.] <camera phrase> as <action>' — one H3 shot-list line."""
+def _shot_prompt_line(number, camera, action, continuity="", heading="", style=""):
+    """'[Shot N] [scene heading.] <camera phrase> as <action>' — one H3 shot-list line.
+
+    ``style`` carries the cast wording of a style preset. It is added only to
+    shots that name a character, so a style sentence about people cannot leak
+    into a shot that has none.
+    """
     body = _lower_first(_collapse(action).strip(" ."))
     head = _collapse(heading).strip(" .")
     prefix = f"{head}. " if head else ""
@@ -2678,6 +2918,9 @@ def _shot_prompt_line(number, camera, action, continuity="", heading=""):
     keep = _collapse(continuity).strip(" .;,")
     if keep:
         line += f" Continuity holds: {_lower_first(keep)}."
+    cast = _collapse(style).strip(" .")
+    if cast:
+        line = line.rstrip(".") + f". {cast}."
     return line
 
 
@@ -3634,6 +3877,20 @@ def _continuation_camera(previous_camera):
     return f"Static shot, {_CAMERA_SIZE_TEXT[stepped]}, {_CAMERA_ANGLE_TAIL[angle]}."
 
 
+def _shot_names_character(shot, rx, lookup):
+    """True when the shot's own cast or text names a registered character."""
+    lookup = lookup or {}
+    for item in shot.get("characters") or []:
+        asset = item if isinstance(item, dict) else lookup.get(_norm(str(item)))
+        if isinstance(asset, dict) and asset.get("kind") == KIND_CHARACTER:
+            return True
+    found = {}
+    for text in (shot.get("action") or "", shot.get("desc") or "",
+                 shot.get("camera") or ""):
+        _scan_mentions(text, rx, lookup, found)
+    return any(a.get("kind") == KIND_CHARACTER for a in found.values())
+
+
 def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE,
                         soundscape=SHOT_LIST_SOUNDSCAPE):
     """
@@ -3652,6 +3909,9 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
     assets = registry.ordered()
     asset_keys = {_akey(a) for a in assets}
     rx, lookup = _compile_matcher(assets)
+    # The shared style carries only the look. Cast sentences go on the shots
+    # that name a character, so an empty shot never reads a people cue.
+    look_style, cast_style = _style_layers(style)
 
     used = {}
     for shot in shots:
@@ -3695,11 +3955,13 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
         # a second time.
         if heading and _SCENE_HEADING_RE.match(str(shot.get("action") or "")):
             heading = ""
+        shot_style = (
+            cast_style if _shot_names_character(shot, rx, lookup) else ""
+        )
         shot_lines.append(_shot_prompt_line(
             number, L(_collapse(shot.get("camera") or "")), L(action),
-            L(_continuity_clause(shot)), heading=heading))
+            L(_continuity_clause(shot)), heading=heading, style=shot_style))
 
-    style_text = _collapse(style)
     if palette:
         names = ", ".join(s["name"] for s in palette["swatches"])
         pdef = (f"{pal_label['subject']} is the color palette reference in {pal_label['source']}, a single row of "
@@ -3709,7 +3971,7 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
             pdef += f" {grade}."
         pdef += " Only its colors and tonal look are used, never the swatch layout."
         def_lines.append(pdef)
-        style_text = ((style_text + " ") if style_text else "") + (
+        look_style = ((look_style + " ") if look_style else "") + (
             f"The color palette, contrast and grade of the whole frame follow {pal_label['subject']}.")
 
     blocks = []
@@ -3718,7 +3980,7 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
         blocks.append(trigger)
     blocks.append("subject_definitions:\n" + ("\n".join(def_lines) or "none"))
     blocks.append("integrated_multimodal_description:\n"
-                  + "\n".join(line for line in [style_text] + shot_lines if line))
+                  + "\n".join(line for line in [look_style] + shot_lines if line))
     blocks.append("overall_soundscape:\n" + _collapse(soundscape))
     blocks.append("non_diegetic_music:\nN/A")
     return {"text": "\n\n".join(blocks), "used": used_list, "labels": labels, "warnings": warnings}
@@ -3761,9 +4023,11 @@ def _build_prop_entry(display, desc, trigger_words, style_text=""):
             bits.append(s)
     if not f:
         bits = [f"The object is {display}: {str(desc).strip().rstrip('.')}."]
-    style = (f"{style_text} " if style_text else "") + (
+        look = _style_look(style_text)
+    style = (f"{look} " if look else "") + (
         f"The full frame shows only this single object in isolation on {PLATE_BACKDROP}, exactly as "
-        f"described, with no other items, objects, or people.")
+        f"described, with no other items, objects, or people."
+    )
     return _to_t2va_text(style, " ".join(bits + [STILL_FRAME_SENTENCE]), STILL_SOUNDSCAPE, "N/A", trigger_words)
 
 
@@ -3796,64 +4060,16 @@ CHARACTER_SHEET_ISOLATION = (
     "they wear, on a plain studio backdrop, with both hands visible and empty."
 )
 
-_LOCATION_STYLE_PERSON_RE = re.compile(
-    r"\b(?:people|person|humans?|men|women|man|woman|characters?|faces?|"
-    r"hands?|fingers?|arms?|bodies|body|clothing|wardrobe|hair|eyes|shoulders?|"
-    r"hand-?held)\b",
-    re.IGNORECASE,
-)
-
-_LOCATION_STYLE_REPLACEMENTS = (
-    (
-        "Raw handheld documentary footage captured on a small consumer camera or phone.",
-        "Raw documentary footage captured on a small consumer camera.",
-    ),
-    (
-        "A single continuous take held at arm's length with visible hand shake, "
-        "imperfect framing, late reframes and hunt-for-focus",
-        "A single locked-off plate with steady framing and deep focus",
-    ),
-    (
-        "Everything is unstaged and unglamorous: real people with unretouched skin, "
-        "sweat, wrinkles and rumpled everyday clothing, and real rooms",
-        "Everything is unstaged and unglamorous: real rooms",
-    ),
-    (
-        "Every shot reads as captured footage of real people in a real place",
-        "Every frame reads as captured footage of a real place",
-    ),
-    (
-        "Cinema-verite and found-footage variants keep the same unstaged handheld capture.",
-        "Cinema-verite and found-footage variants keep the same unstaged documentary capture.",
-    ),
-)
-
-_LOCATION_STYLE_SKIN_RE = re.compile(
-    r"\bskin\b.*\b(?:pores?|blemishes?|sweat|wrinkles?|texture|subsurface|complexion)\b|"
-    r"\b(?:pores?|blemishes?|sweat|wrinkles?|complexion)\b.*\bskin\b",
-    re.IGNORECASE,
-)
-
 def _location_style_block(style_text):
     """Keep a location plate's look, but drop people/body wording from its style.
 
     The style is prepended to the location description, so a phrase like "real
     people" or "held at arm's length" is a positive person cue even when the
-    description explicitly asks for an empty set.  Sentences that describe a
-    subject are removed; the surviving lighting, palette and camera wording is
-    returned unchanged.
+    description explicitly asks for an empty set. The look keeps the lighting,
+    palette and camera wording, with mixed sentences rewritten to remove the
+    person wording.
     """
-    text = _collapse(style_text or "")
-    if not text:
-        return ""
-    for old, new in _LOCATION_STYLE_REPLACEMENTS:
-        text = text.replace(old, new)
-    kept = [
-        sentence for sentence in re.split(r"(?<=[.!?])\s+", text)
-        if not _LOCATION_STYLE_PERSON_RE.search(sentence)
-        and not _LOCATION_STYLE_SKIN_RE.search(sentence)
-    ]
-    return _collapse(" ".join(kept))
+    return _style_look(style_text)
 
 def strip_prop_sentences(text, names):
     """Remove every sentence that names a registered prop.
@@ -5063,8 +5279,9 @@ class ScreenplayFormatterNode:
 
     def _write_location_prompt(self, asset, profile, registry, model, url, tw, style_text=""):
         system = LOCATION_STAGE2_PROMPT.replace("@@ASPECT_NOTE@@", "")
-        if style_text:
-            system = system.replace("@@STYLE@@", style_text)
+        look = _location_style_block(style_text)
+        if look:
+            system = system.replace("@@STYLE@@", look)
         else:
             # No preset look: drop the clause instead of handing the model "style: ."
             system = (system.replace(" rendered in this visual style: @@STYLE@@", "")
@@ -5079,7 +5296,7 @@ class ScreenplayFormatterNode:
             if len(sections.get("detailed_description", "").split()) >= 40:
                 out = _assemble_reference_prompt(sections, registry, set(), tw, still=True, no_people=True,
                                                  default_soundscape="Low ambient room tone that fits the space.",
-                                                 style_prefix=style_text)
+                                                 style_prefix=look)
                 self._log_assembly(asset["name"], out)
                 self._warn_stray_names(out["text"], registry,
                                        {KIND_CHARACTER, KIND_PROP, KIND_LOCATION}, asset["name"])
@@ -5094,7 +5311,8 @@ class ScreenplayFormatterNode:
         props = []
 
         style_bits = [b for b in (f.get("style & era", ""), f.get("color palette", ""), f.get("lighting & atmosphere", "")) if b]
-        style = (f"{style_text} " if style_text else "") + "A full-frame architectural establishing view"
+        look = _location_style_block(style_text)
+        style = (f"{look} " if look else "") + "A full-frame architectural establishing view"
         if style_bits:
             style += ", " + "; ".join(x.rstrip(".") for x in style_bits)
         style += "."
@@ -5118,7 +5336,7 @@ class ScreenplayFormatterNode:
         }
         out = _assemble_reference_prompt(sections, registry, set(), tw, still=True, no_people=True,
                                          default_soundscape="Low ambient room tone that fits the space.",
-                                         style_prefix=style_text)
+                                         style_prefix=look)
         self._log_assembly(asset["name"], out)
         return out["text"]
 
