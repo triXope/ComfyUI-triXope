@@ -768,7 +768,7 @@ const TAB_HELP = {
       `${CONTROL_LABELS.generateReferences} builds assets for the writer's lists; anything not built yet stays as a placeholder.`,
       `Assets Reset, beside ${CONTROL_LABELS.generateReferences}, asks first before wiping every generated reference and locked AI voice from ComfyUI and disk; the screenplay, shot list and timeline stay, and the next ${CONTROL_LABELS.generateReferences} run renders a fresh batch.`,
       "Click a finished thumbnail to view it fullscreen, or ↻ to regenerate just that asset with a new seed.",
-      "✎ at the end of a character's or prop's name row redraws that same picture from itself with a written instruction, such as “remove the hand from the image”; it is not a new seed, so the card keeps its subject and framing. The Strength slider sets how far the redraw may go; 0.5 is the default. It writes a new file and keeps the old one, and the Revert control beside it asks first, names the returning picture, then puts that picture back and removes the edited one.",
+      "✎ at the end of a character's or prop's name row redraws that same picture with a written instruction, such as “remove the hand from the image”. The card's picture is the reference picture of the same H3 Image pass that draws a still, so the model starts from it. The Strength slider sets how strongly the H3 Image pass follows the card; 0.5 is the default, higher lets the instruction change more, and lower keeps more of the picture. Reopening the pencil shows the value that made the current picture. It writes a new file and keeps the old one, and the Revert control beside it asks first, names the returning picture, then puts that picture back and removes the edited one.",
       "Each generated character's voice selector sits in that character's card, under its thumbnail and name.",
       "Load local voice file... in that selector opens a file browser; the server copies the chosen audio into ComfyUI's input folder and uses it as that character's reference.",
       "The Audio Drive dropdown can stay Off, follow the audio loaded for Script Mode, or load its own audio file; each chosen file is copied into the project folder, and the track replaces every character's locked voice and drives the performance.",
@@ -10467,7 +10467,7 @@ function assetEditAction(target, instruction, strength = ASSET_EDIT_STRENGTH) {
   });
 }
 
-function openAssetEdit(node, target) {
+function openAssetEdit(node, target, strength = ASSET_EDIT_STRENGTH) {
   const state = node?._h3t;
   if (!state?.editDialog || !target) return;
   state.editTarget = target;
@@ -10476,9 +10476,10 @@ function openAssetEdit(node, target) {
     state.editInput.value = "";
     state.editInput.placeholder = "e.g. Remove the hand from the image";
   }
-  if (state.editStrength) state.editStrength.value = String(ASSET_EDIT_STRENGTH);
+  const prior = assetEditStrength(strength);
+  if (state.editStrength) state.editStrength.value = String(prior);
   if (state.editStrengthValue) {
-    state.editStrengthValue.textContent = ASSET_EDIT_STRENGTH.toFixed(2);
+    state.editStrengthValue.textContent = prior.toFixed(2);
   }
   if (state.editStatus) state.editStatus.textContent = "";
   state.editDialog.dataset.open = "1";
@@ -10530,7 +10531,7 @@ function referenceEditButton(node, item, asset, name) {
   button.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openAssetEdit(node, target);
+    openAssetEdit(node, target, asset?.edit_strength);
   });
   return button;
 }
@@ -12904,7 +12905,7 @@ function buildUI(node) {
           <input class="h3t-edit-strength-input" type="range" min="0.05" max="1" step="0.05" value="0.5" aria-label="Edit strength">
           <output class="h3t-edit-strength-value">0.50</output>
         </label>
-        <p class="h3t-edit-hint">0.5 is the default. Lower keeps more of the picture; higher changes more.</p>
+        <p class="h3t-edit-hint">An edited card shows the strength that made its current picture. 0.5 is the default; lower keeps more, higher changes more.</p>
         <div class="h3t-edit-status" role="status"></div>
         <div class="h3t-confirm-actions">
           <button data-act="edit-cancel" type="button">Cancel</button>
