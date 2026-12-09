@@ -1,5 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { screenplayPreviewHtml } from "./screenplay_preview.js";
+import { castNameConflict, resolveCastName } from "./film_auteur_asset_names.js";
 
 // The node definition the canvas hands to beforeRegisterNodeDef. Its input spec is
 // the straight INPUT_TYPES payload from Python, so the extra widget-option data
@@ -7,35 +8,23 @@ import { screenplayPreviewHtml } from "./screenplay_preview.js";
 // even on frontends that drop unknown keys from a widget's own options.
 let screenplayNodeData = null;
 
-// Helper to toggle connection slot visibility and update node dimensions
+// Collapse/Expand Connections for this node. Extra sockets hide, and wires use
+// the first visible slot; this helper changes no node size.
 function applyCollapseState(node) {
-    const isCollapsed = !!(node.properties && node.properties.collapse_connections);
-
-    if (node.inputs) {
-        for (let i = 0; i < node.inputs.length; i++) {
-            node.inputs[i].hidden = (i > 0 && isCollapsed);
-        }
-    }
-    if (node.outputs) {
-        for (let i = 0; i < node.outputs.length; i++) {
-            node.outputs[i].hidden = (i > 0 && isCollapsed);
-        }
-    }
+    const collapsed = !!(node.properties && node.properties.collapse_connections);
+    (node.inputs || []).forEach((slot, index) => {
+        slot.hidden = Boolean(collapsed && index > 0);
+    });
+    (node.outputs || []).forEach((slot, index) => {
+        slot.hidden = Boolean(collapsed && index > 0);
+    });
 }
 
 function toggleConnections(node) {
     node.properties = node.properties || {};
     node.properties.collapse_connections = !node.properties.collapse_connections;
-
     applyCollapseState(node);
-
-    if (typeof node.__screenplaySyncConnectionLayout === "function") {
-        node.__screenplaySyncConnectionLayout();
-    } else {
-        const minSize = node.computeSize();
-        node.setSize([node.size[0], minSize[1]]);
-        app.graph.setDirtyCanvas(true, true);
-    }
+    app.graph?.setDirtyCanvas?.(true, true);
 }
 
 app.registerExtension({
@@ -44,61 +33,6 @@ app.registerExtension({
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
         if (nodeData.name === "triXope ScreenplayFormatterNode") {
             screenplayNodeData = nodeData;
-
-            // --- 1. CONTEXT MENU HOOK ---
-            const oldGetExtraMenuOptions = nodeType.prototype.getExtraMenuOptions;
-            nodeType.prototype.getExtraMenuOptions = function(canvas, options) {
-                if (oldGetExtraMenuOptions) oldGetExtraMenuOptions.apply(this, arguments);
-
-                if (!options) return;
-                const connectionOption = options.find(o => o && typeof o.content === "string" && /connections/i.test(o.content));
-                if (connectionOption) {
-                    if (!connectionOption.__screenplayResizeWrapped && typeof connectionOption.callback === "function") {
-                        const originalCallback = connectionOption.callback;
-                        const targetNode = this;
-                        connectionOption.callback = function (...args) {
-                            const result = originalCallback.apply(this, args);
-                            requestAnimationFrame(() => {
-                                targetNode.__screenplaySyncConnectionLayout?.();
-                                app.graph?.setDirtyCanvas(true, true);
-                            });
-                            return result;
-                        };
-                        connectionOption.__screenplayResizeWrapped = true;
-                    }
-                    return;
-                }
-
-                options.push(null); // Separator
-                options.push({
-                    content: this.properties?.collapse_connections ? "🟢 Expand Connections" : "▶ Collapse Connections",
-                    callback: () => {
-                        toggleConnections(this);
-                    }
-                });
-            };
-
-            // --- 2. CONNECTION WIRE POSITION HOOKS ---
-            const oldGetInputPos = nodeType.prototype.getInputPos;
-            nodeType.prototype.getInputPos = function(slotNumber) {
-                const fn = oldGetInputPos || this.constructor?.prototype?.getInputPos || LiteGraph.LGraphNode.prototype.getInputPos;
-                const isCollapsed = this.properties && this.properties.collapse_connections;
-                return fn.call(this, isCollapsed ? 0 : slotNumber);
-            };
-
-            const oldGetOutputPos = nodeType.prototype.getOutputPos;
-            nodeType.prototype.getOutputPos = function(slotNumber) {
-                const fn = oldGetOutputPos || this.constructor?.prototype?.getOutputPos || LiteGraph.LGraphNode.prototype.getOutputPos;
-                const isCollapsed = this.properties && this.properties.collapse_connections;
-                return fn.call(this, isCollapsed ? 0 : slotNumber);
-            };
-
-            const oldGetConnectionPos = nodeType.prototype.getConnectionPos;
-            nodeType.prototype.getConnectionPos = function(isInput, slotNumber, out) {
-                const fn = oldGetConnectionPos || this.constructor?.prototype?.getConnectionPos || LiteGraph.LGraphNode.prototype.getConnectionPos;
-                const isCollapsed = this.properties && this.properties.collapse_connections;
-                return fn.call(this, isInput, isCollapsed ? 0 : slotNumber, out);
-            };
         }
     },
 
@@ -106,40 +40,38 @@ app.registerExtension({
         if (node.comfyClass !== "triXope ScreenplayFormatterNode") return;
 
         node.properties = node.properties || {};
-        console.log("[ScreenplayFormatter] Initializing Screenplay Formatter custom node extensions...");
+        applyCollapseState(node);
 
-        // Keep LiteGraph's slot arrays and indices untouched. Its size calculation
-        // still counts hidden connection rows, so subtract only the rows hidden
-        // by this node's Connections toggle from the reported minimum height.
-        if (!node.__screenplayVisibleSlotSizing && typeof node.computeSize === "function") {
-            const originalComputeSize = node.computeSize.bind(node);
-            node.__screenplayVisibleSlotSizing = true;
-            node.computeSize = function (...args) {
-                const size = originalComputeSize(...args);
-                if (!this.properties?.collapse_connections || !Array.isArray(size)) return size;
+        const previousMenuOptions = node.getExtraMenuOptions;
+        node.getExtraMenuOptions = function (canvas, options) {
+            const extra = previousMenuOptions?.apply(this, arguments);
+            if (!options) return extra;
+            if (options.some((option) => option && typeof option.content === "string" && /connections/i.test(option.content))) return extra;
+            options.push(null);
+            options.push({
+                content: node.properties?.collapse_connections ? "🟢 Expand Connections" : "▶ Collapse Connections",
+                callback: () => toggleConnections(node),
+            });
+            return extra;
+        };
 
-                const inputSlots = this.inputs || [];
-                const outputSlots = this.outputs || [];
-                const totalRows = Math.max(inputSlots.length, outputSlots.length);
-                const visibleInputRows = inputSlots.filter(slot => !slot.hidden).length;
-                const visibleOutputRows = outputSlots.filter(slot => !slot.hidden).length;
-                const visibleRows = Math.max(visibleInputRows, visibleOutputRows);
-                const hiddenRows = Math.max(0, totalRows - visibleRows);
-                const configuredSlotHeight = typeof LiteGraph !== "undefined"
-                    ? Number(LiteGraph.NODE_SLOT_HEIGHT)
-                    : 0;
-                const slotHeight = Number.isFinite(configuredSlotHeight) && configuredSlotHeight > 0
-                    ? configuredSlotHeight
-                    : 20;
-
-                if (!hiddenRows) return size;
-                const adjustedHeight = Math.max(0, size[1] - hiddenRows * slotHeight);
-                const contentMinimum = typeof this.__screenplayContentMinHeight === "function"
-                    ? this.__screenplayContentMinHeight()
-                    : 0;
-                return [size[0], Math.max(adjustedHeight, contentMinimum)];
+        for (const method of ["getInputPos", "getOutputPos"]) {
+            const original = node[method];
+            node[method] = function (slotNumber) {
+                const fn = original || this.constructor?.prototype?.[method];
+                if (typeof fn !== "function") return [this.pos?.[0] || 0, this.pos?.[1] || 0];
+                return fn.call(this, this.properties?.collapse_connections ? 0 : slotNumber);
             };
         }
+
+        const originalConnectionPos = node.getConnectionPos;
+        node.getConnectionPos = function (isInput, slotNumber, out) {
+            const fn = originalConnectionPos || this.constructor?.prototype?.getConnectionPos;
+            if (typeof fn !== "function") return [this.pos?.[0] || 0, this.pos?.[1] || 0];
+            return fn.call(this, isInput, this.properties?.collapse_connections ? 0 : slotNumber, out);
+        };
+
+        console.log("[ScreenplayFormatter] Initializing Screenplay Formatter custom node extensions...");
 
         const getWidget = (name) => node.widgets?.find(w => w.name === name);
 
@@ -152,6 +84,15 @@ app.registerExtension({
         };
         const widgetOption = (name, key) =>
             getWidget(name)?.options?.[key] ?? inputOptions(name)[key];
+
+        // The screenplay the manual lists are checked against. Script Mode's
+        // text is the screenplay when that mode is on, otherwise Raw script.
+        const currentScript = () => {
+            const mode = String(getWidget("script_override_mode")?.value || "off").trim().toLowerCase();
+            const override = String(getWidget("script_override_text")?.value || "");
+            if (mode === "text" && override.trim()) return override;
+            return String(getWidget("raw_script")?.value || "");
+        };
 
         // The style_preset combo carries a one-line description per entry in its widget
         // options (built by the Python node from each preset's opening sentence), so the
@@ -659,6 +600,20 @@ app.registerExtension({
                 row.style.display = "flex";
                 row.style.gap = "4px";
 
+                const note = document.createElement("div");
+                note.style.display = "none";
+                note.style.fontSize = "9px";
+                note.style.lineHeight = "1.3";
+                note.style.color = "#e0a86a";
+                const showConflict = (name) => {
+                    note.textContent = `"${name}" is already added; edit that entry instead.`;
+                    note.style.display = "block";
+                };
+                const clearConflict = () => {
+                    note.textContent = "";
+                    note.style.display = "none";
+                };
+
                 const craftBtn = document.createElement("button");
                 const craftOpen = openCraft.has(char);
                 craftBtn.innerText = "⚙";
@@ -694,8 +649,25 @@ app.registerExtension({
                 nameInput.style.background = "#222";
                 nameInput.style.color = "#fff";
                 nameInput.style.border = "1px solid #444";
+                let acceptedName = String(characters[index].name || "");
                 nameInput.addEventListener("input", (e) => {
+                    clearConflict();
                     characters[index].name = e.target.value;
+                    syncData();
+                });
+                nameInput.addEventListener("change", () => {
+                    const result = resolveCastName("characters", characters, index, nameInput.value, currentScript());
+                    if (result.conflict) {
+                        nameInput.value = acceptedName;
+                        characters[index].name = acceptedName;
+                        showConflict(result.conflict);
+                        syncData();
+                        return;
+                    }
+                    nameInput.value = result.name;
+                    characters[index].name = result.name;
+                    acceptedName = result.name;
+                    clearConflict();
                     syncData();
                 });
 
@@ -806,6 +778,7 @@ app.registerExtension({
 
                 card.appendChild(row);
                 card.appendChild(panel);
+                card.appendChild(note);
                 charContainer.appendChild(card);
             });
             charGroup.titleSpan.innerText = `${charGroup.body.style.display === "none" ? "▶" : "▼"} Characters (${characters.length})`;
@@ -851,6 +824,20 @@ app.registerExtension({
                 row.style.display = "flex";
                 row.style.gap = "4px";
 
+                const note = document.createElement("div");
+                note.style.display = "none";
+                note.style.fontSize = "9px";
+                note.style.lineHeight = "1.3";
+                note.style.color = "#e0a86a";
+                const showConflict = (name) => {
+                    note.textContent = `"${name}" is already added; edit that entry instead.`;
+                    note.style.display = "block";
+                };
+                const clearConflict = () => {
+                    note.textContent = "";
+                    note.style.display = "none";
+                };
+
                 const nameInput = document.createElement("input");
                 nameInput.placeholder = "Prop Name";
                 nameInput.value = prop.name || "";
@@ -861,8 +848,25 @@ app.registerExtension({
                 nameInput.style.background = "#222";
                 nameInput.style.color = "#fff";
                 nameInput.style.border = "1px solid #444";
+                let acceptedName = String(props[index].name || "");
                 nameInput.addEventListener("input", (e) => {
+                    clearConflict();
                     props[index].name = e.target.value;
+                    syncData();
+                });
+                nameInput.addEventListener("change", () => {
+                    const result = resolveCastName("props", props, index, nameInput.value, currentScript());
+                    if (result.conflict) {
+                        nameInput.value = acceptedName;
+                        props[index].name = acceptedName;
+                        showConflict(result.conflict);
+                        syncData();
+                        return;
+                    }
+                    nameInput.value = result.name;
+                    props[index].name = result.name;
+                    acceptedName = result.name;
+                    clearConflict();
                     syncData();
                 });
 
@@ -898,6 +902,7 @@ app.registerExtension({
                 row.appendChild(descInput);
                 row.appendChild(removeBtn);
                 propContainer.appendChild(row);
+                propContainer.appendChild(note);
             });
             propGroup.titleSpan.innerText = `${propGroup.body.style.display === "none" ? "▶" : "▼"} Props (${props.length})`;
         };
@@ -955,6 +960,20 @@ app.registerExtension({
                 row.style.display = "flex";
                 row.style.gap = "4px";
 
+                const note = document.createElement("div");
+                note.style.display = "none";
+                note.style.fontSize = "9px";
+                note.style.lineHeight = "1.3";
+                note.style.color = "#e0a86a";
+                const showConflict = (name) => {
+                    note.textContent = `"${name}" is already added; edit that entry instead.`;
+                    note.style.display = "block";
+                };
+                const clearConflict = () => {
+                    note.textContent = "";
+                    note.style.display = "none";
+                };
+
                 const ieSelect = document.createElement("select");
                 ieSelect.style.fontSize = "10px";
                 ieSelect.style.flex = "0 0 auto";
@@ -994,7 +1013,14 @@ app.registerExtension({
                     nameSelect.appendChild(o);
                 });
                 nameSelect.addEventListener("change", (e) => {
+                    const conflict = castNameConflict("locations", locations, index, e.target.value, currentScript());
+                    if (conflict) {
+                        nameSelect.value = locations[index].name || "";
+                        showConflict(conflict);
+                        return;
+                    }
                     locations[index].name = e.target.value;
+                    clearConflict();
                     syncData();
                 });
 
@@ -1050,6 +1076,7 @@ app.registerExtension({
                 row.appendChild(descInput);
                 row.appendChild(removeBtn);
                 locContainer.appendChild(row);
+                locContainer.appendChild(note);
             });
             locGroup.titleSpan.innerText = `${locGroup.body.style.display === "none" ? "▶" : "▼"} Locations (${locations.length})`;
         };
@@ -1503,7 +1530,6 @@ app.registerExtension({
         };
         let applyingWriterStateHeight = false;
         let writerStateTransitioning = false;
-        let lastConnectionCollapseState = !!node.properties?.collapse_connections;
         let resizeObserver = null;
         let listenersBound = false;
 
@@ -1585,30 +1611,6 @@ app.registerExtension({
             }
             app.graph?.setDirtyCanvas(true, true);
             syncWorkspaceHeight();
-        };
-
-        node.__screenplaySyncConnectionLayout = () => {
-            // Let LiteGraph apply the hidden-slot state before measuring; doing
-            // this synchronously can use the old connection-row height.
-            requestAnimationFrame(() => {
-                requestAnimationFrame(() => {
-                    writerStateTransitioning = true;
-                    try {
-                        const minSize = node.computeSize();
-                        node.setSize([
-                            Math.max(node.size[0], minSize[0], MIN_NODE_WIDTH),
-                            minSize[1]
-                        ]);
-                        lastAutoHeight = getAutoHeight();
-                        rememberWriterStateHeight(writerWasExpanded, node.size[1]);
-                        lastConnectionCollapseState = !!node.properties?.collapse_connections;
-                    } finally {
-                        writerStateTransitioning = false;
-                    }
-                    syncWorkspaceHeight();
-                    app.graph?.setDirtyCanvas(true, true);
-                });
-            });
         };
 
         let nodeHeightRestoreToken = 0;
@@ -1735,12 +1737,6 @@ app.registerExtension({
         const origOnDrawBackground = node.onDrawBackground;
         node.onDrawBackground = function () {
             if (origOnDrawBackground) origOnDrawBackground.apply(this, arguments);
-            const connectionCollapseState = !!this.properties?.collapse_connections;
-            if (connectionCollapseState !== lastConnectionCollapseState) {
-                lastConnectionCollapseState = connectionCollapseState;
-                applyCollapseState(this);
-                this.__screenplaySyncConnectionLayout?.();
-            }
             syncWorkspaceHeight(); // cheap: only touches the DOM when the value changes
         };
 
@@ -1828,7 +1824,6 @@ app.registerExtension({
                 resizeObserver.disconnect();
                 resizeObserver = null;
             }
-            delete node.__screenplaySyncConnectionLayout;
             delete node.__screenplayContentMinHeight;
             delete node.__screenplayRestoreLayout;
             if (origOnRemoved) origOnRemoved.apply(this, arguments);
@@ -1866,7 +1861,7 @@ app.registerExtension({
             configuredWorkflowNodeHeight = readSavedHeight(nodeData?.size?.[1])
                 ?? readSavedHeight(this.size?.[1]);
             restoreUiStateFromProperties();
-            applyCollapseState(this);
+            applyCollapseState(node);
             hideWidget("characters_json");
             hideWidget("locations_json");
             hideWidget("props_json");

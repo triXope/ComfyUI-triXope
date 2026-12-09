@@ -218,7 +218,7 @@ def _clause_heads_camera(clause):
 # Fields the timeline owns for a shot. Re-planning keeps them so a re-queue does
 # not forget which shots are already rendered, how they are graded, or the text
 # the user rewrote for them.
-_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "latent_file", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "opacity", "color_fx", "effects",
+_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "latent_file", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "blocking", "opacity", "color_fx", "effects",
                     "volume", "preview_prompt", "scene_prompt", "scene_beats")
 
 #: Fields that describe media, not the plan. One row per shot and one row per
@@ -1789,6 +1789,7 @@ def merge_project(state, shots, fps, name=""):
         # had folded, so a merge never drops where the editor was left.
         "view": str(state.get("view") or "write"),
         "tab": str(state.get("tab") or "models"),
+        "settings_return": str(state.get("settings_return") or "write"),
         "card_open": dict(state.get("card_open"))
         if isinstance(state.get("card_open"), dict) else {},
         "fps": _timeline_int(fps, 24),

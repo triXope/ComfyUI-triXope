@@ -1101,12 +1101,6 @@ import torch
 import comfy.model_management as mm
 from comfy.utils import ProgressBar
 
-try:
-    from .taehv import TAEHV
-except ImportError:
-    print("Warning: triXope node could not import TAEHV. Please ensure taehv.py is in the triXope folder.")
-    TAEHV = None
-
 class Trixope_WanVAEDecodeBatched:
     @classmethod
     def INPUT_TYPES(s):
@@ -1158,18 +1152,13 @@ class Trixope_WanVAEDecodeBatched:
             vae.to(device)
             latent_for_vae = chunk_with_context.to(vae.dtype)
 
-            if TAEHV is not None and isinstance(vae, TAEHV):
-                latent_for_vae = latent_for_vae.permute(0, 2, 1, 3, 4)
-                images = vae.decode_video(latent_for_vae, parallel=False)
-                images = images.permute(0, 2, 1, 3, 4)
-            else:
-                images = vae.decode(
-                    latent_for_vae,
-                    device=device,
-                    tiled=enable_vae_tiling,
-                    tile_size=(tile_x // vae.upsampling_factor, tile_y // vae.upsampling_factor),
-                    tile_stride=(tile_stride_x // vae.upsampling_factor, tile_stride_y // vae.upsampling_factor)
-                )[0]
+            images = vae.decode(
+                latent_for_vae,
+                device=device,
+                tiled=enable_vae_tiling,
+                tile_size=(tile_x // vae.upsampling_factor, tile_y // vae.upsampling_factor),
+                tile_stride=(tile_stride_x // vae.upsampling_factor, tile_stride_y // vae.upsampling_factor)
+            )[0]
 
             images = images.squeeze(0)
 

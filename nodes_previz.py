@@ -1,0 +1,4957 @@
+"""Blocking previz: the 3D scene schema Film Auteur Studio's Blocking tab edits.
+
+The Blocking tab and the studio both speak one scene format::
+
+    {"env": {"interior": bool, "skyColor": "#rrggbb",
+             "groundColor": "#rrggbb", "keyLightColor": "#rrggbb"},
+     "objects": [{"name", "kind", "pos", "yaw", "pitch", "scale", "color",
+                  "path": [{"time", "pos", "yaw", "pitch"}]}],
+     "keyframes": [{"time", "pos", "yaw", "pitch", "fov"}]}
+
+Times are normalised 0..1 over the shot, so a previz scene never carries a
+duration of its own: the shot's own length decides the frame count. The studio
+renders the depth pass from this scene for the Fun ControlNet's control video,
+and frame 0 as the storyboard's blocking reference picture.
+
+The rasterizer and the heuristic scene builder are a trimmed port of the
+MiniMax H3 Previz node: same camera maths, primitives and lighting, without the
+track overlays, canny/normal passes, guides or the LLM parser. It runs on numpy
+alone so the studio does not need the previz node in the graph.
+"""
+
+import hashlib
+import json
+import math
+import re
+
+import numpy as np
+
+#: The film-aspect preview width every shot's previz renders at. The studio
+#: resizes the depth pass to the shot's H3 size before the control VAE sees it.
+PREVIZ_WIDTH = 1280
+PREVIZ_FPS = 24.0
+KINDS = ("character", "quadruped", "box", "cylinder", "tree", "dodeca", "cone")
+# One scene stops at this many objects. A large place set plus its cast fits
+# well inside it, and the editor uses the same number (MAX_BLOCKING_OBJECTS in
+# js/film_auteur_blocking.js), so what you edit is what renders.
+MAX_SCENE_OBJECTS = 128
+
+# The studio's camera module owns the wording the shot list plans with, so the
+# blocking builder reads the same size and angle from the camera phrase instead
+# of keeping a second vocabulary here. The fallbacks keep this file usable when
+# it is loaded on its own by tests or a standalone script.
+try:
+    from .film_auteur_camera import camera_angle as _camera_angle
+    from .film_auteur_camera import camera_size as _camera_size
+except ImportError:
+    try:
+        from film_auteur_camera import camera_angle as _camera_angle
+        from film_auteur_camera import camera_size as _camera_size
+    except ImportError:                 # pragma: no cover - package always has it
+        _camera_angle = None
+        _camera_size = None
+
+#: The distance and lens that frame each rung of the shot-size ladder. The
+#: subject stays the composition's centre; only the camera's distance and FOV
+#: change, so the same blocking reads correctly from an extreme wide to an
+#: extreme close-up.
+_CAMERA_FRAMES = {
+    "extreme wide": (14.0, 55.0),
+    # Wide, medium, close and extreme close keep the original previz node's
+    # distances and lenses; the extra rungs interpolate around them.
+    "wide": (8.5, 52.0),
+    "full": (6.4, 50.0),
+    "medium wide": (5.0, 47.0),
+    "medium": (4.0, 45.0),
+    "medium close": (3.1, 42.0),
+    "close": (2.5, 38.0),
+    "extreme close": (1.6, 35.0),
+}
+_CAMERA_SIZE_FALLBACK = (
+    ("extreme wide", r"extreme[\s-]+wide|\bE\.?W\.?S\.?\b|aerial\s+(?:shot|view)"),
+    ("extreme close", r"extreme[\s-]+close(?:[\s-]*up)?|\bE\.?C\.?U\.?\b|macro\s+shot"),
+    ("medium close", r"medium[\s-]+close(?:[\s-]*up)?|\bM\.?C\.?U\.?\b"),
+    ("medium wide", r"medium[\s-]+wide(?:[\s-]+shot)?"),
+    ("close", r"close(?:[\s-]*up)?|\bC\.?U\.?\b|tight\s+(?:shot|framing|on)\b"),
+    ("full", r"full[\s-]+(?:body\s+)?shot|cowboy\s+shot"),
+    ("wide", r"(?:wide|long|establishing)[\s-]+(?:angle\s+)?shot|\bwide\b"),
+    ("medium", r"medium[\s-]+(?:shot|two[\s-]?shot)|\bmid[\s-]+shot\b|\bmedium\b"),
+)
+_FRAME_SIDE = re.compile(
+    r"\b(?:frame|screen)[\s-]*(left|right)\b"
+    r"|\b(left|right)[\s-]+(?:side\s+of\s+the\s+)?frame\b",
+    re.IGNORECASE,
+)
+
+
+def _shot_camera_size(text):
+    """Canonical shot size for a camera phrase, medium when it names none."""
+    low = str(text or "").lower()
+    if _camera_size is not None:
+        try:
+            size, match = _camera_size(text)
+            # A no-match medium falls through so wording the shared table does
+            # not carry (portrait, waist-up, full-length) is framed here.
+            if size != "medium" or match is not None:
+                return size
+        except Exception:
+            pass
+    if re.search(r"\bmacro\b", low):
+        return "extreme close"
+    if re.search(r"\bportrait\b", low):
+        return "close"
+    if re.search(r"\bwaist[\s-]+up\b", low):
+        return "medium"
+    if re.search(r"\bfull[\s-]+length\b", low):
+        return "full"
+    if re.search(r"\bvast\b", low):
+        return "wide"
+    for name, pattern in _CAMERA_SIZE_FALLBACK:
+        if re.search(pattern, low):
+            return name
+    return "medium"
+
+
+def _shot_camera_angle(text):
+    """Canonical camera angle for a camera phrase, eye-level when it names none."""
+    low = str(text or "").lower()
+    if _camera_angle is not None:
+        try:
+            angle, match = _camera_angle(text)
+            # A no-match eye-level still falls through, so wording the shared
+            # table does not know (an over-Bob's-shoulder position) is read
+            # here instead of silently becoming a neutral shot.
+            if angle != "eye-level" or match is not None:
+                return angle
+        except Exception:
+            pass
+    if re.search(r"low[\s-]+angle|worm'?s[\s-]*eye|from\s+below|looking\s+up", low):
+        return "low angle"
+    if re.search(r"high[\s-]+angle|overhead|top[\s-]+down|from\s+above|looking\s+down", low):
+        return "high angle"
+    if re.search(
+        r"over[\s-]+the[\s-]+shoulder|over\s+\w+(?:['\u2019]s)?\s+shoulder"
+        r"|\bO\.?T\.?S\.?\b", low,
+    ):
+        return "over-the-shoulder"
+    if re.search(r"dutch[\s-]+(?:angle|tilt)|canted", low):
+        return "dutch angle"
+    return "eye-level"
+
+
+def _frame_side(text):
+    """-1 for frame-left, 1 for frame-right, 0 when the text does not place one."""
+    match = _FRAME_SIDE.search(str(text or ""))
+    if not match:
+        return 0
+    side = (match.group(1) or match.group(2) or "").lower()
+    return -1 if side == "left" else 1
+
+
+# ---------------------------------------------------------------------------
+# Scene schema.
+# ---------------------------------------------------------------------------
+def _clamp(value, low, high):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return low
+    return max(low, min(high, number))
+
+
+def _vec3(value, default):
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        return [round(_clamp(value[index], -40.0, 40.0), 4) for index in range(3)]
+    return list(default)
+
+
+def _hex_color(value, default="#4ea8de"):
+    text = str(value or "").strip()
+    return text if re.match(r"^#[0-9a-fA-F]{6}$", text) else default
+
+
+def _default_scale(kind):
+    if kind == "character":
+        return [0.65, 1.75, 0.45]
+    if kind == "quadruped":
+        return [0.55, 0.85, 1.25]
+    if kind == "tree":
+        return [1.6, 3.6, 1.6]
+    if kind == "cylinder":
+        return [0.45, 3.4, 0.45]
+    if kind == "dodeca":
+        return [1.2, 0.9, 1.2]
+    if kind == "cone":
+        return [0.8, 0.4, 1.0]
+    return [1.0, 1.0, 1.0]
+
+
+def _normalize_path(value, base_pos, base_yaw, base_pitch, base_pose=""):
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return None
+    path = []
+    pose = _pose_name(base_pose)
+    for waypoint in value:
+        if not isinstance(waypoint, dict) or "pos" not in waypoint:
+            continue
+        pose = _pose_name(waypoint.get("pose")) or pose
+        entry = {
+            "time": round(_clamp(waypoint.get("time", 0.0), 0.0, 1.0), 4),
+            "pos": _vec3(waypoint.get("pos"), base_pos),
+            "yaw": round(_clamp(waypoint.get("yaw", base_yaw), -math.pi * 2, math.pi * 2), 4),
+            "pitch": round(_clamp(waypoint.get("pitch", base_pitch), -1.45, 1.45), 4),
+        }
+        # Keep the pose only when the scene carries one: an older setup that
+        # predates pose tags normalises exactly as it did before, so its
+        # stored fingerprints still match and it is not seen as hand-edited.
+        if pose:
+            entry["pose"] = pose
+        path.append(entry)
+    if len(path) < 2:
+        return None
+    path.sort(key=lambda item: item["time"])
+    path[0]["time"] = 0.0
+    path[-1]["time"] = 1.0
+    return path
+
+
+def normalize_scene(scene):
+    """One Blocking scene, clamped to the schema the renderer understands."""
+    scene = scene if isinstance(scene, dict) else {}
+    env_in = scene.get("env") if isinstance(scene.get("env"), dict) else {}
+    env = {
+        "interior": bool(env_in.get("interior", False)),
+        "skyColor": _hex_color(env_in.get("skyColor"), "#161b26"),
+        "groundColor": _hex_color(env_in.get("groundColor"), "#1f2937"),
+        "keyLightColor": _hex_color(env_in.get("keyLightColor"), "#ffffff"),
+    }
+    objects = []
+    for index, item in enumerate(scene.get("objects") or []):
+        if len(objects) >= MAX_SCENE_OBJECTS:
+            # The cast and the shot's own props come first, so a runaway
+            # scene loses only its tail, never a named piece.
+            break
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "box").strip().lower()
+        if kind not in KINDS:
+            kind = "box"
+        default_scale = _default_scale(kind)
+        pos = _vec3(item.get("pos"), [0.0, 0.0, 0.0])
+        pos[1] = max(0.0, pos[1])
+        yaw = round(_clamp(item.get("yaw", 0.0), -math.pi * 2, math.pi * 2), 4)
+        pitch = round(_clamp(item.get("pitch", 0.0), -1.45, 1.45), 4)
+        scale = [
+            round(_clamp(axis, 0.15, 12.0), 4)
+            for axis in _vec3(item.get("scale"), default_scale)
+        ]
+        entry = {
+            "name": str(item.get("name") or "Object_%d" % (index + 1))[:40],
+            "kind": kind,
+            "pos": pos,
+            "yaw": yaw,
+            "pitch": pitch,
+            "scale": scale,
+            "color": _hex_color(
+                item.get("color"),
+                "#38bdf8" if kind in ("character", "quadruped") else "#f4a261",
+            ),
+        }
+        # The label is what the object is (Vehicle, Table, Cup). It survives
+        # normalisation so both renderers can draw the real silhouette instead
+        # of one box for every prop; an older scene without one derives it from
+        # the generated name ("Vehicle_2" -> "Vehicle").
+        label = str(item.get("label") or "").strip()[:40]
+        if not label:
+            derived = re.sub(r"_\d+$", "", entry["name"])
+            label = derived if derived != entry["name"] else ""
+        if label:
+            entry["label"] = label
+        if item.get("hidden"):
+            # A set piece the shot does not name and that stands between the
+            # lens and the subject stays out of this shot's frame.
+            entry["hidden"] = True
+        pose = _pose_name(item.get("pose"))
+        if pose:
+            entry["pose"] = pose
+        path = _normalize_path(item.get("path"), pos, yaw, pitch, pose)
+        if path:
+            entry["pos"] = list(path[0]["pos"])
+            entry["yaw"] = path[0]["yaw"]
+            entry["pitch"] = path[0]["pitch"]
+            if path[0].get("pose"):
+                entry["pose"] = path[0]["pose"]
+            entry["path"] = path
+        # A place's whole set survives up to one high shared limit, so a busy
+        # room does not lose part of itself in the editor and the render.
+        objects.append(entry)
+    # A shot that names no cast and no props is a camera-only setup. Do not
+    # invent a stand-in here: the builder already stages only what the shot
+    # calls for, and the editor draws an empty set around the camera.
+
+    keyframes = []
+    for item in scene.get("keyframes") or []:
+        if not isinstance(item, dict):
+            continue
+        keyframes.append({
+            "time": round(_clamp(item.get("time", 0.0), 0.0, 1.0), 4),
+            "pos": _vec3(item.get("pos"), [0.0, 1.6, 5.5]),
+            "yaw": round(_clamp(item.get("yaw", 0.0), -math.pi * 4, math.pi * 4), 4),
+            "pitch": round(_clamp(item.get("pitch", -0.08), -1.45, 1.45), 4),
+            "fov": round(_clamp(item.get("fov", 45.0), 18.0, 90.0), 1),
+        })
+    keyframes.sort(key=lambda item: item["time"])
+    keyframes = keyframes[:8]
+    if not keyframes:
+        keyframes = [
+            {"time": 0.0, "pos": [0.0, 1.6, 5.5], "yaw": 0.0, "pitch": -0.1, "fov": 45.0},
+            {"time": 1.0, "pos": [0.0, 1.6, 4.0], "yaw": 0.0, "pitch": -0.1, "fov": 45.0},
+        ]
+    keyframes[0]["time"] = 0.0
+    keyframes[-1]["time"] = 1.0
+    if len(keyframes) == 1:
+        copy = dict(keyframes[0])
+        copy["time"] = 1.0
+        keyframes.append(copy)
+    return {"env": env, "objects": objects, "keyframes": keyframes}
+
+
+def scene_signature(scene):
+    """A stable key for one blocking scene, used in the render digests."""
+    try:
+        text = json.dumps(normalize_scene(scene), sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        text = ""
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def scene_fingerprints(scene):
+    """Stable keys for a generated scene, its content and its camera.
+
+    The Blocking tab stores these beside the scene (never inside it:
+    ``normalize_scene`` drops unknown fields). Comparing the current scene to
+    them is how a one-time rebuild tells an untouched generated setup from
+    one the director edited, without ever having to guess from the text.
+
+    ``generated_content`` covers the environment and objects, so a camera-only
+    edit can keep its keys while taking a newly generated staging.
+    """
+    scene = normalize_scene(scene)
+
+    def canonical(value):
+        # The editor's JSON has 0 where Python normalisation has -0.0; the
+        # two describe the same pose, so the fingerprint must not see an edit.
+        if isinstance(value, float):
+            return 0.0 if value == 0.0 else value
+        if isinstance(value, list):
+            return [canonical(item) for item in value]
+        if isinstance(value, dict):
+            return {key: canonical(item) for key, item in value.items()}
+        return value
+
+    def digest(value):
+        text = json.dumps(
+            canonical(value), sort_keys=True, separators=(",", ":"),
+        )
+        return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+    return {
+        "generated": digest(scene),
+        "generated_content": digest({
+            "env": scene["env"],
+            "objects": scene["objects"],
+        }),
+        "generated_camera": digest(scene["keyframes"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Heuristic scene from a shot's own text (the attached UI's parser offline).
+# ---------------------------------------------------------------------------
+_CHARACTER_LEXICON = (
+    (r"\b(woman|women|girl|girls|actress|actresses|lady|ladies|bride|brides"
+     r"|dancer|dancers|queen|queens|mother|mothers|sister|sisters|waitress|waitresses"
+     r"|grandmother|grandma|daughter|daughters|wife|wives)\b",
+     "Woman", "#ec4899", 1.68, False),
+    (r"\b(man|men|boy|boys|detective|detectives|soldier|soldiers|knight|knights"
+     r"|astronaut|astronauts|hiker|hikers|worker|workers|person|people|persons"
+     r"|runner|runners|father|fathers|brother|brothers|guy|guys|king|kings"
+     r"|prince|princes|grandfather|grandpa|son|sons|husband|husbands)\b",
+     "Character", "#38bdf8", 1.78, False),
+    (r"\b(child|children|kid|kids)\b", "Child", "#fbbf24", 1.25, False),
+    (r"\b(robot|robots|android|androids|mech|mechs|cyborg|cyborgs)\b",
+     "Robot", "#a855f7", 1.95, False),
+    (r"\b(dog|dogs|wolf|wolves|cat|cats|lamb|lambs|fox|foxes)\b",
+     "Creature", "#f59e0b", 0.85, True),
+    (r"\b(horse|horses)\b", "Horse", "#b45309", 1.6, True),
+    (r"\b(creature|creatures|monster|monsters)\b", "Creature", "#f59e0b", 1.7, True),
+    (r"\b(giant|giants|ogre|ogres|troll|trolls)\b", "Giant", "#94a3b8", 2.4, False),
+)
+
+_PROP_LEXICON = (
+    (r"\b(cars?|vehicles?|trucks?|taxis?|sedans?|suvs?|vans?)\b",
+     "Vehicle", "box", [1.9, 1.5, 4.4], "#ef4444"),
+    (r"\b(bicycles?|bikes?|motorcycles?)\b", "Bike", "box", [0.6, 1.05, 1.8], "#f97316"),
+    (r"\b(tables?|desks?)\b", "Table", "box", [1.6, 0.75, 0.9], "#b45309"),
+    (r"\b(counters?)\b", "Counter", "box", [2.4, 0.95, 0.7], "#b45309"),
+    (r"\b(bench|benches)\b", "Bench", "box", [1.7, 0.45, 0.55], "#b45309"),
+    (r"\b(altars?)\b", "Altar", "box", [1.8, 0.95, 0.8], "#b45309"),
+    (r"\b(chairs?)\b", "Chair", "box", [0.55, 0.9, 0.55], "#d97706"),
+    (r"\b(stools?)\b", "Stool", "box", [0.45, 0.65, 0.45], "#d97706"),
+    (r"\b(sofas?|couches?|couch)\b", "Sofa", "box", [2.0, 0.85, 0.9], "#d97706"),
+    (r"\b(thrones?)\b", "Throne", "box", [1.0, 1.3, 0.8], "#d97706"),
+    (r"\b(beds?)\b", "Bed", "box", [1.5, 0.6, 2.0], "#a78bfa"),
+    (r"\b(trees?|pines?|oaks?|palms?|bush|bushes)\b", "Tree", "tree", [1.6, 3.6, 1.6], "#22c55e"),
+    (r"\b(streetlamps?|lamps?|lanterns?|pillars?|columns?|lighthouses?|towers?)\b",
+     "Pillar_Lamp", "cylinder", [0.45, 3.8, 0.45], "#fde047"),
+    (r"\b(bottles?|vases?|perfumes?)\b", "Vessel", "cylinder", [0.3, 0.5, 0.3], "#06b6d4"),
+    (r"\b(cups?|mugs?|glasses?)\b", "Cup", "cylinder", [0.12, 0.14, 0.12], "#06b6d4"),
+    (r"\b(building|buildings|house|houses|cafe|cafes|shop|shops|cabin|cabins"
+     r"|warehouse|warehouses)\b", "Structure", "box", [5.0, 4.0, 2.5], "#64748b"),
+    (r"\b(walls?)\b", "Wall", "box", [4.5, 2.8, 0.4], "#64748b"),
+    (r"\b(rocks?|boulders?|stones?|pedestals?|plinths?)\b",
+     "Stone", "dodeca", [1.2, 0.9, 1.2], "#94a3b8"),
+    (r"\b(airplanes?|planes?|drones?|birds?|umbrellas?)\b",
+     "AerialProp", "cone", [0.8, 0.4, 1.0], "#f8fafc"),
+    (r"\b(crates?|box|boxes|chests?)\b", "Crate", "box", [0.8, 0.8, 0.8], "#a16207"),
+    (r"\b(bookshelf|bookshelves|bookcases?|shelves?|shelf)\b",
+     "Shelf", "box", [1.2, 1.8, 0.35], "#92400e"),
+    (r"\b(televisions?|tvs?|monitors?|screens?)\b",
+     "Screen", "box", [1.2, 0.75, 0.1], "#334155"),
+    (r"\b(laptops?|computers?|keyboards?)\b",
+     "Laptop", "box", [0.35, 0.22, 0.25], "#475569"),
+    (r"\b(books?|notebooks?|journals?)\b",
+     "Book", "box", [0.22, 0.05, 0.30], "#b91c1c"),
+    (r"\b(plates?|dishes?)\b", "Plate", "cylinder", [0.28, 0.03, 0.28], "#e2e8f0"),
+    (r"\b(trash[\s-]?cans?|bins?|garbage[\s-]?cans?)\b",
+     "Bin", "cylinder", [0.5, 0.9, 0.5], "#64748b"),
+    (r"\b(suitcases?|bags?|backpacks?|luggage)\b",
+     "Bag", "box", [0.45, 0.65, 0.3], "#7c3aed"),
+)
+
+#: How many of a noun a phrase asks for. A plural with no number is two, and
+#: the cap keeps a crowd line from filling the stage with stand-ins.
+_NUMBER_WORDS = {
+    "one": 1, "a": 1, "an": 1, "single": 1, "another": 2, "two": 2,
+    "pair": 2, "couple": 2, "both": 2, "three": 3, "several": 2,
+    "few": 2, "some": 2, "many": 3, "four": 3, "five": 3,
+}
+_NUMBER_STOP_WORDS = {
+    "and", "with", "beside", "near", "by", "from", "toward", "towards",
+    "to", "into", "under", "over", "behind", "front", "of",
+}
+_PLURAL_NOUNS = {"men", "women", "people", "persons", "children"}
+_PROP_BACKGROUND = {"Structure", "Wall"}
+_PROP_SURFACE = {"Table", "Counter", "Bench", "Altar", "Desk"}
+#: Props that stand on a surface. A television is not one: it stands on the
+#: floor, and putting it on a table stacks it on the table's own mark.
+_PROP_TABLETOP = {"Vessel", "Cup", "Laptop", "Book", "Plate"}
+
+
+def _character_pronouns(label):
+    """The third-person pronouns a stand-in's noun can be referred to by."""
+    label = str(label or "")
+    if label == "Woman":
+        return {"feminine"}
+    if label == "Character":
+        return {"masculine"}
+    if label == "Child":
+        return {"feminine", "masculine"}
+    if label in ("Robot", "Creature", "Horse"):
+        return {"neuter"}
+    if label == "Giant":
+        return {"feminine", "masculine", "neuter"}
+    return {"feminine", "masculine", "neuter"}
+
+
+def _plural_noun(token):
+    token = str(token or "").lower()
+    if token in _PLURAL_NOUNS:
+        return True
+    # "actress"/"glass" end in s but are singular; their plurals end in "es".
+    if token.endswith("ss"):
+        return False
+    return token.endswith("s")
+
+
+_CAMERA_NUMBER_RE = re.compile(
+    r"\b(?:one|two|three|four)[\s-](?:shot|up)\b", re.IGNORECASE,
+)
+
+
+def _noun_count(text, match):
+    """How many of the matched noun this mention asks for (1..3)."""
+    before = str(text or "")[max(0, match.start() - 40):match.start()].lower()
+    # "A medium two-shot of JACK" names one camera setup, not two Jacks.
+    before = _CAMERA_NUMBER_RE.sub(" ", before)
+    words = re.findall(r"[a-z]+", before)
+    count = 0
+    for word in reversed(words):
+        if word in _NUMBER_WORDS:
+            count = _NUMBER_WORDS[word]
+            break
+        if word in _NUMBER_STOP_WORDS:
+            break
+    if not count:
+        count = 2 if _plural_noun(match.group(0)) else (2 if "another" in words else 1)
+    return max(1, min(3, count))
+
+
+def _mention_total(text, matches):
+    """The total count across every mention of one noun category (1..3)."""
+    total = 0
+    last_end = None
+    for match in matches:
+        count = _noun_count(text, match)
+        if last_end is None:
+            total = count
+        else:
+            gap = str(text or "")[last_end:match.start()].lower()
+            # "a car and a truck" is two props even though neither noun is
+            # plural; a later "the car" is the same car and must not add one.
+            joined = (
+                len(gap) <= 24
+                and not re.search(r"[.!?]", gap)
+                and re.search(r"\b(and|plus|with)\b|,", gap)
+            )
+            if count == 1 and joined:
+                total += 1
+            else:
+                total = max(total, count)
+        last_end = match.end()
+    return max(1, min(3, total))
+
+
+def _character_groups(text, cast=None):
+    """Characters in the order the shot mentions them, with their counts.
+
+    ``cast`` is the shot's resolved <Subject N> cast, as entries with a
+    ``name`` and a ``kind``. A character entry is staged as an actor wherever
+    the shot names it, even when the verb after the name is not one the lexicon
+    knows ("JACK trips"). Any other entry is not an actor: a location the shot
+    cites must never become a person.
+    """
+    text = _strip_continuity_notes(text)
+    low = text.lower()
+    cast = [entry for entry in (cast or []) if isinstance(entry, dict)]
+    non_actors = {
+        str(entry.get("name") or "").casefold()
+        for entry in cast
+        if str(entry.get("kind") or "") != "character"
+    }
+    found = []
+    # A proper name the shot writes for its lead ("MIRA lifts the cup") stages
+    # one stand-in even though the lexicon only knows the noun. Every mention
+    # keeps its position so a later "MIRA turns" is still her clause.
+    body_start = _scene_heading_span(text)
+    for name in _named_character_names(text):
+        if name.casefold() in non_actors:
+            continue
+        name_pattern = re.compile(
+            r"\b%s\b" % re.escape(name), re.IGNORECASE,
+        )
+        matches = list(name_pattern.finditer(text, body_start))
+        if not matches:
+            continue
+        for match in matches:
+            found.append({
+                "start": match.start(), "end": match.end(), "label": name,
+                "color": "#4ea8de", "height": 1.74, "quadruped": False,
+                "pattern": r"\b%s\b" % re.escape(name),
+                "pronouns": {"feminine", "masculine", "neuter"},
+                "match": match,
+            })
+    for pattern, label, color, height, quadruped in _CHARACTER_LEXICON:
+        for match in re.finditer(pattern, low):
+            if _mention_is_negated(low, match):
+                continue
+            found.append({
+                "start": match.start(), "end": match.end(), "label": label,
+                "color": color, "height": height, "quadruped": quadruped,
+                "pattern": pattern, "pronouns": _character_pronouns(label),
+                "match": match,
+            })
+    # A resolved character keeps its identity even when the shot puts a verb
+    # the lexicon does not know after it. The merge below folds these mentions
+    # into a group the proper-name reader already found.
+    for entry in cast:
+        if str(entry.get("kind") or "") != "character":
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        cast_pattern = re.compile(r"\b%s\b" % re.escape(name), re.IGNORECASE)
+        for match in cast_pattern.finditer(text, body_start):
+            found.append({
+                "start": match.start(), "end": match.end(), "label": name,
+                "color": "#4ea8de", "height": 1.74, "quadruped": False,
+                "pattern": cast_pattern.pattern,
+                "pronouns": {"feminine", "masculine", "neuter"},
+                "match": match,
+            })
+    found.sort(key=lambda item: (item["start"], -(item["end"] - item["start"])))
+    groups = []
+    last_end = -1
+    for item in found:
+        if item["start"] < last_end:
+            continue
+        # Labels are compared folded: the builder reads the lower-cased text,
+        # so a proper name's label ("MIRA") and its entry pattern must meet.
+        existing = next(
+            (group for group in groups
+             if str(group["label"]).lower() == str(item["label"]).lower()),
+            None,
+        )
+        if existing is None:
+            group = dict(item)
+            group["matches"] = [item["match"]]
+            group["patterns"] = [item["pattern"]]
+            groups.append(group)
+        else:
+            existing["matches"].append(item["match"])
+            if item["pattern"] not in existing["patterns"]:
+                existing["patterns"].append(item["pattern"])
+        last_end = item["end"]
+    for group in groups:
+        matches = sorted(group.pop("matches"), key=lambda m: m.start())
+        group["count"] = _mention_total(text, matches)
+        # The mention positions let the action reader give each actor the
+        # clause that is actually about them, instead of every actor playing
+        # the first sentence's verb.
+        group["positions"] = [match.start() for match in matches]
+        group.pop("match", None)
+    return groups
+
+
+def _prop_groups(text):
+    """Props in the order the shot mentions them, with their counts."""
+    groups = []
+    for pattern, label, kind, scale, color in _PROP_LEXICON:
+        matches = [
+            match for match in re.finditer(pattern, text)
+            if not _mention_is_negated(text, match)
+        ]
+        if not matches:
+            continue
+        groups.append({
+            "start": matches[0].start(), "label": label, "kind": kind,
+            "scale": list(scale), "color": color,
+            "count": _mention_total(text, matches),
+        })
+    groups.sort(key=lambda item: item["start"])
+    return groups
+
+
+def _character_scale(height, quadruped):
+    height = float(height)
+    if quadruped:
+        return [round(height * 0.65, 2), round(height, 2), round(height * 1.4, 2)]
+    width = max(0.35, min(0.95, height * 0.37))
+    return [round(width, 2), round(height, 2), round(width * 0.7, 2)]
+
+
+def _object_radius(obj):
+    scale = obj.get("scale") or [1.0, 1.0, 1.0]
+    return max(0.2, math.hypot(float(scale[0] or 1.0), float(scale[2] or 1.0)) * 0.5)
+
+
+def _prop_depth_reach(obj):
+    """How far a prop extends toward the camera from its own mark."""
+    scale = obj.get("scale") or [1.0, 1.0, 1.0]
+    yaw = float(obj.get("yaw") or 0.0)
+    return (abs(math.cos(yaw)) * float(scale[2]) * 0.5
+            + abs(math.sin(yaw)) * float(scale[0]) * 0.5)
+
+
+def _object_half_width(obj):
+    """Half the object's horizontal footprint after its yaw."""
+    scale = obj.get("scale") or [1.0, 1.0, 1.0]
+    yaw = float(obj.get("yaw") or 0.0)
+    return (abs(math.cos(yaw)) * float(scale[0]) * 0.5
+            + abs(math.sin(yaw)) * float(scale[2]) * 0.5)
+
+
+def _fit_camera_to_objects(objects, focus_x, base_z, distance, fov):
+    """Widen the framing only when the staged set would spill out of frame.
+
+    A medium shot of two broadside cars cannot physically hold both cars and
+    the cast. The shot keeps its named framing whenever the set fits; when it
+    does not, it uses the next wider ladder rung rather than cropping actors
+    or props out of the previz.
+    """
+    frames = sorted(set(_CAMERA_FRAMES.values()), key=lambda pair: pair[0])
+    candidates = [pair for pair in frames if pair[0] >= distance - 0.01] or [frames[-1]]
+    for candidate_distance, candidate_fov in candidates:
+        camera_z = float(base_z) + candidate_distance
+        half_angle = math.tan(math.radians(candidate_fov) * 0.5) * (16.0 / 9.0)
+        fits = True
+        for obj in objects:
+            for point in _path_points(obj, samples=3):
+                depth = camera_z - float(point[2])
+                if depth <= 0.25:
+                    continue
+                needed = abs(float(point[0]) - float(focus_x)) + _object_half_width(obj)
+                if needed > depth * half_angle + 0.05:
+                    fits = False
+                    break
+            if not fits:
+                break
+        if fits:
+            return candidate_distance, candidate_fov
+    return frames[-1]
+
+
+def _path_points(obj, samples=5):
+    path = obj.get("path")
+    if not isinstance(path, list) or len(path) < 2:
+        return [obj.get("pos") or [0.0, 0.0, 0.0]]
+    points = []
+    for index in range(samples):
+        t = index / float(max(1, samples - 1))
+        a = path[0].get("pos") or [0.0, 0.0, 0.0]
+        b = path[-1].get("pos") or a
+        points.append([a[0] + (b[0] - a[0]) * t,
+                       a[1] + (b[1] - a[1]) * t,
+                       a[2] + (b[2] - a[2]) * t])
+    return points
+
+
+def _spot_is_clear(x, z, radius, blockers, placed):
+    for obj in blockers:
+        for point in _path_points(obj):
+            if math.hypot(x - point[0], z - point[2]) < radius + _object_radius(obj) + 0.28:
+                return False
+    for obj in placed:
+        if math.hypot(x - obj["pos"][0], z - obj["pos"][2]) < radius + _object_radius(obj) + 0.22:
+            return False
+    return True
+
+
+def _layout_tabletop(surface, items, primary):
+    """Lay place settings across a table by their own widths."""
+    if not items:
+        return
+    top = float(surface["scale"][1])
+    usable = max(0.2, float(surface["scale"][0]) - 0.20)
+    widths = [float(obj["scale"][0]) for obj in items]
+    gap = 0.08
+    # Leave the actor's face clear when the surface is between them and the
+    # lens (a bar counter or a desk), instead of centring a bottle on their
+    # nose.
+    center_gap = (0.55 if float(surface["pos"][2]) > float(primary["pos"][2]) + 0.2
+                  and float(surface["scale"][0]) >= 1.5 else 0.0)
+
+    def total_width():
+        return sum(widths) + gap * (len(items) - 1) + center_gap
+
+    while total_width() > usable and center_gap > 0.0:
+        center_gap = max(0.0, center_gap - 0.05)
+    while total_width() > usable and gap > 0.02:
+        gap -= 0.01
+    cursor = total_width() / -2.0
+    used_gap = center_gap <= 0.0
+    for obj, item_width in zip(items, widths):
+        if not used_gap and cursor + item_width > -center_gap / 2.0:
+            cursor += center_gap
+            used_gap = True
+        offset = cursor + item_width / 2.0
+        obj["pos"] = [
+            round(float(surface["pos"][0]) + offset, 2),
+            round(top, 2),
+            round(float(surface["pos"][2]), 2),
+        ]
+        cursor += item_width + gap
+
+
+def _find_prop_spot(prop, blockers, placed, primary, destination=None,
+                    background_index=0, slot=0):
+    """A clear ground mark for a prop, relative to the cast and other props."""
+    label = prop["label"]
+    radius = _object_radius(prop)
+    if label in _PROP_BACKGROUND:
+        # A set wall or building sits behind the cast, with a second backdrop
+        # nudged further back so two large boxes do not occupy one another.
+        z = -6.0 - background_index * 1.5
+        x = float(primary.get("pos", [0.0, 0.0, 0.0])[0]) + (1.2 if background_index % 2 else -1.2)
+        return [round(x, 2), 0.0, round(z, 2)]
+    if label == "AerialProp":
+        return [round(float(primary["pos"][0]), 2),
+                round(max(2.4, float(primary["scale"][1]) + 0.9), 2),
+                round(float(primary["pos"][2]) - 0.4, 2)]
+    if destination and destination.get("label") == label:
+        relation = destination.get("relation")
+        if relation in ("at", "beside", "next to", "behind", "in front of", "on"):
+            # A seated actor's desk is in front of them; a named chair sits
+            # just behind them. Other named objects sit at the side or behind,
+            # never on the actor's own mark.
+            if relation == "at" and label in _PROP_SURFACE and re.search(
+                r"\b(sits?|sitting|seated|sat)\b", str(destination.get("text") or ""),
+            ):
+                return [round(float(primary["pos"][0]), 2), 0.0,
+                        round(float(primary["pos"][2]) + 0.95, 2)]
+            if relation in ("at", "on") and label in ("Chair", "Stool", "Sofa", "Bed"):
+                back = max(0.65, _prop_depth_reach(prop) + 0.40)
+                return [round(float(primary["pos"][0]) + 0.30, 2), 0.0,
+                        round(float(primary["pos"][2]) - back, 2)]
+            if relation == "behind":
+                # The actor is behind the named object, so the object is
+                # between the actor and the camera (a counter, a table).
+                return [round(float(primary["pos"][0]), 2), 0.0,
+                        round(float(primary["pos"][2]) + 0.95, 2)]
+            if relation == "in front of":
+                # The actor is in front of it, so it sits behind the actor.
+                return [round(float(primary["pos"][0]) + 0.8, 2), 0.0,
+                        round(float(primary["pos"][2]) - 1.6, 2)]
+            # A named object beside/at the actor still needs a clear mark;
+            # three cars in one sentence must not all land on one spot.
+            # Near side marks first, then a centre mark a little deeper. A far
+            # 3.8 m mark is the last resort, so a bench does not end up at the
+            # edge of a medium frame just because the near marks are taken.
+            for z in (-0.5, -1.5, -2.5):
+                for side in (1.8, -1.8, 2.8, -2.8, 0.0):
+                    x = float(primary["pos"][0]) + side
+                    if _spot_is_clear(x, z, radius, blockers, placed):
+                        return [round(x, 2), 0.0, round(z, 2)]
+            # Big props read better behind the cast than clipped at the edge
+            # of a medium frame, so try deeper side marks before the far ones.
+            if radius >= 1.0:
+                for z in (-3.0, -4.0, -5.0):
+                    for side in (2.6, -2.6, 0.0, 3.4, -3.4):
+                        x = float(primary["pos"][0]) + side
+                        if _spot_is_clear(x, z, radius, blockers, placed):
+                            return [round(x, 2), 0.0, round(z, 2)]
+            for z in (-0.5, -1.5, -2.5):
+                for side in (3.8, -3.8):
+                    x = float(primary["pos"][0]) + side
+                    if _spot_is_clear(x, z, radius, blockers, placed):
+                        return [round(x, 2), 0.0, round(z, 2)]
+        if label == "Vehicle" and relation in ("toward", "towards", "to", "into"):
+            # Parked broadside behind the actor's destination mark: the actor
+            # can reach it without the car sitting on top of them.
+            return [round(float(primary["pos"][0]), 2), 0.0, -3.7]
+        depths = (-1.9, -2.7, -3.5)
+        sides = (1.4, -1.4, 2.2, -2.2, 0.0)
+        for z in depths:
+            for side in sides:
+                x = float(primary["pos"][0]) + side
+                if _spot_is_clear(x, z, radius, blockers, placed):
+                    return [round(x, 2), 0.0, round(z, 2)]
+    if label in ("Chair", "Stool"):
+        table = next((obj for obj in placed if obj["label"] in _PROP_SURFACE), None)
+        if table is not None:
+            tx, tz = table["pos"][0], table["pos"][2]
+            for x, z in ((tx, tz + 0.9), (tx + 1.15, tz), (tx - 1.15, tz),
+                         (tx, tz - 0.9)):
+                if _spot_is_clear(x, z, radius, blockers, placed):
+                    return [round(x, 2), 0.0, round(z, 2)]
+    start = 4.0 if label in ("Tree", "Pillar_Lamp", "Vehicle") else 2.2
+    bearings = (52, -52, 28, -28, 76, -76, 0, 104, -104)
+    has_background = any(obj.get("label") in _PROP_BACKGROUND for obj in placed)
+    for ring in range(5):
+        distance = start + ring * 0.85
+        for bearing in bearings:
+            angle = math.radians(bearing)
+            x = float(primary["pos"][0]) + math.sin(angle) * distance
+            z = float(primary["pos"][2]) - math.cos(angle) * distance
+            # Stay in front of a staged building or wall, never inside it.
+            if has_background and z < -4.5:
+                continue
+            if _spot_is_clear(x, z, radius, blockers, placed):
+                return [round(x, 2), 0.0, round(z, 2)]
+    return [round(float(primary["pos"][0]) - start - slot * 1.2, 2), 0.0,
+            round(-4.2 - slot * 0.6, 2)]
+
+
+def _destination_in(text):
+    """The prop a movement phrase names, with the relation that placed it."""
+    relation_pattern = r"(toward|towards|to|into|at|beside|next\s+to|behind|in\s+front\s+of|on)"
+    for match in re.finditer(relation_pattern + r"\s+(?:(?:the|a|an|his|her|their|its|some)\s+)?([a-z][a-z\- ]{0,32})", text):
+        relation = re.sub(r"\s+", " ", match.group(1).lower())
+        phrase = match.group(2).lower()
+        for pattern, label, _kind, _scale, _color in _PROP_LEXICON:
+            if re.search(pattern, phrase):
+                return {"label": label, "relation": relation,
+                        "text": str(text or "").lower()}
+    return None
+
+
+#: The action families a character's own clause can name. A stand-in cannot
+#: articulate, so each family moves the body the way the beat reads: a walk
+#: travels, a turn faces elsewhere, a sit lowers and leans, a jump leaves the
+#: floor. Every character gets a path, even a quiet one (a weight shift).
+_TRAVEL_VERBS = re.compile(
+    r"\b(walks?|walking|runs?|running|steps?|stepping|strides?|striding"
+    r"|moves?|moving|heads?|heading|approaches?|approaching|enters?|entering"
+    r"|arrives?|arriving|cross(?:es|ing)?|travels?|traveling|travelling"
+    r"|drives?|driving|rides?|riding|rushes?|rushing|paces?|pacing"
+    r"|wanders?|wandering|marches?|marching|climbs?|climbing"
+    r"|descends?|descending|ascends?|ascending|exits?|exiting"
+    r"|leaves?|leaving|retreats?|retreating|backs? away|goes?|going"
+    r"|comes?|coming|strolls?|strolling|dashes?|dashing|sprints?|sprinting"
+    r"|flees?|fleeing|chases?|chasing|hurries?|hurrying"
+    r"|crawls?|crawling|limps?|limping|skips?|skipping|storms?|storming"
+    r"|wades?|wading|swims?|swimming|slides?|sliding)\b"
+)
+_LOOK_VERBS = re.compile(
+    r"\b(looks?|looking|glances?|glancing|stares?|staring|watches?|watching"
+    r"|gazes?|gazing|peers?|peering|eyes?|scans?|scanning|searches?|searching)\b"
+)
+_GESTURE_VERBS = re.compile(
+    r"\b(waves?|waving|raises?|raising|lifts?|lifting|points?|pointing"
+    r"|reaches?|reaching|gestures?|gesturing|holds? out|holding out"
+    r"|offers?|offering|grabs?|grabbing|picks? up|picking up"
+    r"|opens?|opening|closes?|closing|pushes?|pushing|pulls?|pulling"
+    r"|knocks?|knocking|presses?|pressing|types?|typing|reads?|reading"
+    r"|writes?|writing|drinks?|drinking|eats?|eating"
+    r"|drops?|dropping|places?|placing|puts?|putting|sets? down|setting down"
+    r"|takes?|taking|hands?|handing|throws?|throwing|tosses?|tossing"
+    r"|catches?|catching|snatches?|snatching|shakes?|shaking|nods?|nodding"
+    r"|taps?|tapping|touches?|touching|hugs?|hugging|pats?|patting"
+    r"|wipes?|wiping|cleans?|cleaning|scrolls?|scrolling|dials?|dialing"
+    r"|swings?|swinging|stirs?|stirring|pours?|pouring|serves?|serving"
+    r"|cuts?|cutting|tears?|tearing|folds?|folding|unfolds?|unfolding"
+    r"|wraps?|wrapping|unwraps?|unwrapping|laces?|unlaces?|zips?|unzips?"
+    r"|buttons?|unbuttons?|buckles?|unbuckles?)\b"
+)
+_TURN_VERBS = re.compile(
+    r"\b(turns?|turning|spins?|spinning|rotates?|rotating|swivels?|swiveling"
+    r"|faces?|facing)\b"
+)
+_POSTURE_VERBS = re.compile(
+    r"\b(sits?|sitting|seated|kneels?|kneeling|crouches?|crouching"
+    r"|squats?|squatting|perches?|perching|lies?|lying"
+    r"|bends?|bending|leans?|leaning|ducks?|ducking|hunches?|hunching"
+    r"|sprawls?|sprawling)\b"
+)
+_JUMP_VERBS = re.compile(r"\b(jumps?|jumping|leaps?|leaping|hops?|hopping|vaults?)\b")
+_FALL_VERBS = re.compile(
+    r"\b(falls?|falling|collapses?|collapsing|drops? to|dropping to|slumps?"
+    r"|slumping|trips?|tripping|stumbles?|stumbling|slips?|slipping"
+    r"|tumbles?|tumbling|topples?|toppling|collides?|colliding"
+    r"|crashes? into|crashing into|wobbles?|wobbling)\b"
+)
+_DANCE_VERBS = re.compile(
+    r"\b(dances?|dancing|sways?|swaying|rocks?|rocking|twirls?|twirling)\b"
+)
+_FIGHT_VERBS = re.compile(
+    r"\b(punches?|punching|strikes?|striking|kicks?|kicking|lunges?|lunging"
+    r"|charges? at|charging at|shoves?|shoving|attacks?|attacking)\b"
+)
+
+#: The body poses a Blocking path can carry. A key's pose switches the
+#: stand-in's silhouette at that moment: a sit lowers it onto a seat, a crouch
+#: or kneel folds the legs, and a lie turns the body down. Walk, run, dance,
+#: jump and climb keep the standing body and read from their path motion.
+POSE_NAMES = ("stand", "sit", "kneel", "crouch", "lie", "jump", "climb",
+              "dance", "run", "walk")
+_LIE_VERBS = re.compile(
+    r"\b(lies?|lying|lays?|laying|laid)\b(?=[^.;]{0,24}"
+    r"\b(?:down|flat|on|in|across|beside)\b)"
+)
+_KNEEL_VERBS = re.compile(r"\b(kneels?|kneeling|knelt)\b")
+_CROUCH_VERBS = re.compile(
+    r"\b(crouches?|crouching|squats?|squatting|ducks?|ducking"
+    r"|hunches?|hunching)\b"
+)
+_CLIMB_VERBS = re.compile(r"\b(climbs?|climbing|clamber(?:s|ed|ing)?)\b")
+_RUN_VERBS = re.compile(
+    r"\b(runs?|running|rushes?|rushing|sprints?|sprinting|dashes?|dashing"
+    r"|races?|racing|flees?|fleeing)\b"
+)
+_SETTLE_MOTION_RE = re.compile(
+    r"\b(?:sits?|sat|sitting|kneels?|knelt|kneeling|crouches?|crouching"
+    r"|lies?|lying|lays?|laying)\s+(?:down|back|forward)\b"
+)
+#: Verbs that stand a seated actor up. The last posture and the last stand in
+#: one clause decide the pose at the cut: "stands, then sits" keeps the seat,
+#: and "sits, then stands" ends upright.
+_STAND_VERBS = re.compile(
+    r"\b(stands?|standing|stood|rises?|rising|rose|straightens? up"
+    r"|(?:gets?|getting|got) up"
+    r"|(?:gets?|getting|got) to (?:his|her|their|its) feet)\b"
+)
+#: Verbs that switch the body pose on a beat. A beat without one keeps the
+#: pose it holds, so a turn or a look never stands a seated actor up. A stand
+#: or get-up beat must switch, or the actor stays seated to the cut.
+_BEAT_POSE_VERBS = re.compile(
+    r"\b(sits?|sitting|seated|sat|kneels?|kneeling|knelt|crouches?"
+    r"|crouching|squats?|squatting|lies?|lying|lays?|laying|jumps?"
+    r"|jumping|leaps?|leaping|climbs?|climbing|dances?|dancing|runs?"
+    r"|running|walks?|walking)\b|" + _STAND_VERBS.pattern
+)
+
+
+def _pose_name(value):
+    """A valid pose name, or "" when the value is absent or unknown."""
+    text = str(value or "").strip().lower()
+    return text if text in POSE_NAMES else ""
+
+
+def _pose_from_action(window, quadruped=False):
+    """The body pose an action clause asks for.
+
+    A posture verb wins over the movement family: "sits and watches" is a
+    seated body, not a standing one. A settle phrase ("sits down", "lies
+    back") means the pose arrives during the shot instead of from its first
+    frame; ``_action_path`` keeps the entry standing in that case.
+    """
+    low = str(window or "").lower()
+    if _LIE_VERBS.search(low):
+        return "lie"
+    if _KNEEL_VERBS.search(low):
+        return "kneel"
+    if _CROUCH_VERBS.search(low):
+        return "crouch"
+    if re.search(r"\b(sits?|sitting|seated|sat)\b", low):
+        return "sit"
+    if _CLIMB_VERBS.search(low):
+        return "climb"
+    if _JUMP_VERBS.search(low):
+        return "jump"
+    if _RUN_VERBS.search(low):
+        return "run"
+    if _DANCE_VERBS.search(low):
+        return "dance"
+    if _TRAVEL_VERBS.search(low):
+        return "walk"
+    return "stand"
+
+
+def _ends_standing(window, pose):
+    """Whether a seated action ends upright because a stand clause follows.
+
+    The last posture and the last stand in the actor's own window decide it,
+    so "stands, then sits" keeps the seat and "sits, then gets up" ends on
+    the feet. A shot with no beat uses this to leave the seat at the cut.
+    """
+    if pose not in ("sit", "kneel", "crouch", "lie"):
+        return False
+    low = str(window or "").lower()
+    stands = [match.end() for match in _STAND_VERBS.finditer(low)]
+    if not stands:
+        return False
+    postures = [match.end() for match in _POSTURE_VERBS.finditer(low)]
+    return not postures or max(stands) > max(postures)
+
+
+def _pose_at(keys, norm_t, fallback="stand"):
+    """The pose of the last key at or before ``norm_t``, without blending."""
+    pose = _pose_name(fallback) or "stand"
+    for key in sorted(
+        (key for key in (keys or []) if isinstance(key, dict)),
+        key=lambda item: float(item.get("time") or 0.0),
+    ):
+        if float(key.get("time") or 0.0) <= float(norm_t) + 1e-9:
+            pose = _pose_name(key.get("pose")) or pose
+    return pose
+
+
+#: Sentence-opening subject pronouns resolved against the cast. Possessive
+#: forms are deliberately absent: "Her car drives off" must not play as her
+#: walking.
+_ACTION_PRONOUNS = {
+    "she": "feminine",
+    "he": "masculine",
+    "they": "plural",
+    "it": "neuter",
+}
+
+#: Object and possessive pronouns a direction phrase can point with.
+_TARGET_PRONOUNS = {
+    "she": "feminine", "her": "feminine", "hers": "feminine",
+    "he": "masculine", "him": "masculine", "his": "masculine",
+    "it": "neuter", "its": "neuter",
+    "they": "plural", "them": "plural", "their": "plural", "theirs": "plural",
+}
+
+
+def _sentence_ends(text):
+    return [match.end() for match in re.finditer(
+        r"[.!?;](?:\s|$)|(?:\r?\n)", str(text or ""),
+    )]
+
+
+def _sentence_bounds(text, position):
+    """The sentence containing one character position."""
+    text = str(text or "")
+    position = max(0, min(len(text), int(position or 0)))
+    ends = _sentence_ends(text[:position])
+    start = ends[-1] if ends else 0
+    match = re.search(r"[.!?;](?:\s|$)|(?:\r?\n)", text[position:])
+    end = position + match.end() if match else len(text)
+    return start, end
+
+
+def _sentence_end(text, start, limit):
+    tail = str(text or "")[start:start + limit]
+    match = re.search(r"[.!?;](?:\s|$)|(?:\r?\n)", tail)
+    return start + (match.end() if match else len(tail))
+
+
+def _group_patterns(group):
+    if not isinstance(group, dict):
+        return []
+    patterns = list(group.get("patterns") or [])
+    if not patterns and group.get("pattern"):
+        patterns = [group["pattern"]]
+    return patterns
+
+
+def _group_in_text(text, group):
+    return any(re.search(pattern, str(text or ""), re.IGNORECASE)
+               for pattern in _group_patterns(group))
+
+
+def _first_character_group(text, groups):
+    first = None
+    for group in groups:
+        for pattern in _group_patterns(group):
+            match = re.search(pattern, str(text or ""), re.IGNORECASE)
+            if match and (first is None or match.start() < first[0]):
+                first = (match.start(), group)
+    return first[1] if first else None
+
+
+def _pronoun_group(text, at, family, group, groups):
+    """Whether a sentence-opening pronoun at ``at`` resolves to this group."""
+    if family == "plural":
+        ends = _sentence_ends(str(text or "")[:at])
+        if ends:
+            previous_end = ends[-1]
+            previous_start = ends[-2] if len(ends) > 1 else 0
+            previous = str(text or "")[previous_start:previous_end]
+            mentioned = [item for item in groups if _group_in_text(previous, item)]
+            if len(mentioned) >= 2:
+                return group in mentioned
+            if len(mentioned) == 1:
+                return group is mentioned[0]
+        before = [
+            (position, item) for item in groups
+            for position in item.get("positions", []) if position < at
+        ]
+        if before:
+            return max(before, key=lambda item: item[0])[1] is group
+        after = [
+            (position, item) for item in groups
+            for position in item.get("positions", []) if position > at
+        ]
+        return bool(after) and min(after, key=lambda item: item[0])[1] is group
+
+    candidates = [
+        item for item in groups
+        if family in item.get("pronouns", set())
+    ]
+    if group not in candidates:
+        return False
+    before = [
+        (position, item) for item in candidates
+        for position in item.get("positions", []) if position < at
+    ]
+    if before:
+        return max(before, key=lambda item: item[0])[1] is group
+    after = [
+        (position, item) for item in candidates
+        for position in item.get("positions", []) if position > at
+    ]
+    return bool(after) and min(after, key=lambda item: item[0])[1] is group
+
+
+def _action_window(text, start, limit=300, group=None, groups=None):
+    """The clauses that say what the character mentioned at ``start`` does.
+
+    Reads from the character's own mention to the end of its sentence, then
+    follows the shot for pronoun sentences that resolve to this actor and for
+    sentences whose first named character is this actor. A pronoun for someone
+    else is skipped, so "A woman stands beside a man. He walks away." moves the
+    man only. Neutral sentences are bridges, never part of the action window.
+    """
+    text = str(text or "")
+    start = max(0, min(len(text), int(start or 0)))
+    _sentence_start, boundary = _sentence_bounds(text, start)
+    window = text[start:min(boundary, start + limit)]
+    if group is None or not groups:
+        # No cast context (the proper-name fallback): keep the old immediate
+        # pronoun sentence, but only for a subject pronoun.
+        rest = text[boundary:boundary + limit]
+        pronoun = re.match(r"\s*(she|he|they|it)\b", rest, re.IGNORECASE)
+        if pronoun:
+            stop = re.search(r"[.!?;](?:\s|$)|(?:\r?\n)", rest)
+            window += rest[:stop.end()] if stop else rest
+        return window.strip()
+
+    cursor = boundary
+    for _ in range(6):
+        if cursor >= len(text) or cursor - start > limit * 2:
+            break
+        rest = text[cursor:]
+        stripped = rest.lstrip()
+        if not stripped:
+            break
+        sentence_start = cursor + (len(rest) - len(stripped))
+        sentence_end = _sentence_end(text, sentence_start, limit)
+        sentence = text[sentence_start:sentence_end]
+        first = re.match(r"([A-Za-z]+)", sentence)
+        word = first.group(1).lower() if first else ""
+        if word in _ACTION_PRONOUNS:
+            if _pronoun_group(
+                text, sentence_start, _ACTION_PRONOUNS[word], group, groups,
+            ):
+                window += " " + sentence
+        elif _first_character_group(sentence, groups) is group:
+            window += " " + sentence
+        cursor = sentence_end
+    return window.strip()
+
+
+def _look_yaw(text, base=0.0):
+    """The yaw a look/turn phrase aims at, relative to where the body faces."""
+    low = str(text or "").lower()
+    if re.search(r"\bleft\b", low):
+        return round(float(base) - 0.45, 3)
+    if re.search(r"\bright\b", low):
+        return round(float(base) + 0.45, 3)
+    if re.search(r"\b(behind|back over)\b", low):
+        return round(float(base) + math.pi, 3)
+    return round(float(base) + 0.10, 3)
+
+
+def _look_pitch(text, base=0.0):
+    """The pitch a look phrase aims at (up/down), relative to the body."""
+    low = str(text or "").lower()
+    if re.search(r"\b(up|upward|sky|ceiling|stars?)\b", low):
+        return round(float(base) + 0.25, 3)
+    if re.search(r"\b(down|downward|floor|ground)\b", low):
+        return round(float(base) - 0.25, 3)
+    return round(float(base), 3)
+
+
+def _facing_yaw(dx, dz):
+    """Yaw that points a stand-in's local +Z (its face) along (dx, dz)."""
+    return math.atan2(float(dx), float(dz))
+
+
+def _action_path(window, start, start_side=0.0, end_side=0.0, quadruped=False):
+    """One character's action over the shot, read from its own sentence.
+
+    Returns the path and the prop label the walk heads for (if any). The path
+    always starts at time 0 and ends at time 1, so the editor's normaliser and
+    the spline sampler see a complete move. A clause with no action still gets
+    a small weight shift rather than a frozen cast member.
+    """
+    low = str(window or "").lower()
+    pos = [float(start[0]), float(start[1]), float(start[2])]
+    if start_side:
+        pos[0] = round(float(start_side) * 1.15, 2)
+    action_pose = _pose_from_action(low, quadruped)
+    ends_standing = _ends_standing(low, action_pose)
+    # A pose that is already held ("JACK sits on the couch") starts on the
+    # first frame; "sits down" arrives during the take, so the entry stands.
+    settled = action_pose in ("sit", "kneel", "crouch", "lie") and not (
+        _SETTLE_MOTION_RE.search(low)
+    )
+    start_pose = action_pose if settled else "stand"
+    keys = [{"time": 0.0, "pos": [round(value, 3) for value in pos],
+             "yaw": 0.0, "pitch": 0.0, "pose": start_pose}]
+    destination = None
+    move = _TRAVEL_VERBS.search(low)
+    posture = _POSTURE_VERBS.search(low)
+    turn = _TURN_VERBS.search(low)
+    look = _LOOK_VERBS.search(low)
+    gesture = _GESTURE_VERBS.search(low)
+    jump = _JUMP_VERBS.search(low)
+    fall = _FALL_VERBS.search(low)
+    dance = _DANCE_VERBS.search(low)
+    fight = _FIGHT_VERBS.search(low)
+    move_pose = ("run" if _RUN_VERBS.search(low)
+                 else "climb" if _CLIMB_VERBS.search(low) else "walk")
+
+    def add(time, position, yaw=0.0, pitch=0.0, pose_name=None):
+        keys.append({
+            "time": round(float(time), 3),
+            "pos": [round(float(value), 3) for value in position],
+            "yaw": round(float(yaw), 3),
+            "pitch": round(float(pitch), 3),
+            "pose": _pose_name(pose_name) or action_pose,
+        })
+
+    if jump:
+        height = 0.30 if quadruped else 0.55
+        add(0.32, [pos[0], pos[1] + height, pos[2]], 0.0, -0.08,
+            pose_name="jump")
+        add(0.58, [pos[0], pos[1], pos[2] - 0.35], 0.0, 0.0,
+            pose_name="stand")
+    elif fall:
+        add(0.55, [pos[0], pos[1] + 0.16, pos[2]], 0.0, 0.95,
+            pose_name="stand")
+        add(0.82, [pos[0], max(0.12, pos[1] + 0.09), pos[2]], 0.0, 1.30,
+            pose_name="lie")
+    elif action_pose == "lie":
+        # Lying is the standing body turned down around its feet. The small
+        # lift keeps the back off the floor instead of sinking into it.
+        add(0.62, [pos[0], max(0.12, pos[1]), pos[2]], 0.0, 1.30,
+            pose_name="lie")
+    elif move:
+        destination = _destination_in(low)
+        toward_camera = bool(re.search(
+            r"\b(?:toward|towards|to)\s+(?:the\s+)?(?:camera|viewer|lens|us)\b"
+            r"|\bcomes? toward\b", low))
+        away = bool(re.search(
+            r"\b(?:back(?:s|ing)? away|retreats?|leaves?|exits?|goes? out"
+            r"|moves? away|steps? back)\b", low))
+        side = 0.0
+        if re.search(r"\b(?:cross(?:es|ing)?|walks?|moves?|steps?|heads?)\b"
+                     r"[^.;]{0,24}\bleft\b", low):
+            side = -1.0
+        elif re.search(r"\b(?:cross(?:es|ing)?|walks?|moves?|steps?|heads?)\b"
+                       r"[^.;]{0,24}\bright\b", low):
+            side = 1.0
+        fast = bool(re.search(
+            r"\b(runs?|running|rushes?|rushing|sprints?|sprinting|dashes?|dashing"
+            r"|drives?|driving|rides?|riding|charges?|charging)\b", low))
+        step = 3.4 if fast else 2.2
+        if side:
+            pos[0] = round(pos[0] + side * step, 2)
+            walk_yaw = round(math.pi * 0.5 * side, 3)
+        elif toward_camera:
+            pos[2] = round(pos[2] + step * 0.9, 2)
+            walk_yaw = 0.0
+        else:
+            pos[2] = round(pos[2] - step, 2)
+            walk_yaw = math.pi
+        if away:
+            pos[2] = round(float(start[2]) - step * 0.8, 2)
+            walk_yaw = math.pi
+        if destination is not None:
+            # The prop's exact mark waits until the props are staged; the walk
+            # heads into the set now and the destination pass pulls the walk
+            # keys onto the prop's near face.
+            pos[2] = round(float(start[2]) - step, 2)
+            walk_yaw = math.pi
+        if move_pose == "climb":
+            # A climb gains height the walk alone cannot show. The keys keep
+            # the elevation to the cut; the editor can pull them back down.
+            pos[1] = round(max(0.0, float(start[1]) + 0.45), 2)
+        add(0.72, pos, walk_yaw, 0.0, pose_name=move_pose)
+        if posture or look or gesture:
+            end = list(pos)
+            end_yaw = walk_yaw
+            end_pitch = 0.0
+            end_pose = move_pose
+            if posture and not ends_standing:
+                end[1] = max(0.0, pos[1] - (0.18 if quadruped else 0.10))
+                end_pitch = 0.16
+                end_pose = action_pose
+            if look:
+                end_yaw = _look_yaw(low, walk_yaw)
+                end_pitch = _look_pitch(low, end_pitch)
+            elif gesture and not posture:
+                end_yaw = round(
+                    walk_yaw + (0.22 if "right" in low else -0.22), 3)
+                end_pitch = 0.08
+            add(0.90, end, end_yaw, end_pitch, pose_name=end_pose)
+    elif posture:
+        drop = 0.18 if quadruped else 0.10
+        add(0.62, [pos[0], max(0.0, pos[1] - drop), pos[2]], 0.0, 0.16,
+            pose_name=action_pose)
+    elif turn:
+        direction = -1.0 if re.search(r"\b(right|clockwise)\b", low) else 1.0
+        add(0.65, pos, 0.85 * direction, 0.0)
+    elif look:
+        add(0.60, pos, _look_yaw(low, 0.0), _look_pitch(low, 0.0))
+    elif gesture:
+        add(0.35, [pos[0], pos[1] + 0.03, pos[2]],
+            -0.18 if re.search(r"\bleft\b", low) else 0.18, 0.08)
+        add(0.70, [pos[0], pos[1] + 0.02, pos[2]], 0.06, 0.04)
+    elif dance:
+        sway = 0.16 if quadruped else 0.28
+        add(0.28, [pos[0] - sway, pos[1], pos[2]], -0.35, 0.0,
+            pose_name="dance")
+        add(0.55, [pos[0] + sway, pos[1], pos[2]], 0.35, 0.0,
+            pose_name="dance")
+        add(0.82, [pos[0] - sway * 0.5, pos[1], pos[2]], -0.18, 0.0,
+            pose_name="dance")
+        add(1.0, keys[0]["pos"], 0.0, 0.0, pose_name="dance")
+    elif fight:
+        add(0.30, [pos[0], pos[1], pos[2] - 0.45], 0.0, 0.10)
+        add(0.55, [pos[0], pos[1], pos[2] + 0.15], 0.0, 0.04)
+    else:
+        sway = 0.06 if quadruped else 0.10
+        add(0.5, [pos[0] + sway, pos[1], pos[2]], 0.05, 0.0)
+        add(1.0, keys[0]["pos"], 0.0, 0.0)
+
+    if ends_standing and float(keys[-1].get("time") or 0.0) < 0.85:
+        # "Sits on the couch, then stands up" must not hold the seat to the
+        # cut. The body rises before the final hold, on the seat's own mark,
+        # so the get-up does not slide back to the entry point.
+        up = dict(keys[-1])
+        up["time"] = 0.85
+        up["pos"] = list(up["pos"])
+        up["pos"][1] = float(keys[0]["pos"][1])
+        up["yaw"] = float(keys[-1].get("yaw") or 0.0)
+        up["pitch"] = 0.0
+        up["pose"] = "stand"
+        # Tag it: the seat pass moves this key, but never a stand beat that
+        # lands on its own mark.
+        up["_getup"] = True
+        keys.append(up)
+
+    if keys[-1]["time"] < 0.999:
+        final = dict(keys[-1])
+        final["time"] = 1.0
+        final["pos"] = list(final["pos"])
+        keys.append(final)
+    if end_side and end_side != start_side:
+        start_x = float(keys[0]["pos"][0])
+        end_x = round(float(end_side) * 1.15, 2)
+        for key in keys:
+            key["pos"][0] = round(start_x + (end_x - start_x) * float(key["time"]), 3)
+        keys[-1]["yaw"] = round(_facing_yaw(end_x - start_x, 0.0), 3)
+    return keys, destination
+
+
+def _character_target_label(phrase):
+    phrase = str(phrase or "")
+    for pattern, label, _color, _height, _quadruped in _CHARACTER_LEXICON:
+        if re.search(pattern, phrase, re.IGNORECASE):
+            return label
+    return ""
+
+
+def _prop_target_label(phrase):
+    phrase = str(phrase or "")
+    for pattern, label, _kind, _scale, _color in _PROP_LEXICON:
+        if re.search(pattern, phrase, re.IGNORECASE):
+            return label
+    return ""
+
+
+#: Words that can stand where a name stands but never make a character. The
+#: builder used to add a generic lead to every shot with no lexicon character,
+#: which put a person in establishing shots of streets, skylines and empty
+#: rooms. A shot now needs a proper name (or a lexicon character) to get one.
+_LEAD_NON_NAMES = {
+    # Articles, pronouns, conjunctions and the small verbs around a name.
+    "A", "AN", "THE", "AND", "OR", "BUT", "IF", "THEN", "WHEN", "WHILE",
+    "AS", "AT", "IN", "ON", "OF", "TO", "FOR", "WITH", "FROM", "BY",
+    "HIS", "HER", "HERS", "THEIR", "THEIRS", "HE", "SHE", "THEY", "IT",
+    "WE", "YOU", "I", "ME", "US", "THEM", "HIM", "MY", "YOUR", "OUR",
+    "THIS", "THAT", "THESE", "THOSE", "THERE", "HERE", "WHO", "WHAT",
+    "WHERE", "WHY", "HOW", "IS", "ARE", "WAS", "WERE", "BE", "BEEN",
+    "BEING", "HAS", "HAVE", "HAD", "DO", "DOES", "DID", "NOT", "NO",
+    "YES", "OK", "OKAY", "JUST", "STILL", "NOW", "AGAIN", "ONLY", "ALSO",
+    "NEVER", "NOR", "WITHOUT",
+    "SO", "YET", "THUS", "HOWEVER", "MEANWHILE", "PERHAPS", "MAYBE", "SOON",
+    # Quantifiers and indefinite pronouns: "Both wait" is not a lead named
+    # Both, and "Nobody waits" is a shot with nobody in it.
+    "ALL", "ANY", "EACH", "EVERY", "EITHER", "NEITHER", "BOTH", "SOME",
+    "MANY", "FEW", "SEVERAL", "MOST", "NONE", "OTHER", "OTHERS", "ANOTHER",
+    "ONE", "TWO", "THREE", "FOUR", "FIVE", "SOMEONE", "SOMEBODY", "ANYONE",
+    "ANYBODY", "NOBODY", "EVERYONE", "EVERYBODY", "SOMETHING", "NOTHING",
+    "ANYTHING", "EVERYTHING", "WHOEVER", "WHATEVER", "WHENEVER", "WHEREVER",
+    "WHICHEVER", "WHOMEVER",
+    # Scene headings, transitions and camera language.
+    "INT", "EXT", "EST", "IE", "CONTINUOUS", "CONTINUITY", "LATER", "MOMENTS", "SAME",
+    "TIME", "DAY", "NIGHT", "MORNING", "EVENING", "DUSK", "DAWN",
+    "AFTERNOON", "MIDNIGHT", "NOON", "SUNSET", "SUNRISE", "CUT", "FADE",
+    "DISSOLVE", "SMASH", "MATCH", "TITLE", "CARD", "SUPER", "INSERT",
+    "BACK", "FLASHBACK", "MONTAGE", "SERIES", "SCENE", "END", "BEGIN",
+    "OPEN", "CLOSE", "WIDE", "CLOSEUP", "MEDIUM", "SHOT", "ANGLE", "POV",
+    "VIEW", "LENS", "CAMERA", "CU", "ECU", "WS", "MS", "OTS", "MCU",
+    "DOF", "FOV", "SFX", "VFX", "CG", "CGI", "HANDHELD", "TRACKING",
+    "PUSH", "PULL", "ZOOM", "PAN", "TILT", "DOLLY", "CRANE", "ARC",
+    # Scenery, weather and other non-human sentence subjects.
+    "RAIN", "SNOW", "WIND", "FOG", "MIST", "SMOKE", "FIRE", "FLAME",
+    "FLAMES", "LIGHT", "SUNLIGHT", "MOONLIGHT", "SUN", "MOON", "SKY",
+    "CLOUD", "CLOUDS", "STAR", "STARS", "CITY", "TOWN", "STREET", "ROAD",
+    "ALLEY", "ROOM", "HALL", "BUILDING", "HOUSE", "DOOR", "WINDOW",
+    "WALL", "FLOOR", "GROUND", "WATER", "RIVER", "SEA", "OCEAN", "BEACH",
+    "FOREST", "TREE", "TREES", "LEAF", "LEAVES", "DUST", "DIRT",
+    "SILENCE", "DARKNESS", "SHADOW", "SHADOWS", "BLOOD", "STEAM", "ENGINE",
+    "SIREN", "ALARM", "MUSIC", "RADIO", "PHONE", "TRAFFIC", "SKYLINE",
+    "HORIZON", "WEATHER", "STORM", "THUNDER", "LIGHTNING",
+    # Common organisations whose acronym is not a character.
+    "FBI", "CIA", "NYPD", "LAPD", "NASA", "USA", "UK", "TV", "DVD", "VHS",
+    "GPS", "LED", "ATM", "DNA", "ID", "AI", "VR", "AR", "SUV", "BMW",
+}
+
+_LEAD_PRESENCE_VERBS = re.compile(
+    r"\b(waits?|waiting|stands?|standing|stays?|staying|remains?|remaining"
+    r"|smiles?|smiling|frowns?|frowning|speaks?|speaking|says?|saying"
+    r"|whispers?|whispering|shouts?|shouting|answers?|answering"
+    r"|replies?|replying|holds?|holding|carries?|carrying|wears?|wearing"
+    r"|breathes?|breathing|listens?|listening"
+    r"|laughs?|laughing|grins?|grinning|cries|crying|sighs?|sighing"
+    r"|trembles?|trembling|shivers?|shivering|gasps?|gasping"
+    r"|blinks?|blinking|flinches?|flinching|scowls?|scowling)\b"
+)
+
+_SCENE_HEADING = re.compile(
+    r"^\s*(?:\[[^\]]{1,60}\]\s*)?(?:INT\.?/EXT\.?|INT\.?|EXT\.?|EST\.?|I/E\.?)"
+    r"\s+[^.\n]{0,140}?(?:\s*-\s*(?:DAY|NIGHT|MORNING|EVENING|DUSK|DAWN"
+    r"|CONTINUOUS|LATER|MOMENTS LATER|SAME TIME|AFTERNOON|MIDNIGHT|NOON"
+    r"|SUNSET|SUNRISE))?(?=\.\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _scene_heading_span(text):
+    match = _SCENE_HEADING.match(str(text or ""))
+    return match.end() if match else 0
+
+
+def _is_character_verb(word):
+    word = str(word or "").lower()
+    if not word:
+        return False
+    return any(pattern.search(word) for pattern in (
+        _TRAVEL_VERBS, _TURN_VERBS, _LOOK_VERBS, _POSTURE_VERBS,
+        _GESTURE_VERBS, _JUMP_VERBS, _FALL_VERBS, _DANCE_VERBS,
+        _FIGHT_VERBS, _LEAD_PRESENCE_VERBS,
+    ))
+
+
+#: Verb forms a joint clause can put after "MIRA and ILYA": "walk",
+#: "waits", "turn toward each other".
+_JOINT_VERB = re.compile(
+    r"(?:wait|stand|walk|sit|turn|look|face|hold|watch|follow|stare|smile"
+    r"|run|move|approach|enter|step|cross|reach|kneel|crouch|lean)s?\b"
+)
+
+
+#: Continuity notes are planner metadata appended to a shot line: they say
+#: what must stay the same, not what the shot introduces, so they never stage
+#: a subject or a prop.
+_CONTINUITY_NOTE_RE = re.compile(
+    r"\bContinuity(?:\s+holds)?\s*:\s*.*?(?:\.(?=\s|$)|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+#: A noun a sentence says is absent is not in the shot. The negator has to sit
+#: close enough to govern the noun: "not a single car" and "nor person" count,
+#: while "does not drive the car" keeps the car that is present.
+_NEGATED_MENTION_BEFORE = re.compile(
+    r"\b(?:not\s+(?:a|an|one|any|single)"
+    r"|(?:is|are|was|were)n['’]t\s+(?:a|an|one|any|single)"
+    r"|no|never|nor|neither|without)"
+    r"\s+(?:(?:a|an|the)\s+)?(?:(?:single|one|any|other|more|further)\s+)?"
+    r"(?:[A-Za-z0-9'-]+\s+){0,1}$",
+    re.IGNORECASE,
+)
+_NEGATED_MENTION_AFTER = re.compile(
+    r"^\s+(?:(?:is|are|was|were)\s+(?:absent|missing|nowhere)"
+    r"|(?:is|are|was|were)(?:n['’]t|\s+not)\s+"
+    r"(?:present|there|visible|in\s+sight|around))\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_continuity_notes(text):
+    text = str(text or "")
+    return re.sub(r"\s+", " ", _CONTINUITY_NOTE_RE.sub(" ", text)).strip()
+
+
+_QUOTED_SPEECH_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
+
+
+def _without_quoted_speech(text):
+    """The text with quoted speech blanked, so a spoken name is not on screen.
+
+    A line such as ``She says: "JACK! JACK you left the door open!"`` names
+    JACK only in speech. He is talked about, not present, so he must not be
+    staged as an actor or a prop. The quotes stay the same length, so a
+    mention found outside them keeps its position in the original text.
+    """
+    return _QUOTED_SPEECH_RE.sub(
+        lambda match: " " * len(match.group(0)), str(text or ""),
+    )
+
+
+def _mention_is_negated(text, match):
+    source = str(text or "")
+    before = source[max(0, match.start() - 90):match.start()]
+    if _NEGATED_MENTION_BEFORE.search(before):
+        return True
+    after = source[match.end():match.end() + 90]
+    return bool(_NEGATED_MENTION_AFTER.search(after))
+
+
+#: One beat stamp: ``[MM:SS.mmm]`` or a ``[start-end]`` range. The stamp
+#: carries a colon, so the beat sheet's ``[Shot 1]`` header is not a beat.
+_BEAT_STAMP_RE = re.compile(
+    r"\[\s*(?P<start>\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d+)?)"
+    r"(?:\s*[-\u2013]\s*(?P<end>\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d+)?))?"
+    r"\s*\]"
+)
+
+
+def _beat_seconds(value):
+    """A ``MM:SS.mmm`` stamp as seconds."""
+    total = 0.0
+    for part in str(value).replace(",", ".").split(":"):
+        total = total * 60.0 + float(part)
+    return total
+
+
+def _timed_beats(text, duration):
+    """One shot's own beat line, each beat at its place in the shot.
+
+    The writer emits ``[MM:SS.mmm] action`` lines (or a ``[start-end]``
+    range). A beat at 3.0 s in a 6.0 s shot sits at 0.5 of the scene, so the
+    builder can put the pose it describes at that moment. A line without a
+    stamp, or a shot without a length, returns no beats and keeps the
+    builder's whole-action path.
+    """
+    source = str(text or "").strip()
+    try:
+        limit = float(duration)
+    except (TypeError, ValueError):
+        return []
+    if not source or not (limit > 0):
+        return []
+    markers = list(_BEAT_STAMP_RE.finditer(source))
+    if not markers:
+        return []
+    beats = []
+    for index, marker in enumerate(markers):
+        stop = (markers[index + 1].start()
+                if index + 1 < len(markers) else len(source))
+        body = source[marker.end():stop].strip(" \t\r\n.;")
+        if not body:
+            continue
+        try:
+            start = _beat_seconds(marker.group("start"))
+        except (TypeError, ValueError):
+            continue
+        beats.append({
+            "time": round(max(0.0, min(1.0, start / limit)), 4),
+            "text": body,
+        })
+    return beats
+
+
+def _beat_names_actor(text, actor):
+    """Whether a beat names this actor, outside its quoted speech."""
+    source = _without_quoted_speech(text)
+    names = {
+        str(actor.get("label") or "").strip(),
+        re.sub(r"_\d+$", "", str(actor.get("name") or "")).strip(),
+    }
+    for name in names:
+        if name and re.search(
+            r"(?<!\w)%s(?!\w)" % re.escape(name), source, re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _apply_beat_timing(objects, beats, duration, start_state="", end_state=""):
+    """Place each actor's beat pose at that beat's own time in the shot.
+
+    The beat line is the timing source: a beat at 3.0 s in a 6.0 s shot puts
+    its pose at 0.5. Every actor plays the beats that name it, and the lead
+    plays a beat that names nobody. A beat's action is read with the same
+    action reader as the shot text, from the actor's mark at that moment, so
+    poses chain instead of each one resetting to the entry mark. A shot with
+    no timed beats keeps the builder's whole-action path.
+    """
+    entries = _timed_beats(beats, duration)
+    if not entries:
+        return False
+    actors = [
+        obj for obj in objects
+        if isinstance(obj, dict)
+        and str(obj.get("kind") or "") in ("character", "quadruped")
+    ]
+    if not actors:
+        return False
+    lead = actors[0]
+    changed = False
+    for actor in actors:
+        owned = [
+            beat for beat in entries if _beat_names_actor(beat["text"], actor)
+        ]
+        if actor is lead:
+            owned = owned + [
+                beat for beat in entries
+                if not any(
+                    _beat_names_actor(beat["text"], other) for other in actors
+                )
+            ]
+        seen = set()
+        owned = [
+            beat for beat in sorted(owned, key=lambda item: item["time"])
+            if not (beat["time"] in seen or seen.add(beat["time"]))
+        ]
+        if not owned:
+            continue
+        path = actor.get("path")
+        first = path[0] if isinstance(path, list) and path else {}
+        start = list(actor.get("pos") or first.get("pos") or [0.0, 0.0, 0.0])
+        start_pose = _pose_name(first.get("pose") or actor.get("pose")) or "stand"
+        keys = [{
+            "time": 0.0, "pos": list(start),
+            "yaw": float(actor.get("yaw") or 0.0),
+            "pitch": float(actor.get("pitch") or 0.0),
+            "pose": start_pose,
+        }]
+        mark = list(start)
+        texts = []
+        quadruped = str(actor.get("kind") or "") == "quadruped"
+        destination = None
+        for beat in owned:
+            body = _without_quoted_speech(beat["text"]).strip()
+            texts.append(beat["text"])
+            mini, target = _action_path(body, mark, quadruped=quadruped)
+            pose = mini[-1]
+            mark = list(pose["pos"])
+            if target:
+                destination = target.get("label") or destination
+            # A beat that only turns or looks keeps the body it already had;
+            # a beat that names a posture (or a dance, jump or walk) switches
+            # the pose. Reading the pose from the mini path alone would make
+            # every turn stand a seated actor back up.
+            beat_pose = _pose_name(pose.get("pose")) or start_pose
+            if not _BEAT_POSE_VERBS.search(body.lower()):
+                beat_pose = keys[-1]["pose"]
+            key = {
+                "time": beat["time"], "pos": list(mark),
+                "yaw": float(pose.get("yaw") or 0.0),
+                "pitch": float(pose.get("pitch") or 0.0),
+                "pose": beat_pose,
+            }
+            if pose.get("_getup"):
+                key["_getup"] = True
+            if beat["time"] <= 0.0:
+                keys[0] = key
+                keys[0]["time"] = 0.0
+                continue
+            if keys[-1]["time"] == key["time"]:
+                keys[-1] = key
+            else:
+                keys.append(key)
+        if keys[-1]["time"] < 1.0:
+            keys.append({**keys[-1], "time": 1.0})
+        if actor is lead:
+            # A frame-left to frame-right state still plays across the take.
+            start_side = _frame_side(start_state)
+            end_side = _frame_side(end_state)
+            if end_side and end_side != start_side:
+                start_x = float(keys[0]["pos"][0])
+                end_x = round(float(end_side) * 1.15, 2)
+                for key in keys:
+                    key["pos"][0] = round(
+                        start_x + (end_x - start_x) * float(key["time"]), 3,
+                    )
+                keys[-1]["yaw"] = round(
+                    _facing_yaw(end_x - start_x, 0.0), 3,
+                )
+        actor["pos"] = list(keys[0]["pos"])
+        actor["yaw"] = keys[0]["yaw"]
+        actor["pitch"] = keys[0]["pitch"]
+        actor["pose"] = keys[0]["pose"]
+        actor["path"] = keys
+        actor["_action"] = " ".join(texts)
+        actor["_travels"] = bool(_TRAVEL_VERBS.search(actor["_action"].lower()))
+        if destination:
+            actor["_destination"] = destination
+        changed = True
+    return changed
+
+
+def _named_character_names(text):
+    """Every proper name a shot puts on screen, in shot order.
+
+    The project writes screen characters in caps ("MIRA lifts the cup"), so
+    an all-caps name outside the scene heading is a character when it is the
+    subject of an action verb. One sentence can name a pair ("MIRA and ILYA
+    walk"), so both names around and/with/beside/near are kept when they share
+    that verb. A title-case name ("Maya walks") needs the same human verb,
+    which keeps streets, the weather, the camera and props out of the cast.
+    """
+    text = _strip_continuity_notes(str(text or ""))
+    body = text[_scene_heading_span(text):]
+    names = []
+    for match in re.finditer(r"[A-Za-z][A-Za-z'\u2019\-]{0,24}", body):
+        token = match.group(0)
+        if token.upper() in _LEAD_NON_NAMES:
+            continue
+        if _mention_is_negated(body, match):
+            continue
+        if _character_target_label(token) or _prop_target_label(token):
+            continue
+        folded = token.lower()
+        if folded in {name.lower() for name in names}:
+            continue
+        before = body[max(0, match.start() - 16):match.start()]
+        after = body[match.end():match.end() + 48]
+        next_word = re.match(r"\s*([A-Za-z]+)", after)
+        verb_after = bool(next_word and _is_character_verb(next_word.group(1)))
+        if token.isupper() and len(token) >= 2:
+            if re.search(r"\b(?:the|a|an)\s+$", before, re.IGNORECASE):
+                continue
+            if re.match(r"\s*['\u2019]s\b", after):
+                continue
+            if verb_after:
+                names.append(token)
+                continue
+            # "MIRA and ILYA walk": the pair shares one verb at the end.
+            if re.match(
+                r"^\s*(?:and|with|beside|near|plus)\s+[A-Z][A-Za-z'’\-]{1,24}\s+"
+                r"(?:wait|stand|walk|sit|turn|look|face|hold|watch|follow|stare"
+                r"|smile|run|move|approach|enter|step|cross|reach|kneel|crouch|lean)s?\b",
+                after,
+            ):
+                names.append(token)
+                continue
+            if (re.search(r"\b(?:and|with|beside|near|plus)\s+$", before, re.IGNORECASE)
+                    and _JOINT_VERB.search(after)):
+                names.append(token)
+                continue
+            # "A close-up of MIRA." names a character without an action.
+            if (re.match(r"\s*[.!?,;:]", after)
+                    and re.search(r"\bof\s+$", before, re.IGNORECASE)):
+                names.append(token)
+            continue
+        if not (token[0].isupper() and token[1:].islower()):
+            continue
+        # A title-case name is trusted where a shot introduces a person: at a
+        # sentence or beat start, or in an "as/while/when" camera phrase
+        # ("a wide shot as Mira lifts the key"). Elsewhere "A red Ferrari" or
+        # "A dog named Rex" would put an object or a pet's name in the cast;
+        # screen characters are otherwise written in caps.
+        anchored = not before.strip() or bool(re.search(
+            r"(?:[.!?:\-\u2013\u2014]\s+|\b(?:as|while|when)\s+)$",
+            before, re.IGNORECASE,
+        ))
+        if not anchored:
+            continue
+        if verb_after:
+            names.append(token)
+    return names
+
+
+def _named_character_lead(text):
+    """The shot's lead proper name, or "" when the shot names nobody."""
+    names = _named_character_names(text)
+    return names[0] if names else ""
+
+
+def _action_target(window):
+    """The person, camera or thing an action in ``window`` is aimed at.
+
+    Only direction phrases count: "turns toward the man", "looks at her",
+    "walks to the car", "faces the camera", "toward each other". A possessive
+    left/right ("turns to her left") is a heading, not a person.
+    """
+    low = str(window or "").lower()
+    if re.search(r"\b(each other|one another)\b", low):
+        return {"kind": "each_other"}
+    patterns = (
+        r"\b(?:toward|towards|to|at|into)\s+"
+        r"(?:(?:the|a|an|his|her|their|its)\s+)?([^.;,]{1,42})",
+        r"\b(?:faces?|facing)\s+"
+        r"(?:(?:the|a|an|his|her|their|its)\s+)?([^.;,]{1,42})",
+        r"\bfollow(?:s|ed|ing)?\s+"
+        r"(?:(?:the|a|an|his|her|their|its)\s+)?([^.;,]{1,42})",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, low):
+            phrase = match.group(1).strip()
+            if re.search(r"\b(?:her|his|their|my|your)\s+(?:left|right)\b", phrase):
+                continue
+            if re.match(r"^(?:the\s+)?(?:camera|viewer|lens|us)\b", phrase):
+                return {"kind": "camera"}
+            label = _character_target_label(phrase)
+            if label:
+                return {"kind": "character", "label": label, "phrase": phrase}
+            label = _prop_target_label(phrase)
+            if label:
+                return {"kind": "prop", "label": label, "phrase": phrase}
+            for word in re.findall(r"[a-z]+", phrase):
+                family = _TARGET_PRONOUNS.get(word)
+                if family:
+                    return {"kind": "pronoun", "family": family,
+                            "phrase": phrase, "at": match.start()}
+    return None
+
+
+def _set_action_yaw(actor, yaw, minimum=0.5):
+    """Turn every late key of a path toward a heading without moving it."""
+    for waypoint in actor.get("path") or []:
+        if float(waypoint.get("time") or 0.0) >= minimum:
+            waypoint["yaw"] = round(float(yaw), 3)
+
+
+def _target_mark(obj, at=0.65):
+    mark = obj.get("pos") or [0.0, 0.0, 0.0]
+    if obj.get("path"):
+        try:
+            evaluated = _eval_object_transform(obj, at)[0]
+            mark = [float(evaluated[0]), float(evaluated[1]), float(evaluated[2])]
+        except Exception:
+            pass
+    return mark
+
+
+def _walk_to_character(actor, target):
+    """Send a walk's late keys to the target's near face, then turn in."""
+    path = actor.get("path") or []
+    if not path:
+        return
+    actor_mark = path[0].get("pos") or actor.get("pos") or [0.0, 0.0, 0.0]
+    target_mark = _target_mark(target, 0.75)
+    dx = float(actor_mark[0]) - float(target_mark[0])
+    dz = float(actor_mark[2]) - float(target_mark[2])
+    distance = math.hypot(dx, dz)
+    reach = _object_radius(actor) + _object_radius(target) + 0.30
+    if distance <= max(0.1, reach):
+        end_x, end_z = float(actor_mark[0]), float(actor_mark[2])
+    else:
+        end_x = float(target_mark[0]) + dx / distance * reach
+        end_z = float(target_mark[2]) + dz / distance * reach
+    yaw = round(_facing_yaw(
+        float(target_mark[0]) - end_x, float(target_mark[2]) - end_z,
+    ), 3)
+    for waypoint in path:
+        if float(waypoint.get("time") or 0.0) >= 0.5:
+            waypoint["pos"] = [
+                round(end_x, 3), waypoint["pos"][1], round(end_z, 3),
+            ]
+            waypoint["yaw"] = yaw
+    actor["pos_end"] = list(path[-1]["pos"])
+
+
+def _apply_character_targets(objects):
+    """Aim turns, looks and walks at the character or camera they name."""
+    cast = list(objects)
+    for actor in cast:
+        window = actor.get("_action") or ""
+        if not window:
+            continue
+        if (re.search(r"\b(?:turns?|turning|faces?|facing)\s+away\b",
+                      window, re.IGNORECASE)
+                or re.search(
+                    r"\b(?:turns?|turning|faces?|facing)\s+back\b"
+                    r"(?!\s+(?:toward|towards|to|at))",
+                    window, re.IGNORECASE,
+                )):
+            _set_action_yaw(actor, math.pi)
+            actor.pop("_destination", None)
+            actor.pop("_face_prop", None)
+            continue
+        target = _action_target(window)
+        if target is None:
+            continue
+        kind = target.get("kind")
+        if kind == "camera":
+            _set_action_yaw(actor, 0.0)
+            actor.pop("_destination", None)
+            actor.pop("_face_prop", None)
+            continue
+        if kind == "each_other":
+            # Two women turning toward each other face one another, not a
+            # nearer man in the same shot.
+            same = [
+                other for other in cast
+                if other is not actor and other.get("label") == actor.get("label")
+            ]
+            candidates = same or [other for other in cast if other is not actor]
+        elif kind == "character":
+            candidates = [
+                other for other in cast
+                if other is not actor and other.get("label") == target.get("label")
+            ]
+        elif kind == "pronoun":
+            family = target.get("family")
+            candidates = [
+                other for other in cast
+                if other is not actor
+                and family in _character_pronouns(other.get("label") or "")
+            ]
+        elif kind == "prop":
+            # A prop is placed later; remember the heading/aim now. A walk
+            # gets the destination pass, a look or turn only faces it.
+            if actor.get("_travels"):
+                actor["_destination"] = target.get("label")
+            else:
+                actor["_face_prop"] = target.get("label")
+            continue
+        else:
+            continue
+        if not candidates:
+            continue
+        actor_mark = actor.get("pos") or [0.0, 0.0, 0.0]
+        target_obj = min(
+            candidates,
+            key=lambda other: math.hypot(
+                float((other.get("pos") or [0.0, 0.0, 0.0])[0])
+                - float(actor_mark[0]),
+                float((other.get("pos") or [0.0, 0.0, 0.0])[2])
+                - float(actor_mark[2]),
+            ),
+        )
+        if actor.get("_travels"):
+            _walk_to_character(actor, target_obj)
+        else:
+            mark = _target_mark(target_obj, 0.65)
+            _set_action_yaw(actor, _facing_yaw(
+                float(mark[0]) - float(actor_mark[0]),
+                float(mark[2]) - float(actor_mark[2]),
+            ))
+        actor.pop("_destination", None)
+        actor.pop("_face_prop", None)
+
+
+def _prop_mentions(text):
+    mentions = []
+    for pattern, label, _kind, _scale, _color in _PROP_LEXICON:
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            if _mention_is_negated(text, match):
+                continue
+            mentions.append((match.start(), match.end(), label))
+    mentions.sort(key=lambda item: item[0])
+    return mentions
+
+
+def _separate_prop_target(actor, text, groups):
+    """A prop named outside the actor's own sentence gives the beat its mark.
+
+    Only when the actor's own clause names no destination or direction: "A
+    woman walks. A red car waits." walks her to the car, while "A woman walks
+    left. A red car waits." keeps left. A prop in a sentence about another
+    character is not borrowed, so a supporting actor's car stays theirs.
+    """
+    window = actor.get("_action") or ""
+    if not (_TRAVEL_VERBS.search(window) or _TURN_VERBS.search(window)
+            or _LOOK_VERBS.search(window)):
+        return None
+    if re.search(r"\b(left|right|away|back(?:wards)?)\b", window):
+        return None
+    if _action_target(window) is not None:
+        return None
+    mention = int(actor.get("_mention") or 0)
+    own_start, own_end = _sentence_bounds(text, mention)
+    group = actor.get("_group")
+    best = None
+    for start, end, label in _prop_mentions(text):
+        if own_start <= start < own_end:
+            continue
+        if label in _PROP_TABLETOP:
+            continue
+        sentence_start, sentence_end = _sentence_bounds(text, start)
+        sentence = text[sentence_start:sentence_end]
+        first = _first_character_group(sentence, groups)
+        if first is not None and first is not group:
+            continue
+        distance = min(abs(start - mention), abs(end - mention))
+        if best is None or distance < best[0]:
+            best = (distance, label)
+    return best[1] if best else None
+
+
+def _apply_prop_facing(objects):
+    """Aim a turn or look at the prop a later sentence named."""
+    for actor in objects:
+        label = actor.pop("_face_prop", None)
+        if not label:
+            continue
+        target = next((obj for obj in objects if obj.get("label") == label), None)
+        if target is None:
+            continue
+        actor_mark = actor.get("pos") or [0.0, 0.0, 0.0]
+        target_mark = target.get("pos") or [0.0, 0.0, 0.0]
+        _set_action_yaw(actor, _facing_yaw(
+            float(target_mark[0]) - float(actor_mark[0]),
+            float(target_mark[2]) - float(actor_mark[2]),
+        ))
+
+
+_MOVES = (
+    (r"\b(push(?:es|ing)? in|push-in|doll(?:y|ies|ying) in|moves? toward|approaches?)\b", "push"),
+    (r"\b(pull(?:s|ing)? out|pull-out|doll(?:y|ies|ying) out|pulls? away|moves? backward)\b", "pull"),
+    (r"\b(trucks?|tracks?|tracking) left\b", "truck_left"),
+    (r"\b(trucks?|tracks?|tracking) right\b", "truck_right"),
+    (r"\b(slides?|drifts?) left\b", "truck_left"),
+    (r"\b(slides?|drifts?) right\b", "truck_right"),
+    (r"\b(pedestals? up|cranes? up|rises?|rising)\b", "ped_up"),
+    (r"\b(pedestals? down|cranes? down|descends?)\b", "ped_down"),
+    (r"\b((?:whip\s+)?pan(?:s|ning)? left)\b", "pan_left"),
+    (r"\b((?:whip\s+)?pan(?:s|ning)? right)\b", "pan_right"),
+    (r"\b(tilt(?:s|ing)? up)\b", "tilt_up"),
+    (r"\b(tilt(?:s|ing)? down|tilts? gently down)\b", "tilt_down"),
+    (r"\b(zoom(?:s|ing)? in)\b", "zoom_in"),
+    (r"\b(zoom(?:s|ing)? out)\b", "zoom_out"),
+)
+
+
+def _clause_camera_moves(clause):
+    """The camera moves one clause names, in a fixed order."""
+    moves = []
+    for pattern, move in _MOVES:
+        if move not in moves and re.search(pattern, clause):
+            moves.append(move)
+    if re.search(r"\b(arc|arcs|arcs? around|orbit|orbits|circl(?:e|es|ing))\b", clause):
+        moves.append("arc")
+    if re.search(
+        r"\b(tracking shot|tracking camera|follows? (?:the|her|him|them|it|subject"
+        r"|actor|action)|following (?:the|her|him|them|subject|actor)|camera follows?)\b",
+        clause,
+    ):
+        moves.append("follow")
+    return moves
+
+
+def _camera_segments(focus, text):
+    """The camera phrase split into beats, in the order the shot names them.
+
+    Bracket tags are one beat each, as the attached previz node reads them.
+    Without tags the camera phrase splits on commas and "then", so "push in,
+    then truck right" becomes two keys instead of one blended end pose. A
+    clause with no camera move joins the beat before it, so framing words do
+    not create empty beats.
+    """
+    tags = [tag.lower() for tag in re.findall(r"\[([^\]]{1,48})\]", text)]
+    beats = []
+    for tag in tags:
+        moves = _clause_camera_moves(tag)
+        if moves:
+            beats.append(moves)
+    if beats:
+        return beats
+    source = str(focus or "").lower()
+    for part in re.split(r"\s*(?:,|;|\bthen\b|\band then\b)\s*", source):
+        moves = _clause_camera_moves(part)
+        if not moves:
+            continue
+        if beats and set(moves) <= set(beats[-1]):
+            continue
+        beats.append(moves)
+    if beats:
+        return beats
+    moves = _clause_camera_moves(source)
+    return [moves] if moves else []
+
+
+def _camera_beat_times(beats, duration, count):
+    """The camera key times, placed on the shot's own story beats.
+
+    The camera phrase gives the moves; the beat line gives the moments. A
+    move ends on a beat the actor also plays, instead of on an equal slice of
+    the shot. When there are more moves than beats, the extra moves fill the
+    space after the last beat up to the end. No timed beats returns no marks,
+    so the camera keeps its equal slices.
+    """
+    if count < 1:
+        return []
+    marks = sorted({
+        beat["time"] for beat in _timed_beats(beats, duration)
+        if 0.0 < beat["time"] < 1.0
+    })
+    if not marks:
+        return []
+    ends = marks[-count:] if len(marks) >= count else list(marks)
+    if len(ends) < count:
+        base = ends[-1]
+        extra = count - len(ends)
+        ends.extend(
+            round(base + (1.0 - base) * step / float(extra), 4)
+            for step in range(1, extra + 1)
+        )
+    return ends
+
+
+_SEAT_WORD_LABELS = {
+    "sofa": "Sofa", "couch": "Sofa", "chair": "Chair", "stool": "Stool",
+    "bench": "Bench", "bed": "Bed", "throne": "Throne",
+}
+_SEAT_LABELS = tuple(sorted(set(_SEAT_WORD_LABELS.values())))
+_SEAT_ACTION_RE = re.compile(
+    r"\b(sofa|couch|chair|stool|bench|bed|throne)\b", re.IGNORECASE,
+)
+
+
+def _seat_front(seat, offset=0.0):
+    """The mark on a seat's front edge, at one of its seating offsets."""
+    yaw = float(seat.get("yaw") or 0.0)
+    front = _prop_depth_reach(seat) * 0.55
+    return (
+        float(seat["pos"][0]) + math.sin(yaw) * front + offset,
+        float(seat["pos"][2]) + math.cos(yaw) * front,
+    )
+
+
+def _seat_actor(actor, seat, offset=0.0):
+    """Put an actor's seated keys on a seat's front edge.
+
+    A stand key that follows a seated key is the get-up, so it stays on the
+    seat line too. Returns whether any key moved.
+    """
+    path = actor.get("path")
+    if not isinstance(path, list) or not path:
+        return False
+    x, z = _seat_front(seat, offset)
+    moved = False
+    for key in path:
+        pose = _pose_name(key.get("pose"))
+        if pose not in ("sit", "lie") and not key.get("_getup"):
+            # A stand beat is its own mark. Only the get-up key that ends a
+            # seated clause belongs on the seat line.
+            continue
+        key["pos"][0] = round(x, 3)
+        key["pos"][2] = round(z, 3)
+        if pose == "lie":
+            key["pos"][1] = round(
+                float(seat["pos"][1]) + float(seat["scale"][1]) * 0.55, 3,
+            )
+        moved = True
+    if moved:
+        actor["pos"] = list(path[0]["pos"])
+        actor["yaw"] = float(path[0].get("yaw") or 0.0)
+        actor["pitch"] = float(path[0].get("pitch") or 0.0)
+    return moved
+
+
+def _seat_actors(actors, placed, text=""):
+    """Put a seated actor on the seat its own clause names.
+
+    "JACK sits on the couch" used to leave Jack standing beside a sofa that
+    was pushed behind him. The seat is already staged, so this pass moves the
+    seated keys onto the seat's front edge and leaves a walk into the seat
+    alone. The seated silhouette is drawn from the key's pose, so the body,
+    not only the mark, reads as sitting.
+    """
+    seats = [
+        obj for obj in placed
+        if str(obj.get("label") or "") in _SEAT_LABELS
+    ]
+    if not seats:
+        return
+    claimed = {}
+    for actor in actors:
+        path = actor.get("path")
+        if not isinstance(path, list) or not path:
+            continue
+        poses = {_pose_name(key.get("pose")) for key in path}
+        if not poses & {"sit", "lie"}:
+            continue
+        action = str(actor.get("_action") or "")
+        match = _SEAT_ACTION_RE.search(action)
+        if not match:
+            # "Sits on the floor" is not a seat: only the seat the clause
+            # names moves the body. A chair elsewhere in the set is not it.
+            continue
+        label = _SEAT_WORD_LABELS.get(match.group(1).lower())
+        seat = next(
+            (obj for obj in seats if obj.get("label") == label), None,
+        )
+        if seat is None:
+            continue
+        # Two actors can share a sofa; a chair seats one. The offset keeps a
+        # pair from occupying the same mark.
+        count = claimed.get(id(seat), 0)
+        claimed[id(seat)] = count + 1
+        offset = 0.0
+        if seat.get("label") in ("Sofa", "Bench", "Bed"):
+            offset = (0.0, 0.55, -0.55)[count % 3]
+        _seat_actor(actor, seat, offset)
+
+
+def _screen_actor_names(text, actors):
+    """The staged characters a shot's own words put on a screen.
+
+    The relation can sit in the action ("CLOWN dances on the TV screen") or in
+    a continuity note ("TV displaying CLOWN"). Only a character already
+    staged from the action is returned, so a continuity note can anchor a
+    body but can never add one.
+    """
+    low = _without_quoted_speech(str(text or ""))
+    names = []
+    for actor in actors:
+        label = str(actor.get("label") or actor.get("name") or "").strip()
+        if not label:
+            continue
+        name = re.escape(label)
+        shown = re.search(
+            r"\b(?:tv|television|monitor|screen)\b[^.;]{0,50}"
+            r"\b(?:displays?|displaying|shows?|showing|plays?|playing"
+            r"|broadcasts?|broadcasting)\b[^.;]{0,40}\b%s\b" % name,
+            low, re.IGNORECASE,
+        )
+        on_screen = re.search(
+            r"\b%s\b[^.;]{0,40}\b(?:on|inside|in|across|through|from)\s+"
+            r"(?:the\s+|a\s+)?(?:tv|television|screen|monitor|display)\b" % name,
+            low, re.IGNORECASE,
+        )
+        if shown or on_screen:
+            names.append(label)
+    return names
+
+
+def _screen_anchor_body(actor, screen):
+    """Move one actor's path onto the face of a screen, at glass scale."""
+    path = actor.get("path")
+    if not isinstance(path, list) or not path:
+        return False
+    width = float(screen["scale"][0])
+    height = float(screen["scale"][1])
+    figure = max(0.30, height * 0.62)
+    yaw = float(screen.get("yaw") or 0.0)
+    # The face of the set's glass: half its depth plus a small offset, so the
+    # figure is in front of the screen instead of hidden inside its box.
+    face = _prop_depth_reach(screen) + 0.04
+    x = float(screen["pos"][0]) + math.sin(yaw) * face
+    z = float(screen["pos"][2]) + math.cos(yaw) * face
+    floor = float(screen["pos"][1]) + height * 0.20
+    anchor_x = float(actor.get("pos", [0.0, 0.0, 0.0])[0])
+    anchor_z = float(actor.get("pos", [0.0, 0.0, 0.0])[2])
+    for key in path:
+        key["pos"] = [
+            round(x + (float(key["pos"][0]) - anchor_x) * 0.30, 3),
+            round(floor + float(key["pos"][1]) * 0.30, 3),
+            round(z + (float(key["pos"][2]) - anchor_z) * 0.30, 3),
+        ]
+        key["yaw"] = 0.0
+        key["pitch"] = 0.0
+    actor["scale"] = [
+        round(max(0.15, width * 0.20), 3),
+        round(figure, 3),
+        round(max(0.15, width * 0.14), 3),
+    ]
+    actor["pos"] = list(path[0]["pos"])
+    actor["yaw"] = 0.0
+    actor["pitch"] = 0.0
+    actor["pose"] = path[0].get("pose") or actor.get("pose") or "stand"
+    actor.pop("_destination", None)
+    actor.pop("_face_prop", None)
+    return True
+
+
+def _anchor_screen_actors(actors, placed, text=""):
+    """Draw a screen character on the screen, not in the room.
+
+    A media shot's body comes from the same text as the screen: "TV displaying
+    CLOWN" puts the clown on the glass at television scale. Without this pass
+    the actor stood on the floor beside the set, which reads as a person in
+    the room instead of a picture on the screen.
+    """
+    screens = [
+        obj for obj in placed
+        if str(obj.get("label") or "") in ("Screen", "Laptop")
+    ]
+    if not screens:
+        return
+    names = _screen_actor_names(text, actors)
+    if not names:
+        return
+    for actor in actors:
+        label = str(actor.get("label") or actor.get("name") or "")
+        if label in names:
+            _screen_anchor_body(actor, screens[0])
+
+
+def _object_mark_at(obj, norm_t):
+    """An object's position at a normalized time, from its own path."""
+    pos = list(obj.get("pos") or [0.0, 0.0, 0.0])
+    path = obj.get("path")
+    if not isinstance(path, list) or not path:
+        return pos
+    keys = [key for key in path if isinstance(key, dict) and "pos" in key]
+    if not keys:
+        return pos
+    keys.sort(key=lambda key: float(key.get("time") or 0.0))
+    if len(keys) == 1:
+        return list(keys[0]["pos"])
+    t = min(max(float(norm_t), 0.0), 1.0)
+    for index in range(len(keys) - 1):
+        start, end = keys[index], keys[index + 1]
+        start_t = float(start.get("time") or 0.0)
+        end_t = float(end.get("time") or 0.0)
+        if start_t <= t <= end_t:
+            span = end_t - start_t
+            local = 0.0 if span <= 1e-6 else (t - start_t) / span
+            return [
+                float(start["pos"][axis])
+                + (float(end["pos"][axis]) - float(start["pos"][axis])) * local
+                for axis in range(3)
+            ]
+    return list(keys[-1]["pos"])
+
+
+#: A place phrase after a character's name. When the phrase is not a media
+#: noun, the shot's own words put the body somewhere in the room, so the
+#: previous shot's screen cannot claim it.
+_PLACE_PREP_RE = re.compile(
+    r"\b(?:on|onto|in|inside|at|beside|besides|by|near|next\s+to"
+    r"|in\s+front\s+of|behind|across|under|over)\s+"
+    r"(?:the\s+|a\s+|an\s+|his\s+|her\s+|their\s+|its\s+)?([a-z]+)"
+)
+#: Place nouns that mean the glass, not the floor. "CLOWN stands in the
+#: doorway" is a room mark; "CLOWN dances on the screen" is not.
+_MEDIA_PLACE_WORDS = {
+    "tv", "television", "screen", "monitor", "display", "video", "film",
+    "footage", "broadcast", "feed",
+}
+
+
+_HEADING_PREFIX_RE = re.compile(
+    r"^(?:INT\.?|EXT\.?|EST\.?|I\s*/\s*E|INT\.?\s*/\s*EXT\.?)[.\s]*",
+    re.IGNORECASE,
+)
+
+
+def _shot_location(heading):
+    """The place a scene heading names, without INT/EXT or the time of day."""
+    text = " ".join(str(heading or "").split())
+    if not text:
+        return ""
+    text = _HEADING_PREFIX_RE.sub("", text)
+    text = re.split(r"\s+[-\u2013\u2014]\s+", text, maxsplit=1)[0]
+    return text.strip(" .").casefold()
+
+
+def _same_location(heading, previous_heading):
+    """Whether two shot headings name the same place.
+
+    A missing heading cannot prove a cut, so the previous end state stays
+    usable. A different place is a new set: the previous shot's screen or
+    seat never follows an actor through it.
+    """
+    current = _shot_location(heading)
+    previous = _shot_location(previous_heading)
+    return not current or not previous or current == previous
+
+
+def _previous_objects(previous):
+    """The object list of a previous Blocking scene or record."""
+    scene = previous
+    if isinstance(previous, dict) and isinstance(previous.get("scene"), dict):
+        scene = previous["scene"]
+    objects = scene.get("objects") if isinstance(scene, dict) else None
+    return objects if isinstance(objects, list) else []
+
+
+def _previous_screen_state(previous):
+    """The screen a scene ends on, and the characters drawn on it.
+
+    ``previous`` is the previous shot's Blocking scene, or its record. The
+    body check is the one ``_screen_anchor_body`` creates: the last mark sits
+    on the glass and the figure is shorter than the screen itself.
+    """
+    objects = _previous_objects(previous)
+    if not objects:
+        return None, []
+    screens = [
+        obj for obj in objects
+        if isinstance(obj, dict)
+        and str(obj.get("label") or "") in ("Screen", "Laptop")
+    ]
+    if not screens:
+        return None, []
+    screen = screens[0]
+    try:
+        width = float(screen["scale"][0])
+        height = float(screen["scale"][1])
+        depth = float(screen["scale"][2])
+        origin = [float(value) for value in screen["pos"][:3]]
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None, []
+    names = []
+    for actor in objects:
+        if not isinstance(actor, dict):
+            continue
+        if str(actor.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        label = str(actor.get("label") or actor.get("name") or "").strip()
+        if not label:
+            continue
+        try:
+            body = float((actor.get("scale") or [1.0, 1.75, 1.0])[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if body >= height * 0.9:
+            continue
+        mark = _object_mark_at(actor, 1.0)
+        if abs(float(mark[0]) - origin[0]) > width * 0.5 + 0.5:
+            continue
+        if abs(float(mark[2]) - origin[2]) > depth * 0.5 + 0.5:
+            continue
+        if float(mark[1]) > origin[1] + height:
+            continue
+        names.append(label)
+    return screen, names
+
+
+def _restaged_in_room(text, actor):
+    """Whether the shot's own words put a character somewhere in the room.
+
+    A place phrase that is not a screen ("in the doorway", "on the couch")
+    is the shot's own staging, so the previous shot's screen does not keep the
+    body. A media phrase ("on the screen") is not a room mark.
+    """
+    label = str(actor.get("label") or "").strip().lower()
+    if not label:
+        return False
+    low = str(text or "").lower()
+    for match in re.finditer(r"(?<!\w)%s(?!\w)" % re.escape(label), low):
+        window = low[match.end():match.end() + 60]
+        for place in _PLACE_PREP_RE.finditer(window):
+            if place.group(1) not in _MEDIA_PLACE_WORDS:
+                return True
+    return False
+
+
+#: End poses the next shot inherits when its own line does not restate them.
+_CARRIED_POSES = ("sit", "kneel", "crouch", "lie", "walk", "run")
+
+
+def _previous_actor_state(previous):
+    """What each character's body and mark are at the end of a scene.
+
+    Returns a map from label to the last pose, the last moving direction and
+    the seat the body sits on. The next shot reads this when its own line has
+    no pose or movement verb for that character.
+    """
+    objects = _previous_objects(previous)
+    seats = [
+        obj for obj in objects
+        if isinstance(obj, dict)
+        and str(obj.get("label") or "") in _SEAT_LABELS
+    ]
+    states = {}
+    for actor in objects:
+        if not isinstance(actor, dict):
+            continue
+        if str(actor.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        label = str(actor.get("label") or actor.get("name") or "").strip()
+        if not label:
+            continue
+        path = actor.get("path")
+        keys = sorted(
+            (key for key in (path if isinstance(path, list) else [])
+             if isinstance(key, dict) and key.get("pos")),
+            key=lambda key: float(key.get("time") or 0.0),
+        )
+        pose = _pose_name(
+            (keys[-1].get("pose") if keys else "") or actor.get("pose")
+        ) or "stand"
+        mark = _object_mark_at(actor, 1.0)
+        direction = None
+        for index in range(len(keys) - 1, 0, -1):
+            dx = float(keys[index]["pos"][0]) - float(keys[index - 1]["pos"][0])
+            dz = float(keys[index]["pos"][2]) - float(keys[index - 1]["pos"][2])
+            length = math.hypot(dx, dz)
+            if length > 0.05:
+                direction = (dx / length, dz / length)
+                break
+        seat = None
+        if pose in ("sit", "lie"):
+            for candidate in seats:
+                x, z = _seat_front(candidate)
+                if (abs(float(mark[0]) - x) <= 0.7
+                        and abs(float(mark[2]) - z) <= 0.7):
+                    seat = candidate
+                    break
+        states[label] = {
+            "pose": pose,
+            "seat": seat,
+            "direction": direction or (0.0, -1.0),
+        }
+    return states
+
+
+def _continuity_prop(prop):
+    """A copy of a previous shot's prop, for a shot that does not restage it."""
+    label = str(prop.get("label") or "Prop")
+    entry = {
+        key: prop.get(key) for key in
+        ("kind", "pos", "yaw", "pitch", "scale", "color", "label")
+        if key in prop
+    }
+    entry["name"] = label
+    entry["kind"] = entry.get("kind") or "box"
+    entry["pos"] = list(entry.get("pos") or [0.0, 0.0, 0.0])
+    entry["scale"] = list(entry.get("scale") or [1.0, 1.0, 1.0])
+    entry["yaw"] = float(entry.get("yaw") or 0.0)
+    entry["pitch"] = float(entry.get("pitch") or 0.0)
+    entry["color"] = entry.get("color") or "#4ea8de"
+    entry["label"] = label
+    return entry
+
+
+def _add_continuity_prop(objects, prop):
+    """Add a previous shot's prop under a name this scene does not use."""
+    entry = _continuity_prop(prop)
+    taken = {str(obj.get("name") or "") for obj in objects}
+    label = str(entry.get("label") or "Prop")
+    number = 1
+    while "%s_%d" % (label, number) in taken:
+        number += 1
+    entry["name"] = "%s_%d" % (label, number)
+    objects.append(entry)
+    return entry
+
+
+def _continuity_seat(actor, placed, previous_seat, action=None):
+    """The seat a carried seated body lands on, adding the old one if needed."""
+    action = str(
+        action if action is not None else (actor.get("_action") or "")
+    )
+    match = _SEAT_ACTION_RE.search(action)
+    staged = [
+        obj for obj in placed
+        if str(obj.get("label") or "") in _SEAT_LABELS
+    ]
+    if match:
+        label = _SEAT_WORD_LABELS.get(match.group(1).lower())
+        named = next((obj for obj in staged if obj.get("label") == label), None)
+        if named is not None:
+            return named
+    if previous_seat is not None:
+        same = next((
+            obj for obj in staged
+            if obj.get("label") == previous_seat.get("label")
+        ), None)
+        if same is not None:
+            return same
+        return _add_continuity_prop(placed, previous_seat)
+    # A body the previous shot left on the floor keeps the floor, even when
+    # another seat happens to be in this room.
+    return None
+
+
+def _carry_walk(actor, pose, direction):
+    """Keep a walking body moving, and keep any turn or look it names.
+
+    The carried walk faces the way it moves. A turn or look in the new line
+    is read as an offset from the body's own opening facing, so the head
+    direction changes instead of resetting to the old walk heading.
+    """
+    step = 3.4 if pose == "run" else 2.2
+    path = actor.get("path")
+    keys = sorted(
+        (key for key in (path if isinstance(path, list) else [])
+         if isinstance(key, dict) and key.get("pos")),
+        key=lambda key: float(key.get("time") or 0.0),
+    )
+    start = list(
+        actor.get("pos")
+        or (keys[0].get("pos") if keys else [0.0, 0.0, 0.0])
+    )
+    start = [round(float(value), 3) for value in start]
+    base_yaw = round(_facing_yaw(direction[0], direction[1]), 3)
+    start_yaw = float(keys[0].get("yaw") or 0.0) if keys else 0.0
+    start_pitch = float(keys[0].get("pitch") or 0.0) if keys else 0.0
+    end = [
+        round(float(start[0]) + float(direction[0]) * step, 3),
+        float(start[1]),
+        round(float(start[2]) + float(direction[1]) * step, 3),
+    ]
+    # One key per moment of the new line that changes the facing or the pitch.
+    marks = {}
+    for key in keys[1:]:
+        time = min(1.0, max(0.0, float(key.get("time") or 0.0)))
+        if time <= 0.0:
+            continue
+        yaw = float(key.get("yaw") or 0.0)
+        pitch = float(key.get("pitch") or 0.0)
+        if abs(yaw - start_yaw) < 0.1 and abs(pitch - start_pitch) < 0.1:
+            # The default weight sway is not a turn or a look.
+            continue
+        marks[round(time, 4)] = (
+            base_yaw + (yaw - start_yaw), pitch - start_pitch,
+        )
+    walk_keys = [{
+        "time": 0.0, "pos": list(start), "yaw": base_yaw,
+        "pitch": round(start_pitch, 3), "pose": pose,
+    }]
+    for time in sorted(marks):
+        if time >= 1.0:
+            continue
+        yaw, pitch = marks[time]
+        walk_keys.append({
+            "time": round(time, 3),
+            "pos": [
+                round(float(start[axis]) + (float(end[axis]) - float(start[axis])) * time, 3)
+                for axis in range(3)
+            ],
+            "yaw": round(yaw, 3), "pitch": round(pitch, 3), "pose": pose,
+        })
+    last = marks[max(marks)] if marks else (base_yaw, start_pitch)
+    walk_keys.append({
+        "time": 1.0, "pos": end, "yaw": round(last[0], 3),
+        "pitch": round(last[1], 3), "pose": pose,
+    })
+    actor["path"] = walk_keys
+    actor["pos"] = list(walk_keys[0]["pos"])
+    actor["yaw"] = walk_keys[0]["yaw"]
+    actor["pitch"] = walk_keys[0]["pitch"]
+    actor["pose"] = pose
+    actor["_travels"] = True
+
+
+def _actor_action_window(text, actor, cast=None):
+    """The shot clauses that say what one staged actor does.
+
+    The offline builder stores this window on its actors. A text-model scene
+    has no such field, so the same window is rebuilt from the shot text and
+    the actor's label before the continuity check reads it.
+    """
+    low = _without_quoted_speech(_strip_continuity_notes(str(text or ""))).lower()
+    label = str(actor.get("label") or actor.get("name") or "").strip().lower()
+    if not label:
+        return ""
+    groups = _character_groups(low, cast=cast)
+    for group in groups:
+        if str(group.get("label") or "").strip().lower() != label:
+            continue
+        positions = group.get("positions") or []
+        if positions:
+            return _action_window(
+                low, positions[0], group=group, groups=groups,
+            )
+    match = re.search(r"(?<!\w)%s(?!\w)" % re.escape(label), low)
+    if match is None:
+        return ""
+    start, end = _sentence_bounds(low, match.start())
+    return low[start:end]
+
+
+def _apply_end_state_continuity(actors, placed, text="", previous=None,
+                                cast=None):
+    """Keep a seated or walking body when the next line does not restate it.
+
+    The shot's own text is the first source: a pose or movement verb in the
+    character's own clause keeps the shot's staging, and a new place keeps its
+    mark. Otherwise the character the previous shot left seated stays on the
+    seat (the seat comes forward when this shot does not stage one), and one
+    left walking keeps walking the way it was going.
+    """
+    states = _previous_actor_state(previous)
+    if not states:
+        return False
+    _screen, screen_names = _previous_screen_state(previous)
+    screen_names = set(screen_names)
+    changed = False
+    for actor in actors:
+        label = str(actor.get("label") or actor.get("name") or "").strip()
+        state = states.get(label)
+        if state is None or state["pose"] not in _CARRIED_POSES:
+            continue
+        if label in screen_names:
+            # The screen carry keeps a body on the glass.
+            continue
+        pose = state["pose"]
+        action = str(actor.get("_action") or "")
+        if not action:
+            action = _actor_action_window(text, actor, cast)
+        if _BEAT_POSE_VERBS.search(action.lower()):
+            # The shot names a body or a move of its own.
+            continue
+        if _screen_actor_names(text, [actor]):
+            continue
+        seated = pose in ("sit", "kneel", "crouch", "lie")
+        if _restaged_in_room(text, actor):
+            # A new place is the shot's own staging. A seat word is not new:
+            # "watches from the couch" still reads as seated on it.
+            if not (seated and _SEAT_ACTION_RE.search(action)):
+                continue
+        path = actor.get("path")
+        if not isinstance(path, list) or not path:
+            continue
+        if seated:
+            for key in path:
+                key["pose"] = pose
+            actor["pose"] = pose
+            seat = _continuity_seat(
+                actor, placed, state.get("seat"), action,
+            )
+            if seat is not None:
+                _seat_actor(actor, seat)
+        else:
+            _carry_walk(actor, pose, state["direction"])
+        changed = True
+    return changed
+
+
+def _apply_screen_continuity(objects, text="", previous=None):
+    """Keep a character on the screen the previous shot ended on.
+
+    The shot's own text is the first source. A character the shot puts on the
+    glass or in the room keeps that staging, and a character that walks keeps
+    the room. Otherwise the character the previous shot left on a screen stays
+    there, and the screen itself comes forward when this shot does not stage
+    one. This is why "the clown continues to dance" stays on the TV without
+    the line naming the TV again.
+    """
+    screen, names = _previous_screen_state(previous)
+    if screen is None or not names:
+        return False
+    actors = {}
+    for obj in objects or []:
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        label = str(obj.get("label") or obj.get("name") or "").strip()
+        if label and label not in actors:
+            actors[label] = obj
+    carry = [actors[name] for name in names if name in actors]
+    if not carry:
+        return False
+    on_glass = set(_screen_actor_names(text, carry))
+    carry = [
+        actor for actor in carry
+        if str(actor.get("label") or "").strip() not in on_glass
+        and not actor.get("_travels")
+        and not _restaged_in_room(text, actor)
+    ]
+    if not carry:
+        return False
+    staged = next((
+        obj for obj in objects
+        if str(obj.get("label") or "") in ("Screen", "Laptop")
+    ), None)
+    if staged is None:
+        staged = _add_continuity_prop(objects, screen)
+    for actor in carry:
+        _screen_anchor_body(actor, staged)
+    return True
+
+
+#: A prop's own move words. A line that says the sofa moved gives the shot
+#: its own mark, and the scene layout takes the new one.
+_PROP_MOVE_RE = re.compile(
+    r"\b(moves?|moved|moving|shifts?|shifted|slides?|slid|drags?|dragged"
+    r"|pushes?|pushed|pulls?|pulled|places?|placed|puts?|put|sets?|set"
+    r"|turns?|turned|swings?|swung|lifts?|lifted|carries|carried"
+    r"|rearranges?|rearranged)\b",
+    re.IGNORECASE,
+)
+
+
+def _layout_pos(value):
+    """A position as three rounded numbers, or None when it is not one."""
+    try:
+        return [round(float(value[axis]), 3) for axis in range(3)]
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+
+
+def _label_is_named(label, text):
+    """Whether a shot's own words name a scene object's label."""
+    low = str(text or "").lower()
+    if not low:
+        return False
+    pattern = _prop_text_pattern(str(label or ""))
+    if pattern:
+        return re.search(pattern, low) is not None
+    return re.search(
+        r"(?<!\w)%s(?!\w)" % re.escape(str(label or "").lower()), low,
+    ) is not None
+
+
+def scene_layout(scene, text=None):
+    """The set marks a scene ends with, for the next shot in the same place.
+
+    A prop keeps the mark it was staged on. A character keeps the mark it
+    ends on, so the next shot in the room opens where this one left them
+    instead of restaging the whole set from its first mark. With ``text``,
+    only the props the shot's own words name are kept: a place's added set
+    piece must not feed back into the layout that places props, or the next
+    build moves them.
+    """
+    layout = {"props": {}, "actors": {}}
+    counts = {}
+    for obj in _previous_objects(scene):
+        if not isinstance(obj, dict):
+            continue
+        label = str(obj.get("label") or obj.get("name") or "").strip()
+        if not label:
+            continue
+        if str(obj.get("kind") or "") in ("character", "quadruped"):
+            pos = _layout_pos(_object_mark_at(obj, 1.0))
+            if pos is not None:
+                layout["actors"][label] = {"pos": pos}
+            continue
+        if text is not None and not _label_is_named(label, text):
+            continue
+        pos = _layout_pos(obj.get("pos"))
+        if pos is None:
+            continue
+        # Two crates are two entries: key them by place order, not by label,
+        # so one prop never replaces the other in the place set.
+        counts[label] = counts.get(label, 0) + 1
+        key = label if counts[label] == 1 else "%s#%d" % (label, counts[label])
+        entry = {"label": label, "pos": pos, "kind": str(obj.get("kind") or "box")}
+        for field in ("yaw", "pitch"):
+            try:
+                entry[field] = round(float(obj.get(field) or 0.0), 3)
+            except (TypeError, ValueError):
+                entry[field] = 0.0
+        scale = _layout_pos(obj.get("scale"))
+        if scale is not None:
+            entry["scale"] = scale
+        if obj.get("color"):
+            entry["color"] = str(obj.get("color"))
+        layout["props"][key] = entry
+    return layout
+
+
+def merge_scene_layout(layout, update):
+    """One place's remembered marks, with a new shot's marks on top."""
+    merged = {"props": {}, "actors": {}}
+    for source in (layout, update):
+        if not isinstance(source, dict):
+            continue
+        for group in ("props", "actors"):
+            entries = source.get(group)
+            if not isinstance(entries, dict):
+                continue
+            for label, entry in entries.items():
+                if isinstance(entry, dict) and isinstance(entry.get("pos"), list):
+                    merged[group][str(label)] = dict(entry)
+    return merged
+
+
+def _layout_entry(layout, group, label):
+    """One remembered mark, or None when the place has not staged it yet."""
+    entries = layout.get(group) if isinstance(layout, dict) else None
+    if not isinstance(entries, dict) or not label:
+        return None
+    entry = entries.get(str(label))
+    if isinstance(entry, dict):
+        return entry
+    for key, item in entries.items():
+        if (isinstance(item, dict)
+                and str(item.get("label") or key) == str(label)):
+            return item
+    return None
+
+
+def _layout_prop_entry(layout, label, index=0):
+    """The index-th remembered mark for a prop label, in place order."""
+    entries = layout.get("props") if isinstance(layout, dict) else None
+    if not isinstance(entries, dict) or not label:
+        return None
+    found = []
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("label") or key) == str(label):
+            found.append(entry)
+    return found[index] if 0 <= index < len(found) else None
+
+
+def _prop_text_pattern(label):
+    """The words a prop's label is written with in shot text."""
+    for pattern, name, _kind, _scale, _color in _PROP_LEXICON:
+        if name == label:
+            return pattern
+    return ""
+
+
+def _prop_restaged(text, label):
+    """Whether a shot's own words move a prop to a new place.
+
+    A prop keeps the mark the scene gave it only when the line leaves it
+    alone. A move verb near the prop's own words means this shot restages it.
+    """
+    pattern = _prop_text_pattern(str(label or ""))
+    low = str(text or "").lower()
+    if not pattern or not low:
+        return False
+    for match in re.finditer(pattern, low):
+        window = low[max(0, match.start() - 56):match.start() + 72]
+        if _PROP_MOVE_RE.search(window):
+            return True
+    return False
+
+
+def _mark_box(obj):
+    """An object's floor footprint: centre and half extents."""
+    pos = obj.get("pos") or [0.0, 0.0, 0.0]
+    return (float(pos[0]), float(pos[2]),
+            _object_half_width(obj), _prop_depth_reach(obj))
+
+
+def _mark_is_seated(obj):
+    """Whether a character's own keys show a body on a seat."""
+    keys = obj.get("path")
+    poses = {
+        _pose_name(key.get("pose")) for key in (keys if isinstance(keys, list) else [])
+        if isinstance(key, dict)
+    }
+    return bool(poses & {"sit", "lie"})
+
+
+#: The words a shot uses to put one asset on another. A stack is the shot's
+#: own staging, so the push-apart pass must leave that pair alone.
+_ON_TOP_RE = re.compile(
+    r"\b(on\s+top\s+of|atop|stack(?:ed|s)?\s+on|rest(?:s|ed|ing)?\s+on"
+    r"|balanc(?:es|ed|ing)\s+on|perch(?:es|ed|ing)\s+on|onto|on)\b",
+    re.IGNORECASE,
+)
+
+
+def _text_pattern_for_label(label):
+    """The words a scene object's label is written with in shot text."""
+    label = str(label or "").strip()
+    if not label:
+        return ""
+    for pattern, name, _color, _height, _quadruped in _CHARACTER_LEXICON:
+        if name == label:
+            return pattern
+    return _prop_text_pattern(label) or (r"(?<!\w)%s(?!\w)" % re.escape(label))
+
+
+def _named_stack_pairs(objects, text=""):
+    """The ordered (top, support) pairs a shot's own words stack.
+
+    The nearest object named before an on-top phrase is the thing placed; the
+    object right after it is the support. Only that pair keeps its overlap,
+    and the top object is raised onto the support.
+    """
+    low = str(text or "").lower()
+    if not low or not isinstance(objects, list):
+        return []
+    mentions = []
+    for index, obj in enumerate(objects):
+        if not isinstance(obj, dict):
+            continue
+        pattern = _text_pattern_for_label(obj.get("label") or obj.get("name"))
+        if not pattern:
+            continue
+        for match in re.finditer(pattern, low, re.IGNORECASE):
+            mentions.append((match.start(), match.end(), index))
+    mentions.sort()
+    pairs = []
+    for match in _ON_TOP_RE.finditer(low):
+        tail = low[match.end():match.end() + 56]
+        skip = re.match(
+            r"\s*(?:the\s+|a\s+|an\s+|his\s+|her\s+|their\s+|its\s+"
+            r"|top\s+of\s+the\s+|top\s+of\s+a\s+)?", tail,
+        )
+        support_at = match.end() + skip.end()
+        support = next(
+            (index for start, _end, index in mentions
+             if start <= support_at <= start + 3),
+            None,
+        )
+        if support is None:
+            continue
+        clause = re.split(
+            r"[.;!?\n]", low[max(0, match.start() - 80):match.start()],
+        )[-1]
+        clause_start = match.start() - len(clause)
+        top = None
+        for start, end, index in mentions:
+            if index != support and end <= match.start() and start >= clause_start:
+                top = index
+        if top is not None and (top, support) not in pairs:
+            pairs.append((top, support))
+    return pairs
+
+
+def _stacked_pairs(objects, text=""):
+    """The unordered object pairs a shot's own words put one on the other."""
+    return {frozenset(pair) for pair in _named_stack_pairs(objects, text)}
+
+
+def _apply_named_stacks(objects, text=""):
+    """Raise an object the shot names on top of another to the support's top.
+
+    Every stand-in is built from the floor up, so the support's top face is
+    its mark plus its own height. The top object's mark and its whole path go
+    up by the same amount, and a body already at that height is left alone.
+    Only a pair that shares one spot is raised; a shot that stages the two
+    apart keeps them apart.
+    """
+    raised = False
+    for top_index, support_index in _named_stack_pairs(objects, text):
+        top = objects[top_index]
+        support = objects[support_index]
+        if not isinstance(top, dict) or not isinstance(support, dict):
+            continue
+        ax, az, aw, ad = _mark_box(top)
+        bx, bz, bw, bd = _mark_box(support)
+        if abs(ax - bx) >= aw + bw or abs(az - bz) >= ad + bd:
+            continue
+        try:
+            floor = float(top["pos"][1])
+            deck = float(support["pos"][1]) + float(support["scale"][1])
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+        if deck <= floor + 1e-6:
+            continue
+        delta = round(deck - floor, 3)
+        top["pos"][1] = round(deck, 3)
+        keys = top.get("path")
+        for key in (keys if isinstance(keys, list) else []):
+            if not isinstance(key, dict) or not isinstance(key.get("pos"), list):
+                continue
+            try:
+                key["pos"][1] = round(float(key["pos"][1]) + delta, 3)
+            except (TypeError, ValueError, IndexError):
+                continue
+        raised = True
+    return raised
+
+
+def _mark_share_is_meant(a, b):
+    """Whether two marks may overlap: a body on a seat or on a screen."""
+    for body, other in ((a, b), (b, a)):
+        if str(body.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        label = str(other.get("label") or "")
+        if label in _SEAT_LABELS and _mark_is_seated(body):
+            return True
+        try:
+            body_height = float((body.get("scale") or [1.0, 1.75, 1.0])[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if label in ("Screen", "Laptop") and body_height < 0.9:
+            return True
+    return False
+
+
+def _shift_mark(obj, dx, dz):
+    """Move one mark and its path, so a moved prop keeps its own keys."""
+    pos = obj.get("pos") or [0.0, 0.0, 0.0]
+    pos[0] = round(float(pos[0]) + dx, 3)
+    pos[2] = round(float(pos[2]) + dz, 3)
+    keys = obj.get("path")
+    for key in (keys if isinstance(keys, list) else []):
+        if not isinstance(key, dict) or not isinstance(key.get("pos"), list):
+            continue
+        key["pos"][0] = round(float(key["pos"][0]) + dx, 3)
+        key["pos"][2] = round(float(key["pos"][2]) + dz, 3)
+
+
+def _separate_marks(objects, margin=0.20, passes=4, text=""):
+    """Push overlapping floor marks apart, so a set does not stack by accident.
+
+    Every shot stages its props from its own text, and a carried scene mark
+    can land on a body or another prop. Two footprints that overlap are moved
+    apart along the shallower axis. A prop moves before a body, a supporting
+    body moves before the lead, and a seated body moves with its own seat.
+    A pair the shot's own words put on top of one another keeps its overlap,
+    and its top object is raised onto the support first.
+    Returns whether anything moved or was raised.
+    """
+    raised = _apply_named_stacks(objects, text)
+    ground = [
+        obj for obj in (objects or [])
+        if isinstance(obj, dict)
+        and float((obj.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0) < 0.05
+    ]
+    if len(ground) < 2:
+        return raised
+    actors = {
+        id(obj) for obj in ground
+        if str(obj.get("kind") or "") in ("character", "quadruped")
+    }
+    stacks = _stacked_pairs(ground, text)
+    moved = False
+    for _ in range(passes):
+        settled = True
+        for first in range(len(ground)):
+            for second in range(first + 1, len(ground)):
+                a, b = ground[first], ground[second]
+                if (frozenset((first, second)) in stacks
+                        or _mark_share_is_meant(a, b)):
+                    continue
+                ax, az, aw, ad = _mark_box(a)
+                bx, bz, bw, bd = _mark_box(b)
+                gap_x = aw + bw + margin - abs(ax - bx)
+                gap_z = ad + bd + margin - abs(az - bz)
+                if gap_x <= 0.0 or gap_z <= 0.0:
+                    continue
+                target, other = b, a
+                if id(b) in actors and id(a) not in actors:
+                    target, other = a, b
+                tx, tz = _mark_box(target)[:2]
+                ox, oz = _mark_box(other)[:2]
+                if id(target) not in actors:
+                    # A prop goes beside the other mark or behind it, never
+                    # between the set and the lens. Take the smaller move, so
+                    # a stack resolves into a room and not a shuffle.
+                    span_x = aw + bw + margin + 0.01
+                    span_z = ad + bd + margin + 0.01
+                    options = [
+                        (ox + span_x - tx, 0.0),
+                        (ox - span_x - tx, 0.0),
+                        (0.0, (oz - span_z) - tz),
+                    ]
+                    dx, dz = min(options, key=lambda step: abs(step[0]) + abs(step[1]))
+                elif gap_x <= gap_z:
+                    sign = 1.0 if tx > ox else -1.0
+                    dx, dz = sign * (gap_x + 0.01), 0.0
+                else:
+                    sign = -1.0 if tz <= oz else 1.0
+                    dx, dz = 0.0, sign * (gap_z + 0.01)
+                _shift_mark(target, dx, dz)
+                if str(target.get("label") or "") in _SEAT_LABELS:
+                    # A seated body rides its seat instead of being left in
+                    # the air where the seat used to be.
+                    for rider in ground:
+                        if rider is target or not _mark_is_seated(rider):
+                            continue
+                        rx, rz = _mark_box(rider)[:2]
+                        if (abs(rx - tx) <= 0.9 and abs(rz - tz) <= 0.9):
+                            _shift_mark(rider, dx, dz)
+                moved = True
+                settled = False
+        if settled:
+            break
+    return raised or moved
+
+
+def place_set_object(label, entry, taken=None):
+    """One scene object for a place's prop, under a name this scene lacks."""
+    pos = _layout_pos(entry.get("pos")) if isinstance(entry, dict) else None
+    if pos is None:
+        return None
+    scale = entry.get("scale")
+    if not (isinstance(scale, list) and len(scale) >= 3):
+        scale = [1.0, 1.0, 1.0]
+    taken = taken if isinstance(taken, set) else set()
+    number = 1
+    while "%s_%d" % (label, number) in taken:
+        number += 1
+    return {
+        "name": "%s_%d" % (label, number),
+        "kind": str(entry.get("kind") or "box"),
+        "pos": list(pos),
+        "yaw": float(entry.get("yaw") or 0.0),
+        "pitch": float(entry.get("pitch") or 0.0),
+        "scale": [round(float(value), 3) for value in scale[:3]],
+        "color": str(entry.get("color") or "#4ea8de"),
+        "label": str(label),
+    }
+
+
+def _view_offset(cam, yaw, point):
+    """Depth and sideways offset of a point from the lens, in metres."""
+    dx = float(point[0]) - float(cam[0])
+    dz = float(point[2]) - float(cam[2])
+    return (
+        -dx * math.sin(yaw) - dz * math.cos(yaw),
+        dx * math.cos(yaw) - dz * math.sin(yaw),
+    )
+
+
+def _covers_subject(piece, cam, yaw, actor, target):
+    """True when the piece stands on the lens's line to the subject."""
+    try:
+        px, py, pz = [
+            float(value or 0.0) for value in (piece.get("pos") or [])[:3]
+        ]
+        tx, ty, tz = [float(value or 0.0) for value in (target or [])[:3]]
+        height = float((piece.get("scale") or [1.0, 1.0, 1.0])[1] or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if py + height < 0.25:
+        # A flat rug or curb is under the lens line, not across it.
+        return False
+    depth, lateral = _view_offset(cam, yaw, (px, py, pz))
+    target_depth, target_lateral = _view_offset(cam, yaw, (tx, ty, tz))
+    if depth <= 0.3 or depth >= target_depth - 0.15:
+        return False
+    reach = _object_half_width(piece) + _object_half_width(actor) + 0.1
+    return abs(lateral - target_lateral) <= reach
+
+
+def _set_lens_clear(scene, added):
+    """Mark added set pieces that would stand between the lens and a subject.
+
+    A close-up camera sits near the actor, so a piece another shot staged can
+    fill this shot's lens even though this shot's own words never named it.
+    The piece keeps its place mark and the camera keys do not move: it is
+    hidden in this one shot, so the place stays whole and the framing does
+    not widen. A tabletop piece is hidden with its support, or a lone cup
+    would hang in the air.
+    """
+    if not isinstance(scene, dict) or not isinstance(added, list) or not added:
+        return False
+    objects = scene.get("objects")
+    keys = scene.get("keyframes")
+    if not isinstance(objects, list) or not isinstance(keys, list):
+        return False
+    subjects = [
+        obj for obj in objects
+        if isinstance(obj, dict) and obj not in added
+        and str(obj.get("kind") or "").lower() in ("character", "quadruped")
+    ]
+    if not subjects:
+        return False
+    poses = []
+    for key in keys:
+        if not isinstance(key, dict) or not isinstance(key.get("pos"), list):
+            continue
+        try:
+            cam = [float(key["pos"][index]) for index in range(3)]
+            yaw = float(key.get("yaw") or 0.0)
+            time = float(key.get("time") or 0.0)
+        except (IndexError, TypeError, ValueError):
+            continue
+        poses.append((time, cam, yaw))
+    if not poses:
+        return False
+    blocking = set()
+    for piece in added:
+        if not isinstance(piece, dict) or not isinstance(piece.get("pos"), list):
+            continue
+        for time, cam, yaw in poses:
+            hit = False
+            for actor in subjects:
+                target = _object_mark_at(actor, time)
+                if _covers_subject(piece, cam, yaw, actor, target):
+                    hit = True
+                    break
+            if hit:
+                blocking.add(id(piece))
+                break
+    if not blocking:
+        return False
+    parents = {}
+    for support in added:
+        if not isinstance(support, dict) or not isinstance(support.get("pos"), list):
+            continue
+        base = float(support["pos"][1] or 0.0)
+        if base >= 0.05:
+            continue
+        top = base + float((support.get("scale") or [1.0, 1.0, 1.0])[1] or 0.0)
+        for child in added:
+            if child is support or not isinstance(child, dict):
+                continue
+            pos = child.get("pos")
+            if not isinstance(pos, list) or len(pos) < 3:
+                continue
+            try:
+                cx, cy, cz = [float(value or 0.0) for value in pos[:3]]
+            except (TypeError, ValueError):
+                continue
+            if abs(cy - top) > 0.25:
+                continue
+            if (abs(cx - float(support["pos"][0] or 0.0))
+                    <= _object_half_width(support) + 0.15
+                    and abs(cz - float(support["pos"][2] or 0.0))
+                    <= _prop_depth_reach(support) + 0.15):
+                parents[id(child)] = id(support)
+    hidden = set(blocking)
+    changed = True
+    while changed:
+        changed = False
+        for piece in added:
+            ident = id(piece)
+            parent = parents.get(ident)
+            if parent is not None and ident in hidden and parent not in hidden:
+                hidden.add(parent)
+                changed = True
+            elif parent is not None and parent in hidden and ident not in hidden:
+                hidden.add(ident)
+                changed = True
+    for piece in added:
+        if id(piece) in hidden:
+            piece["hidden"] = True
+    return True
+
+
+def add_place_set(scene, layout, text=""):
+    """Give one shot the whole set of its place.
+
+    A shot stages only the props its own words name, so the room would change
+    between shots of one place. Every prop the place staged is added at its
+    place mark when this shot leaves it alone, and it is pushed clear of the
+    shot's own objects. A piece the close lens would look through is hidden
+    in this shot. The camera keys are not touched.
+    """
+    objects = scene.get("objects") if isinstance(scene, dict) else None
+    props = layout.get("props") if isinstance(layout, dict) else None
+    if not isinstance(objects, list) or not isinstance(props, dict):
+        return False
+    staged = {}
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        label = str(obj.get("label") or "")
+        if label:
+            staged[label] = staged.get(label, 0) + 1
+    names = {
+        str(obj.get("name") or "") for obj in objects if isinstance(obj, dict)
+    }
+    seen = {}
+    added = []
+    for key, entry in props.items():
+        if len(objects) >= MAX_SCENE_OBJECTS:
+            break
+        if not isinstance(entry, dict):
+            continue
+        label = str(entry.get("label") or key or "")
+        if not label:
+            continue
+        # The scene's own props fill the first places; the rest of the
+        # label's place entries come in, so two crates stay two crates.
+        index = seen.get(label, 0)
+        seen[label] = index + 1
+        if index < staged.get(label, 0):
+            continue
+        if _prop_restaged(text, label):
+            continue
+        item = place_set_object(label, entry, names)
+        if item is None:
+            continue
+        objects.append(item)
+        added.append(item)
+        names.add(item["name"])
+    if not added:
+        return False
+    _separate_marks(objects, text=text)
+    _set_lens_clear(scene, added)
+    return True
+
+
+def _look_angles(cam_pos, target):
+    """The yaw and pitch that aim a camera at a point."""
+    dx = float(target[0]) - float(cam_pos[0])
+    dy = float(target[1]) - float(cam_pos[1])
+    dz = float(target[2]) - float(cam_pos[2])
+    return (math.atan2(-dx, -dz),
+            math.atan2(dy, max(1e-4, math.hypot(dx, dz))))
+
+
+def _subject_target(primary, norm_t):
+    """The point a camera frames on the primary subject at a moment."""
+    mark = _object_mark_at(primary, norm_t)
+    scale = primary.get("scale") or [0.65, 1.75, 0.45]
+    mark[1] = float(mark[1]) + float(scale[1]) * 0.68
+    return mark
+
+
+def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
+                      end_state="", cast=None, beats="", previous=None,
+                      heading="", previous_heading="", layout=None):
+    """Build a blocking scene from one shot's text, without an LLM.
+
+    The attached previz UI's heuristic, kept deterministic: the shot type sets
+    the distance, the angle sets the camera height, camera words and bracket
+    tags set the move, and the cast/prop lexicons place simple stand-ins. The
+    first subject is centred in front of the camera; everyone else is staged
+    left and right of it.
+
+    ``camera`` is the shot's own camera phrase. The planner writes one for
+    every shot, so the framing is read from that phrase instead of from action
+    words such as "looks up", which are not camera directions.     ``start_state``
+    and ``end_state`` carry the first/last-frame arrangement: a frame-left to
+    frame-right state moves the primary subject across the set. ``cast`` is
+    the shot's resolved <Subject N> cast: a character is staged wherever its
+    name appears, and a location only shapes the environment. ``beats`` is the
+    shot's own timed beat line: each actor's pose and each camera move lands
+    at its beat's time. ``previous`` is the previous shot's Blocking scene: a
+    second source behind this shot's own words, so a character left on a
+    screen stays on it, and a seated or walking body keeps its pose, when the
+    new line only says he continues. ``heading`` and ``previous_heading`` name
+    the two places: a location cut stops the carry, so the new set wins.
+    ``layout`` is the scene's remembered set from the earlier shots in this
+    place: a prop keeps its mark, and a character opens where the last shot
+    left them, unless this shot's own words move it.
+    """
+    text = str(prompt or "").strip()
+    cast = [entry for entry in (cast or []) if isinstance(entry, dict)]
+    location_names = [
+        str(entry.get("name") or "").strip()
+        for entry in cast
+        if str(entry.get("kind") or "") == "location"
+        and str(entry.get("name") or "").strip()
+    ]
+    non_actors = [
+        str(entry.get("name") or "").strip()
+        for entry in cast
+        if str(entry.get("kind") or "") != "character"
+        and str(entry.get("name") or "").strip()
+    ]
+    # Continuity is metadata, not a new beat: the shot's cast and props come
+    # from the action text only. The look for the environment still reads the
+    # whole line, because a continuity note may name the night or the room.
+    # A name inside quoted speech is being talked about, not staged: blank the
+    # quotes before the builder reads who is in the shot.
+    staging_text = _without_quoted_speech(_strip_continuity_notes(text))
+    low = staging_text.lower()
+    # A location the shot cites is a place, not a beat: its name feeds the
+    # environment words (interior, night, golden hour) and never the staging
+    # text, so it cannot be read as a person or a prop.
+    environment = " ".join([text] + location_names).lower()
+    camera_text = str(camera or "").strip()
+    is_interior = bool(re.search(
+        r"\b(room|studio|interior|hallway|corridor|office|kitchen|laundromat|stairwell|indoor)\b",
+        environment,
+    ))
+    is_night = bool(re.search(r"\b(night|dark|neon|midnight|moonlight|dim|shadow)\b", environment))
+    is_golden = bool(re.search(r"\b(sunrise|sunset|golden[- ]hour|warm morning|warm evening)\b", environment))
+    env = {
+        "interior": is_interior,
+        "skyColor": "#0b1020" if is_night else "#2c1d27" if is_golden else "#161b26",
+        "groundColor": "#141a29" if is_night else "#262934" if is_interior else "#1f2937",
+        "keyLightColor": "#ffb36b" if is_golden else "#60a5fa" if is_night else "#ffffff",
+    }
+
+    groups = _character_groups(staging_text, cast=cast)
+    total_cast = sum(group["count"] for group in groups)
+    # Keep a larger cast inside a medium frame instead of lining it up so wide
+    # that the outer actors sit outside the lens.
+    spacing = 1.6 if total_cast <= 3 else max(0.9, 4.8 / total_cast)
+    objects = []
+    index = 0
+    for group in groups:
+        positions = group.get("positions") or [0]
+        for occurrence in range(group["count"]):
+            if index == 0:
+                start = [0.0, 0.0, 0.0]
+            else:
+                # Supporting actors alternate left and right, staggered back,
+                # so a two-shot reads as depth instead of one flat line.
+                side = -1.0 if index % 2 else 1.0
+                spread = side * spacing * math.ceil(index / 2)
+                start = [spread, 0.0, -0.8 * index]
+            # One scene, one mark: a character the last shot staged keeps the
+            # place it was left in. A place phrase in this shot's own words
+            # ("stands in the doorway") is new staging and wins.
+            if occurrence == 0:
+                remembered_actor = _layout_entry(layout, "actors", group["label"])
+                if remembered_actor is not None and not _restaged_in_room(
+                        staging_text, {"label": group["label"]}):
+                    carried = _layout_pos(remembered_actor.get("pos"))
+                    if carried is not None:
+                        start = [carried[0], 0.0, carried[2]]
+            scale = _character_scale(group["height"], group["quadruped"])
+            # Each actor reads the sentence around its own mention, so a
+            # supporting character plays its written beat while the lead plays
+            # theirs.
+            mention = positions[min(occurrence, len(positions) - 1)]
+            objects.append(_heuristic_subject(
+                "%s_%d" % (group["label"], index + 1), group["quadruped"],
+                start, group["height"], group["color"], low, index,
+                start_state=start_state, end_state=end_state,
+                width=scale[0], depth=scale[2],
+                action=_action_window(low, mention, group=group, groups=groups),
+                label=group["label"], mention=mention, group=group, groups=groups,
+            ))
+            index += 1
+    lead = _named_character_lead(staging_text) if not objects else ""
+    # A resolved location or prop is never the unnamed lead fallback: its name
+    # can sit in front of a known verb without being a person.
+    if lead and any(lead.casefold() == name.casefold() for name in non_actors):
+        lead = ""
+    if lead:
+        # A shot with a proper-name lead ("MIRA lifts the cup") still gets a
+        # stand-in. A shot with no named person gets none: establishing shots
+        # of streets, skylines and empty sets must stay characterless.
+        fallback = _action_path(low, [0.0, 0.0, 0.0])
+        objects.append({
+            "name": lead, "kind": "character",
+            "pos": list(fallback[0][0]["pos"]), "yaw": fallback[0][0]["yaw"],
+            "pitch": fallback[0][0]["pitch"], "scale": [0.65, 1.75, 0.45],
+            "color": "#4ea8de", "label": "Character", "path": fallback[0],
+            "_action": low, "_mention": 0, "_group": None, "_groups": [],
+            "_travels": bool(_TRAVEL_VERBS.search(low)),
+        })
+        if fallback[1]:
+            objects[0]["_destination"] = fallback[1].get("label")
+
+    # The shot's own beat line times the actors: a pose described at 3.0 s in
+    # a 6.0 s shot is keyed at 0.5, not at the end of one whole-action path. A
+    # shot with no timed beat keeps the path read from the shot text.
+    _apply_beat_timing(objects, beats, duration, start_state, end_state)
+
+    # Aim a turn, look or walk at the person or camera the clause names. A
+    # pronoun target is resolved against the whole cast ("him" finds the man,
+    # "her" the woman); a named target finds that character's stand-in. A
+    # prop named in a later sentence gives a walk its mark and a turn its
+    # heading, but is never borrowed from another actor's sentence.
+    _apply_character_targets(objects)
+    for actor in objects:
+        if actor.get("_destination") or actor.get("_face_prop"):
+            continue
+        fallback_prop = _separate_prop_target(actor, low, groups)
+        if not fallback_prop:
+            continue
+        if actor.get("_travels"):
+            actor["_destination"] = fallback_prop
+        else:
+            actor["_face_prop"] = fallback_prop
+
+    # Stage every prop the shot names. Placement is relative: the cast's marks
+    # and paths are obstacles, and each placed prop becomes an obstacle for the
+    # next one. A destination named after toward/to/into goes in the actor's
+    # path; a seated actor's table sits in front of them; tabletop props sit on
+    # the table instead of the floor. A prop-only or empty shot still needs a
+    # staging mark for the camera, without that mark becoming a scene object.
+    staging_anchor = {
+        "name": "Scene", "kind": "box", "pos": [0.0, 0.0, 0.0],
+        "yaw": 0.0, "pitch": 0.0, "scale": [1.0, 1.8, 1.0],
+        "color": "#f4a261", "label": "",
+    }
+    primary = objects[0] if objects else staging_anchor
+    destination = _destination_in(low)
+    cast = list(objects)
+    placed = []
+    background_index = 0
+    prop_index = 0
+    prop_groups = _prop_groups(low)
+    prop_groups = ([group for group in prop_groups if group["label"] in _PROP_BACKGROUND]
+                   + [group for group in prop_groups if group["label"] not in _PROP_BACKGROUND])
+    carried_count = {}
+    for group in prop_groups:
+        for _ in range(group["count"]):
+            entry = {
+                "name": "%s_%d" % (group["label"], prop_index + 1),
+                "kind": group["kind"], "pos": [0.0, 0.0, 0.0],
+                "yaw": 0.0, "pitch": 0.0, "scale": list(group["scale"]),
+                "color": group["color"], "label": group["label"],
+                "_start": group["start"],
+            }
+            # One scene, one set: a prop the earlier shots staged keeps its
+            # mark, unless this shot's own words move it to a new place.
+            seen = carried_count.get(group["label"], 0)
+            carried_count[group["label"]] = seen + 1
+            remembered_prop = None
+            if not _prop_restaged(low, group["label"]):
+                remembered_prop = _layout_prop_entry(
+                    layout, group["label"], seen)
+            if remembered_prop is not None:
+                entry["pos"] = _layout_pos(remembered_prop.get("pos")) or [0.0, 0.0, 0.0]
+                scale = remembered_prop.get("scale")
+                if isinstance(scale, list) and len(scale) >= 3:
+                    entry["scale"] = [round(float(value), 3) for value in scale[:3]]
+                entry["yaw"] = float(remembered_prop.get("yaw") or 0.0)
+                entry["_carried"] = True
+            else:
+                entry["pos"] = _find_prop_spot(
+                    entry, cast, placed, primary, destination=destination,
+                    background_index=background_index, slot=prop_index,
+                )
+            if group["label"] in _PROP_BACKGROUND:
+                background_index += 1
+            if group["label"] == "Vehicle" and not entry.get("_carried"):
+                # A car parked broadside reads as a car; nose-on it is a box.
+                entry["yaw"] = round(math.pi * 0.5, 4)
+            placed.append(entry)
+            prop_index += 1
+        if (group["label"] == "Vehicle" and group["count"] > 1
+                and not any(obj.get("_carried") for obj in placed
+                            if obj.get("label") == "Vehicle")):
+            # Several cars read as a parking row behind the actors instead of
+            # a scattered group that forces an extreme wide to keep in frame.
+            vehicles = [obj for obj in placed if obj["label"] == "Vehicle"]
+            others = [obj for obj in placed if obj["label"] != "Vehicle"]
+            spacing = 5.0
+            for row_z in (-4.0, -5.2, -6.4):
+                row = []
+                for number, obj in enumerate(vehicles):
+                    x = (float(primary["pos"][0])
+                         + (number - (len(vehicles) - 1) / 2.0) * spacing)
+                    row.append((obj, x, row_z))
+                if all(_spot_is_clear(x, z, _object_radius(obj), cast, others)
+                       for obj, x, z in row):
+                    for obj, x, z in row:
+                        obj["pos"] = [round(x, 2), 0.0, round(z, 2)]
+                    break
+
+    surfaces = [obj for obj in placed if obj["label"] in _PROP_SURFACE]
+    tabletop = [obj for obj in placed
+                if obj["label"] in _PROP_TABLETOP and not obj.get("_carried")]
+    if surfaces and tabletop:
+        # Give each place setting to the surface it is mentioned with, not all
+        # of them to the first table in the shot.
+        for surface in surfaces:
+            surface["_tabletop"] = []
+        for obj in tabletop:
+            before = [surface for surface in surfaces
+                      if surface["_start"] <= obj["_start"]]
+            (before[-1] if before else surfaces[0])["_tabletop"].append(obj)
+        for surface in surfaces:
+            _layout_tabletop(surface, surface.pop("_tabletop"), primary)
+
+    chairs = [obj for obj in placed if obj["label"] in ("Chair", "Stool")]
+    tables = [obj for obj in placed if obj["label"] in _PROP_SURFACE]
+    if chairs and tables:
+        for number, chair in enumerate(chairs):
+            # Seat a chair at the table it follows in the shot text.
+            before = [table for table in tables
+                      if table["_start"] <= chair["_start"]]
+            table = before[-1] if before else tables[0]
+            others = [obj for obj in placed if obj is not table and obj not in chairs]
+            candidates = (
+                (table["pos"][0], table["pos"][2] + 0.95),
+                (table["pos"][0] + 1.20, table["pos"][2]),
+                (table["pos"][0] - 1.20, table["pos"][2]),
+                (table["pos"][0], table["pos"][2] - 0.95),
+            )
+            x, z = candidates[number % len(candidates)]
+            if _spot_is_clear(x, z, _object_radius(chair), cast, others):
+                chair["pos"] = [round(x, 2), 0.0, round(z, 2)]
+
+    # The body follows the words: a seated actor goes onto the seat its own
+    # clause names, and a character the shot puts on a screen is drawn on the
+    # screen. Both run before the cast is joined to the set, so the camera
+    # frames the arrangement the shot actually describes.
+    _seat_actors(cast, placed, text)
+    # The previous end state only carries inside the same place. A location
+    # cut gives this shot its own set, so no old screen or seat follows.
+    same_place = _same_location(heading, previous_heading)
+    if same_place:
+        _apply_end_state_continuity(
+            cast, placed, staging_text, previous, cast=cast,
+        )
+    _anchor_screen_actors(cast, placed, text)
+    for obj in placed:
+        obj.pop("_start", None)
+        obj.pop("_carried", None)
+    objects = cast + placed
+    # The previous shot's end state is a second source, behind this shot's own
+    # text, and only inside the same place. See ``_apply_screen_continuity``.
+    if same_place:
+        _apply_screen_continuity(objects, staging_text, previous)
+    # A carried mark can land on a body or another prop. Push the set apart
+    # before the camera frames it, so a room reads as a room and not a pile.
+    # A stack the shot's own words name is kept.
+    _separate_marks(objects, text=staging_text)
+
+    primary = objects[0] if objects else staging_anchor
+    target_y = float(primary["pos"][1]) + float(primary["scale"][1]) * 0.68
+    if not cast:
+        # A prop-only or empty set has no actor height to aim at; keep the
+        # camera at a human eye line instead of sinking to a tabletop.
+        target_y = max(1.0, target_y)
+    # The camera phrase, not the action line, names the framing. The full text
+    # is still the fallback for a hand-written prompt that has no camera field.
+    focus = camera_text or text
+    distance, fov = _CAMERA_FRAMES.get(
+        _shot_camera_size(focus), (5.4, 45.0),
+    )
+    angle = _shot_camera_angle(focus)
+    camera_y = target_y
+    side = 0.0
+    if angle == "low angle" or re.search(
+        r"\b(ground level|worm'?s?[\s-]*eye|looking up)\b", focus, re.IGNORECASE,
+    ):
+        camera_y = max(0.45, target_y - max(0.55, target_y * 0.62))
+    elif angle == "high angle" or re.search(
+        r"\b(aerial|drone|overhead|looking down)\b", focus, re.IGNORECASE,
+    ):
+        camera_y = max(4.6, target_y + 3.0)
+    elif angle == "over-the-shoulder":
+        camera_y = target_y + 0.08
+        side = 1.25
+        distance *= 0.82
+    elif angle == "dutch angle":
+        camera_y = target_y + 0.35
+        side = 0.85
+    elif angle == "reverse angle":
+        camera_y = target_y
+        side = -1.2
+    elif re.search(r"\b(seated|sitting)\b", low):
+        camera_y = 1.1
+    if re.search(r"\b(left of center|front[- ]left)\b", focus, re.IGNORECASE):
+        side = -1.8
+    elif re.search(r"\b(right of center|front[- ]right)\b", focus, re.IGNORECASE):
+        side = 1.8
+
+    # A locked-off shot keeps its frame; every other shot gets a small camera
+    # move even when the writer named none. That makes the first previz pass
+    # animated instead of two identical camera keys.
+    still = bool(re.search(
+        r"\b(static|still|locked[\s-]*off|lock[\s-]*off|fixed[\s-]+(?:camera|frame)"
+        r"|tripod|no\s+(?:camera\s+)?movement|without\s+(?:camera\s+)?movement)\b",
+        focus, re.IGNORECASE,
+    ))
+    # A destination prop is a mark, not scenery: an actor whose own clause
+    # names it walks to its near face; a look or turn at it only faces it.
+    # This keeps "walks toward the red car" approaching the car, and keeps
+    # "looks at the car" from walking there.
+    for actor in objects:
+        label = actor.pop("_destination", None)
+        if not label:
+            continue
+        target = next((obj for obj in placed if obj.get("label") == label), None)
+        if target is None or label == "AerialProp":
+            continue
+        path = actor.get("path")
+        if not isinstance(path, list) or len(path) < 2:
+            continue
+        actor_radius = max(float(actor["scale"][0]),
+                           float(actor["scale"][2])) * 0.5
+        reach = _prop_depth_reach(target) + actor_radius + 0.40
+        end_x = float(target["pos"][0])
+        face_yaw = round(_facing_yaw(
+            end_x - float(path[0]["pos"][0]),
+            float(target["pos"][2]) - float(path[0]["pos"][2]),
+        ), 3)
+        if actor.get("_travels"):
+            end_z = float(target["pos"][2]) + reach
+            end_z = min(end_z, float(actor["pos"][2]) + distance - 1.2)
+            # Face the prop's centre from the arrival mark, not the direction
+            # of travel: a destination off to one side still ends face-on.
+            walk_yaw = round(_facing_yaw(
+                float(target["pos"][0]) - end_x,
+                float(target["pos"][2]) - end_z,
+            ), 3)
+            for waypoint in path:
+                if float(waypoint.get("time") or 0.0) >= 0.5:
+                    waypoint["pos"] = [
+                        round(end_x, 3), waypoint["pos"][1], round(end_z, 3),
+                    ]
+                    waypoint["yaw"] = walk_yaw
+            actor["pos_end"] = list(path[-1]["pos"])
+        else:
+            for waypoint in path:
+                if float(waypoint.get("time") or 0.0) >= 0.5:
+                    waypoint["yaw"] = face_yaw
+
+    _apply_prop_facing(objects)
+    for actor in objects:
+        for key in ("_action", "_mention", "_group", "_groups", "_travels"):
+            actor.pop(key, None)
+        path = actor.get("path")
+        if isinstance(path, list):
+            for waypoint in path:
+                if isinstance(waypoint, dict):
+                    waypoint.pop("_getup", None)
+
+    # Frame the middle of the primary actor's path, not only its first mark,
+    # so a frame-left to frame-right state plays across the composition rather
+    # than walking out of a camera parked on the opening position. The same
+    # focus is used to check the staged set against the lens.
+    focus_x = float(primary["pos"][0])
+    primary_path = primary.get("path")
+    if isinstance(primary_path, list) and len(primary_path) >= 2:
+        try:
+            focus_x = (float(primary_path[0]["pos"][0])
+                       + float(primary_path[-1]["pos"][0])) / 2.0
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+    distance, fov = _fit_camera_to_objects(
+        objects, focus_x, float(primary["pos"][2]), distance, fov,
+    )
+
+    # Keep a named desk or table out of the lens on a very close shot.
+    for obj in placed:
+        if obj["label"] in _PROP_BACKGROUND or obj["label"] == "AerialProp":
+            continue
+        reach = _prop_depth_reach(obj)
+        if (float(obj["pos"][1]) < 1.2
+                and float(obj["pos"][2]) + reach > primary["pos"][2] + distance - 0.9):
+            obj["pos"][2] = round(primary["pos"][2] + distance - 0.9 - reach, 2)
+
+    camera_start = [focus_x + side, camera_y, primary["pos"][2] + distance]
+    # The opening key already aims at the subject: a side offset, an over-the-
+    # shoulder angle or a subject off centre would otherwise look past them.
+    start_yaw, start_pitch = _look_angles(
+        camera_start, _subject_target(primary, 0.0),
+    )
+    keyframes = [{
+        "time": 0.0,
+        "pos": [round(v, 3) for v in camera_start],
+        "yaw": round(start_yaw, 3),
+        "pitch": round(max(-1.45, min(1.45, start_pitch)), 3),
+        "fov": fov,
+    }]
+
+    # The camera phrase owns the move and each beat gets its own key, so
+    # "push in, then truck right" plays as two moves instead of one blended
+    # pose. A locked-off shot keeps a single frame.
+    segments = [] if still else _camera_segments(focus, text)
+    if not still and not segments:
+        # A short push keeps a shot with no explicit move alive. Ten percent
+        # read as a still in the editor; this is visible without changing the
+        # composition enough to fight the storyboard frame.
+        segments = [["bump"]]
+    primary_start = _object_mark_at(primary, 0.0)
+    count = len(segments)
+    # The shot's beat line also times the camera: a move lands on a beat the
+    # actors play instead of on an equal slice of the shot. A shot with no
+    # timed beat keeps the phrase's equal slices.
+    beat_ends = _camera_beat_times(beats, duration, count)
+    for index, moves in enumerate(segments):
+        if beat_ends:
+            start_time = 0.0 if index == 0 else beat_ends[index - 1]
+            end_time = beat_ends[index]
+        else:
+            start_time = index / float(count)
+            end_time = round((index + 1) / float(count), 4)
+        current = keyframes[-1]
+        pos = list(current["pos"])
+        yaw = float(current["yaw"])
+        pitch = float(current["pitch"])
+        current_fov = float(current["fov"])
+        aim = False
+        if "arc" in moves:
+            # An arc is a circle around the subject with a middle key, so the
+            # path bends instead of sliding sideways to one end mark.
+            subject = _object_mark_at(primary, (start_time + end_time) / 2.0)
+            radius = max(
+                1.2, math.hypot(pos[0] - subject[0], pos[2] - subject[2]),
+            )
+            base = math.atan2(pos[0] - subject[0], pos[2] - subject[2])
+            for fraction, key_time in (
+                (0.5, (start_time + end_time) / 2.0),
+                (1.0, end_time),
+            ):
+                angle = base + 0.55 * fraction
+                key_pos = [
+                    subject[0] + math.sin(angle) * radius,
+                    pos[1],
+                    subject[2] + math.cos(angle) * radius,
+                ]
+                key_yaw, key_pitch = _look_angles(
+                    key_pos, _subject_target(primary, key_time),
+                )
+                keyframes.append({
+                    "time": round(key_time, 4),
+                    "pos": [round(v, 3) for v in key_pos],
+                    "yaw": round(key_yaw, 3),
+                    "pitch": round(max(-1.45, min(1.45, key_pitch)), 3),
+                    "fov": round(max(18.0, min(85.0, current_fov)), 1),
+                })
+            continue
+        if "bump" in moves:
+            pos[2] = max(0.35, pos[2] - max(0.55, distance * 0.18))
+            aim = True
+        for move in moves:
+            if move == "push":
+                pos[2] = max(0.35, pos[2] - max(0.45, distance * 0.48))
+                aim = True
+            elif move == "pull":
+                pos[2] = pos[2] + distance * 0.65
+                aim = True
+            elif move == "truck_left":
+                pos[0] = pos[0] - 2.6
+                aim = True
+            elif move == "truck_right":
+                pos[0] = pos[0] + 2.6
+                aim = True
+            elif move == "ped_up":
+                pos[1] = pos[1] + 1.8
+            elif move == "ped_down":
+                pos[1] = max(0.3, pos[1] - 1.3)
+            elif move == "pan_left":
+                yaw += 0.45
+            elif move == "pan_right":
+                yaw -= 0.45
+            elif move == "tilt_up":
+                pitch += 0.26
+            elif move == "tilt_down":
+                pitch -= 0.26
+            elif move == "zoom_in":
+                current_fov = max(18.0, current_fov - 14.0)
+            elif move == "zoom_out":
+                current_fov = min(85.0, current_fov + 16.0)
+        if "follow" in moves:
+            # A tracking shot keeps its distance from the actor: the camera
+            # travels by the actor's own path delta instead of staying on its
+            # opening mark while the actor walks out of frame.
+            mark = _object_mark_at(primary, end_time)
+            pos[0] = mark[0] + (camera_start[0] - primary_start[0])
+            pos[2] = mark[2] + (camera_start[2] - primary_start[2])
+            aim = True
+        if aim:
+            # A push, truck, pull, arc or follow re-aims the lens at the
+            # subject, so a side move does not leave them at the frame edge.
+            yaw, pitch = _look_angles(pos, _subject_target(primary, end_time))
+        keyframes.append({
+            "time": end_time,
+            "pos": [round(v, 3) for v in pos],
+            "yaw": round(yaw, 3),
+            "pitch": round(max(-1.45, min(1.45, pitch)), 3),
+            "fov": round(max(18.0, min(85.0, current_fov)), 1),
+        })
+    if segments and keyframes[-1]["time"] < 1.0:
+        # A move that lands on an early beat holds its frame to the cut. The
+        # normalizer forces the last key to 1.0, so add that hold here.
+        hold = dict(keyframes[-1])
+        hold["pos"] = list(hold["pos"])
+        hold["time"] = 1.0
+        keyframes.append(hold)
+    if not segments:
+        # A locked-off shot: the frame holds for the whole take.
+        keyframes.append({
+            "time": 1.0,
+            "pos": list(keyframes[0]["pos"]),
+            "yaw": keyframes[0]["yaw"],
+            "pitch": keyframes[0]["pitch"],
+            "fov": keyframes[0]["fov"],
+        })
+    elif len(keyframes) == 2 and re.search(
+        r"\b(handheld|hand-held|shaky|verite)\b", focus, re.IGNORECASE,
+    ):
+        first, last = keyframes[0], keyframes[1]
+        middle = {
+            "time": 0.5,
+            "pos": [round((first["pos"][axis] + last["pos"][axis]) / 2.0, 3)
+                    for axis in range(3)],
+            "yaw": round((first["yaw"] + last["yaw"]) / 2.0, 3),
+            "pitch": round((first["pitch"] + last["pitch"]) / 2.0, 3),
+            "fov": round((first["fov"] + last["fov"]) / 2.0, 1),
+        }
+        middle["pos"][0] += 0.09
+        middle["pos"][1] += 0.05
+        middle["yaw"] += 0.02
+        keyframes.insert(1, middle)
+    return normalize_scene({"env": env, "objects": objects, "keyframes": keyframes})
+
+
+LLM_BLOCKING_SYSTEM_PROMPT = """You are a 3D blocking compiler for a film previz stage.
+Turn one shot into a single valid JSON object. No markdown, no commentary.
+
+COORDINATE SYSTEM (Three.js right-handed, metres):
+- Ground is Y = 0. +Y is up. The camera sits at positive Z and looks toward -Z.
+- X is stage right. Background objects sit at negative Z.
+
+SCHEMA:
+{"env": {"interior": false, "skyColor": "#161b26", "groundColor": "#1f2937", "keyLightColor": "#ffffff"},
+ "objects": [{"name": "JACK", "label": "JACK", "kind": "character", "color": "#4ea8de",
+              "pos": [0, 0, 0], "yaw": 0, "pitch": 0, "pose": "stand",
+              "scale": [0.65, 1.75, 0.45],
+              "path": [{"time": 0, "pos": [-1, 0, 0], "yaw": 0, "pitch": 0, "pose": "walk"},
+                       {"time": 1, "pos": [1, 0, 0], "yaw": 0, "pitch": 0, "pose": "walk"}]}],
+ "keyframes": [{"time": 0, "pos": [0, 1.6, 6], "yaw": 0, "pitch": -0.05, "fov": 45},
+               {"time": 1, "pos": [0, 1.6, 4], "yaw": 0, "pitch": -0.05, "fov": 45}]}
+
+RULES:
+1. "kind" is one of: character, quadruped, box, cylinder, tree, dodeca, cone.
+2. Stage only the shot's own characters, props and places. A place shapes env;
+   it is never a person. A prop is never a person.
+3. A grounded object has pos Y 0. A tabletop item sits at the surface height.
+4. Give 2 to 8 camera keyframes. Follow the shot's camera phrase in order: one
+   beat per move, with a middle key for an arc. Aim each key at the subject.
+5. A walking character gets a 2 to 5 point path; a static object has no path.
+6. Scale is metres [width, height, depth]. Keep people near [0.65, 1.75, 0.45].
+7. A timed beat is a place in the shot: put the pose it describes at that
+   stamp's time (3 s of a 6 s shot is time 0.5). A beat that names nobody is
+   the lead's action. A shot with no timed beat uses the shot text alone.
+8. Give each character key a pose: stand, sit, kneel, crouch, lie, jump,
+   climb, dance, walk or run. A seated or lying key stays low. A character
+   the shot shows on a screen is small and sits on the screen, not on the
+   room floor.
+"""
+
+
+def blocking_llm_prompt(text, cast=None, camera="", duration=6.0, beats=""):
+    """The one prompt the Models tab's text model answers for Blocking.
+
+    The writer's Local: encoder and its Ollama path both take a single string,
+    so the schema and the shot are joined here. ``cast`` only names the shot's
+    resolved <Subject N> people; the normalizer still enforces that a place or
+    a prop is never staged as a person. ``beats`` is the shot's own timed beat
+    line, so the model places each action at its time in the shot.
+    """
+    names = [
+        str(entry.get("name") or "").strip()
+        for entry in (cast or [])
+        if isinstance(entry, dict)
+        and str(entry.get("kind") or "") == "character"
+        and str(entry.get("name") or "").strip()
+    ]
+    user = ["Shot duration: %.1f seconds." % float(duration or 6.0)]
+    if str(camera or "").strip():
+        user.append("Camera phrase: %s" % str(camera).strip())
+    if str(beats or "").strip():
+        user.append(
+            "Timed beats (put each action at its stamp's time in the shot):\n%s"
+            % str(beats).strip()
+        )
+    if names:
+        user.append("Resolved characters: %s" % ", ".join(sorted(set(names))))
+    user.append("Shot:\n%s" % str(text or "").strip())
+    return LLM_BLOCKING_SYSTEM_PROMPT + "\n\n" + "\n".join(user)
+
+
+def _extract_llm_object(text):
+    """The JSON object in a model reply, without fences or think block."""
+    cleaned = re.sub(
+        r"<think.*?</think\s*>", "", str(text or ""), flags=re.DOTALL,
+    ).strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    else:
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start:end + 1]
+    return json.loads(cleaned)
+
+
+def scene_from_llm(reply, cast=None):
+    """An LLM reply turned into a Blocking scene, clamped by the normalizer.
+
+    The reply must carry a camera key, or the call raises so the caller can
+    fall back to the offline builder. ``cast`` is the shot's resolved cast:
+    a name it marks as a place or prop is never staged as a person.
+    """
+    raw = _extract_llm_object(reply)
+    keyframes = raw.get("keyframes") if isinstance(raw, dict) else None
+    if not isinstance(keyframes, list) or not any(
+            isinstance(key, dict) for key in keyframes):
+        raise ValueError("the Blocking LLM reply has no camera keys")
+    scene = normalize_scene(raw)
+    # A resolved place or prop is never a person, whatever the model wrote.
+    non_people = {
+        str(entry.get("name") or "").casefold()
+        for entry in (cast or [])
+        if isinstance(entry, dict)
+        and str(entry.get("kind") or "") in ("prop", "location")
+        and str(entry.get("name") or "").strip()
+    }
+    if non_people:
+        scene["objects"] = [
+            obj for obj in scene["objects"]
+            if not (obj.get("kind") in ("character", "quadruped")
+                    and str(obj.get("label") or obj.get("name") or "").casefold()
+                    in non_people)
+        ]
+    return scene
+
+
+def _heuristic_subject(name, quadruped, start, height, color, low, index,
+                       start_state="", end_state="", width=None, depth=None,
+                       action=None, label=None, mention=None, group=None,
+                       groups=None):
+    """One character stand-in, with the action its own clause describes.
+
+    ``action`` is the sentence around this character's mention, so a lead and
+    a supporting actor each play their own beat instead of every body sharing
+    the first verb. Frame-left/frame-right states still only move the lead.
+    """
+    start = list(start)
+    start_side = _frame_side(start_state) if index == 0 else 0
+    end_side = _frame_side(end_state) if index == 0 else 0
+    scale = _character_scale(height, quadruped)
+    if width is not None:
+        scale[0] = round(float(width), 2)
+    if depth is not None:
+        scale[2] = round(float(depth), 2)
+    window = action if action is not None else (low if index == 0 else "")
+    path, destination = _action_path(
+        window, start, start_side, end_side, quadruped,
+    )
+    entry = {
+        "name": name,
+        "kind": "quadruped" if quadruped else "character",
+        "pos": list(path[0]["pos"]),
+        "yaw": path[0]["yaw"],
+        "pitch": path[0]["pitch"],
+        "pose": path[0].get("pose") or "stand",
+        "scale": scale,
+        "color": color,
+        "label": label or name.split("_")[0],
+        "path": path,
+        "_action": window,
+        "_mention": int(mention or 0),
+        "_group": group,
+        "_groups": list(groups or []),
+        "_travels": bool(_TRAVEL_VERBS.search(window)),
+    }
+    if destination:
+        entry["_destination"] = destination.get("label")
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# Interpolation (the previz node's spline maths).
+# ---------------------------------------------------------------------------
+def _catmull_rom(p0, p1, p2, p3, t):
+    t2 = t * t
+    t3 = t2 * t
+    return 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+    )
+
+
+def _eval_spline_vec3(keys, norm_t, field):
+    if not keys:
+        return np.array([0.0, 1.6, 6.0], dtype=np.float64)
+    keys = sorted(keys, key=lambda key: key["time"])
+    if len(keys) == 1 or norm_t <= keys[0]["time"]:
+        return np.array(keys[0][field], dtype=np.float64)
+    if norm_t >= keys[-1]["time"]:
+        return np.array(keys[-1][field], dtype=np.float64)
+    idx = 0
+    for index in range(len(keys) - 1):
+        if keys[index]["time"] <= norm_t <= keys[index + 1]["time"]:
+            idx = index
+            break
+    t0, t1 = keys[idx]["time"], keys[idx + 1]["time"]
+    local_t = (norm_t - t0) / max(1e-6, (t1 - t0))
+    p0 = np.array(keys[max(0, idx - 1)][field], dtype=np.float64)
+    p1 = np.array(keys[idx][field], dtype=np.float64)
+    p2 = np.array(keys[idx + 1][field], dtype=np.float64)
+    p3 = np.array(keys[min(len(keys) - 1, idx + 2)][field], dtype=np.float64)
+    return _catmull_rom(p0, p1, p2, p3, local_t)
+
+
+def _eval_scalar(keys, norm_t, field, default=50.0, is_angle=False):
+    if not keys:
+        return default
+    keys = sorted(keys, key=lambda key: key["time"])
+    if len(keys) == 1 or norm_t <= keys[0]["time"]:
+        return float(keys[0].get(field, default))
+    if norm_t >= keys[-1]["time"]:
+        return float(keys[-1].get(field, default))
+    for index in range(len(keys) - 1):
+        if keys[index]["time"] <= norm_t <= keys[index + 1]["time"]:
+            t0, t1 = keys[index]["time"], keys[index + 1]["time"]
+            local_t = (norm_t - t0) / max(1e-6, (t1 - t0))
+            v0 = float(keys[index].get(field, default))
+            v1 = float(keys[index + 1].get(field, default))
+            if is_angle:
+                diff = ((v1 - v0 + math.pi) % (2 * math.pi)) - math.pi
+                return v0 + diff * local_t
+            return v0 + (v1 - v0) * local_t
+    return default
+
+
+def _eval_object_transform(obj, norm_t):
+    base_yaw = float(obj.get("yaw", 0.0))
+    base_pitch = float(obj.get("pitch", 0.0))
+    path = obj.get("path")
+    if isinstance(path, list) and len(path) >= 1:
+        pos = _eval_spline_vec3(path, norm_t, "pos")
+        yaw = _eval_scalar(path, norm_t, "yaw", base_yaw, is_angle=True)
+        pitch = _eval_scalar(path, norm_t, "pitch", base_pitch)
+        return pos, yaw, pitch
+    pos = np.array(obj.get("pos", [0.0, 0.0, 0.0]), dtype=np.float64)
+    if "pos_end" in obj:
+        end = np.array(obj["pos_end"], dtype=np.float64)
+        pos = pos + (end - pos) * norm_t
+    return pos, base_yaw, base_pitch
+
+
+def camera_at(scene, norm_t):
+    """The camera pose one scene has at a normalised time."""
+    keys = scene.get("keyframes", [])
+    return {
+        "pos": _eval_spline_vec3(keys, norm_t, "pos"),
+        "yaw": _eval_scalar(keys, norm_t, "yaw", 0.0, is_angle=True),
+        "pitch": _eval_scalar(keys, norm_t, "pitch", -0.08),
+        "fov": _eval_scalar(keys, norm_t, "fov", 45.0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Geometry.
+# ---------------------------------------------------------------------------
+def _hex_to_rgb01(value):
+    text = (value or "#4ea8de").lstrip("#")
+    if len(text) == 6:
+        return np.array(
+            [int(text[index:index + 2], 16) / 255.0 for index in (0, 2, 4)],
+            dtype=np.float32,
+        )
+    return np.array([0.3, 0.65, 0.87], dtype=np.float32)
+
+
+def _local_point_to_world(local, pivot, yaw, pitch):
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rotation = np.array([
+        [cy, sy * sp, sy * cp],
+        [0.0, cp, -sp],
+        [-sy, cy * sp, cy * cp],
+    ], dtype=np.float64)
+    return (rotation @ local) + pivot
+
+
+def _transform_local_tris(local_tris, pos, yaw, pitch, seg_id=None):
+    pivot = np.asarray(pos, dtype=np.float64)
+    out = []
+    for tri in local_tris:
+        points = [_local_point_to_world(np.asarray(point, dtype=np.float64), pivot, yaw, pitch)
+                  for point in tri[:3]]
+        out.append((points[0], points[1], points[2], tri[3],
+                    tri[4] if seg_id is None else seg_id))
+    return out
+
+
+def _make_box_tris(center, size, color, seg_id=0):
+    cx, cy, cz = center
+    hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
+    verts = np.array([
+        [cx - hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz + hz],
+        [cx + hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz + hz],
+        [cx - hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz - hz],
+        [cx + hx, cy + hy, cz - hz], [cx - hx, cy + hy, cz - hz],
+    ], dtype=np.float64)
+    quads = ((0, 1, 2, 3), (5, 4, 7, 6), (1, 5, 6, 2),
+             (4, 0, 3, 7), (3, 2, 6, 7), (4, 5, 1, 0))
+    tris = []
+    for a, b, c, d in quads:
+        tris.append((verts[a], verts[b], verts[c], color, seg_id))
+        tris.append((verts[a], verts[c], verts[d], color, seg_id))
+    return tris
+
+
+def _make_cylinder_tris(base, radius_top, radius_bot, height, segments, color, seg_id=0):
+    bx, by, bz = base
+    y0, y1 = by, by + height
+    tris = []
+    for index in range(segments):
+        a0 = 2.0 * math.pi * index / segments
+        a1 = 2.0 * math.pi * (index + 1) / segments
+        c0, s0 = math.cos(a0), math.sin(a0)
+        c1, s1 = math.cos(a1), math.sin(a1)
+        p00 = np.array([bx + radius_bot * s0, y0, bz + radius_bot * c0])
+        p10 = np.array([bx + radius_bot * s1, y0, bz + radius_bot * c1])
+        p11 = np.array([bx + radius_top * s1, y1, bz + radius_top * c1])
+        p01 = np.array([bx + radius_top * s0, y1, bz + radius_top * c0])
+        tris.append((p00, p10, p11, color, seg_id))
+        if radius_top > 1e-4:
+            tris.append((p00, p11, p01, color, seg_id))
+            tris.append((np.array([bx, y1, bz]), p01, p11, color, seg_id))
+        tris.append((np.array([bx, y0, bz]), p10, p00, color, seg_id))
+    return tris
+
+
+def _make_sphere_tris(center, radius, rings, sectors, color, seg_id=0):
+    cx, cy, cz = center
+    tris = []
+    for ring in range(rings):
+        phi0 = math.pi * (ring / rings - 0.5)
+        phi1 = math.pi * ((ring + 1) / rings - 0.5)
+        y0, r0 = math.sin(phi0) * radius, math.cos(phi0) * radius
+        y1, r1 = math.sin(phi1) * radius, math.cos(phi1) * radius
+        for sector in range(sectors):
+            th0 = 2.0 * math.pi * sector / sectors
+            th1 = 2.0 * math.pi * (sector + 1) / sectors
+            p00 = np.array([cx + r0 * math.sin(th0), cy + y0, cz + r0 * math.cos(th0)])
+            p10 = np.array([cx + r0 * math.sin(th1), cy + y0, cz + r0 * math.cos(th1)])
+            p11 = np.array([cx + r1 * math.sin(th1), cy + y1, cz + r1 * math.cos(th1)])
+            p01 = np.array([cx + r1 * math.sin(th0), cy + y1, cz + r1 * math.cos(th0)])
+            if ring > 0:
+                tris.append((p00, p10, p11, color, seg_id))
+            if ring < rings - 1:
+                tris.append((p00, p11, p01, color, seg_id))
+    return tris
+
+
+def _shade(color, factor):
+    """A darker or lighter copy of a stand-in's colour, for its details."""
+    return np.clip(np.asarray(color, dtype=np.float32) * float(factor), 0.0, 1.0)
+
+
+def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand"):
+    """One object's local triangles: a unit stand-in detailed by its label.
+
+    Every part stays inside the object's own box (width/depth centred on the
+    mark, height from the floor), so ``scale`` keeps meaning the object's real
+    size. The editor's Three.js mesh builds the same parts, so the stage the
+    director edits and the ControlNet depth pass agree on the silhouette.
+    ``pose`` folds or lowers a character's legs for sit, crouch and kneel; the
+    standing body is the default and the other poses keep its proportions.
+    """
+    origin = [0.0, 0.0, 0.0]
+    pose = _pose_name(pose) or "stand"
+    dark = _shade(color, 0.72)
+    light = _shade(color, 1.12)
+    local = []
+
+    def box(center, size, shade=None):
+        local.extend(_make_box_tris(
+            [float(value) for value in center],
+            [float(value) for value in size],
+            color if shade is None else shade, seg_id,
+        ))
+
+    def cylinder(base, radius_top, radius_bot, height, segments=12, shade=None):
+        local.extend(_make_cylinder_tris(
+            [float(value) for value in base], float(radius_top),
+            float(radius_bot), float(height), segments,
+            color if shade is None else shade, seg_id,
+        ))
+
+    def sphere(center, radius, rings=5, sectors=10, shade=None):
+        local.extend(_make_sphere_tris(
+            [float(value) for value in center], float(radius), rings, sectors,
+            color if shade is None else shade, seg_id,
+        ))
+
+    if kind == "character":
+        # Two legs, a torso, two arms and a head read as a person at previz
+        # size; the visor gives the head a front so a turn is legible. The
+        # seated body folds the thighs forward and stacks the torso above the
+        # hips; crouch and kneel shorten the same parts instead of scaling a
+        # standing body down, so the head stays the same size.
+        if pose == "sit":
+            for side in (-1.0, 1.0):
+                # The seated parts stay inside the object's own box: the leg
+                # shapes read from the side without pushing the marker off
+                # its depth or breaking the editor's picking bounds.
+                box([side * sx * 0.18, sy * 0.14, sz * 0.30],
+                    [sx * 0.18, sy * 0.28, sz * 0.30], dark)
+                box([side * sx * 0.18, sy * 0.31, sz * 0.02],
+                    [sx * 0.18, sy * 0.10, sz * 0.55], _shade(color, 0.82))
+            box([0.0, sy * 0.45, 0.0], [sx * 0.52, sy * 0.28, sz * 0.50])
+            box([0.0, sy * 0.61, 0.0], [sx * 0.14, sy * 0.05, sz * 0.14],
+                _shade(color, 0.90))
+            for side in (-1.0, 1.0):
+                box([side * sx * 0.36, sy * 0.44, 0.0],
+                    [sx * 0.14, sy * 0.24, sz * 0.24], _shade(color, 0.86))
+            sphere([0.0, sy * 0.68, 0.0], sy * 0.075, 5, 10,
+                   _shade(color, 1.06))
+            box([0.0, sy * 0.69, sy * 0.075],
+                [sx * 0.18, sy * 0.045, sy * 0.055],
+                np.array([0.98, 0.94, 0.54], dtype=np.float32))
+        elif pose in ("crouch", "kneel"):
+            squat = pose == "crouch"
+            leg_height = sy * (0.22 if squat else 0.18)
+            for side in (-1.0, 1.0):
+                box([side * sx * 0.18, leg_height * 0.5, -sy * (0.0 if squat else 0.10)],
+                    [sx * 0.20, leg_height, sz * 0.30], dark)
+            torso_y = leg_height + sy * (0.14 if squat else 0.13)
+            box([0.0, torso_y, 0.0], [sx * 0.52, sy * 0.28, sz * 0.50])
+            box([0.0, torso_y + sy * 0.16, 0.0],
+                [sx * 0.14, sy * 0.05, sz * 0.14], _shade(color, 0.90))
+            for side in (-1.0, 1.0):
+                box([side * sx * 0.36, torso_y - sy * 0.02, 0.0],
+                    [sx * 0.14, sy * 0.24, sz * 0.24], _shade(color, 0.86))
+            sphere([0.0, torso_y + sy * 0.23, 0.0], sy * 0.075, 5, 10,
+                   _shade(color, 1.06))
+            box([0.0, torso_y + sy * 0.24, sy * 0.075],
+                [sx * 0.18, sy * 0.045, sy * 0.055],
+                np.array([0.98, 0.94, 0.54], dtype=np.float32))
+        else:
+            leg_height = sy * 0.44
+            for side in (-1.0, 1.0):
+                box([side * sx * 0.16, leg_height * 0.5, 0.0],
+                    [sx * 0.20, leg_height, sz * 0.30], dark)
+            box([0.0, sy * 0.63, 0.0], [sx * 0.52, sy * 0.34, sz * 0.50])
+            box([0.0, sy * 0.83, 0.0], [sx * 0.14, sy * 0.06, sz * 0.14],
+                _shade(color, 0.90))
+            for side in (-1.0, 1.0):
+                box([side * sx * 0.36, sy * 0.60, 0.0],
+                    [sx * 0.14, sy * 0.32, sz * 0.24], _shade(color, 0.86))
+            # A head at a realistic ~.15 of body height, with a visor on its +Z
+            # face so a turn reads in previz.
+            sphere([0.0, sy * 0.925, 0.0], sy * 0.075, 5, 10,
+                   _shade(color, 1.06))
+            box([0.0, sy * 0.935, sy * 0.075],
+                [sx * 0.18, sy * 0.045, sy * 0.055],
+                np.array([0.98, 0.94, 0.54], dtype=np.float32))
+    elif kind == "quadruped":
+        leg_height = sy * 0.40
+        for dx in (-0.32, 0.32):
+            for dz in (-0.30, 0.30):
+                box([dx * sx, leg_height * 0.5, dz * sz],
+                    [sx * 0.16, leg_height, sz * 0.12], dark)
+        box([0.0, sy * 0.62, 0.0], [sx, sy * 0.42, sz * 0.70])
+        box([0.0, sy * 0.79, sz * 0.34], [sx * 0.34, sy * 0.34, sz * 0.18], light)
+        box([0.0, sy * 0.88, sz * 0.44], [sx * 0.40, sy * 0.24, sz * 0.20])
+        box([0.0, sy * 0.70, -sz * 0.40], [sx * 0.10, sy * 0.10, sz * 0.16], dark)
+    elif kind == "tree":
+        cylinder(origin, sx * 0.10, sx * 0.14, sy * 0.34, 8,
+                 np.array([0.42, 0.24, 0.10], dtype=np.float32))
+        cylinder([0.0, sy * 0.22, 0.0], 0.0, sx * 0.50, sy * 0.52, 10)
+        cylinder([0.0, sy * 0.48, 0.0], 0.0, sx * 0.34, sy * 0.50, 10, light)
+    elif label == "Vehicle":
+        # A body, a taller cabin and four wheels: a 1.5 m car reads as a car,
+        # not a long low slab.
+        box([0.0, sy * 0.38, 0.0], [sx, sy * 0.40, sz])
+        box([0.0, sy * 0.73, -sz * 0.06], [sx * 0.76, sy * 0.34, sz * 0.58], light)
+        for dx in (-0.42, 0.42):
+            for dz in (-0.30, 0.30):
+                box([dx * sx, sy * 0.17, dz * sz],
+                    [sx * 0.10, sy * 0.32, sz * 0.18],
+                    np.array([0.12, 0.13, 0.15], dtype=np.float32))
+        for side in (-1.0, 1.0):
+            box([side * sx * 0.30, sy * 0.36, sz * 0.50],
+                [sx * 0.16, sy * 0.10, sz * 0.04],
+                np.array([0.98, 0.95, 0.70], dtype=np.float32))
+    elif label in ("Table", "Desk"):
+        box([0.0, sy * 0.95, 0.0], [sx, sy * 0.10, sz])
+        for dx in (-0.40, 0.40):
+            for dz in (-0.38, 0.38):
+                box([dx * sx, sy * 0.45, dz * sz],
+                    [sx * 0.08, sy * 0.90, sz * 0.08], dark)
+    elif label in ("Chair", "Stool"):
+        seat = sy * 0.46 if label == "Chair" else sy * 0.88
+        for dx in (-0.38, 0.38):
+            for dz in (-0.38, 0.38):
+                box([dx * sx, seat * 0.5, dz * sz],
+                    [sx * 0.09, seat, sz * 0.09], dark)
+        box([0.0, seat, 0.0], [sx, sy * 0.10, sz])
+        if label == "Chair":
+            box([0.0, (seat + sy) * 0.5, -sz * 0.42],
+                [sx, sy - seat, sz * 0.12], light)
+    elif label == "Counter":
+        box([0.0, sy * 0.46, 0.0], [sx, sy * 0.92, sz])
+        box([0.0, sy * 0.95, 0.0], [sx * 1.04, sy * 0.10, sz * 1.06], light)
+    elif label == "Bench":
+        seat = sy * 0.50
+        box([0.0, seat, 0.0], [sx, sy * 0.12, sz])
+        for dx in (-0.40, 0.40):
+            box([dx * sx, seat * 0.5, 0.0], [sx * 0.08, seat, sz * 0.12], dark)
+        box([0.0, (seat + sy) * 0.5, -sz * 0.42],
+            [sx, sy - seat, sz * 0.10], light)
+    elif label == "Sofa":
+        box([0.0, sy * 0.20, 0.0], [sx, sy * 0.40, sz])
+        box([0.0, sy * 0.42, sz * 0.12], [sx * 0.82, sy * 0.16, sz * 0.70], light)
+        box([0.0, sy * 0.68, -sz * 0.40], [sx, sy * 0.64, sz * 0.18], light)
+        for side in (-1.0, 1.0):
+            box([side * sx * 0.44, sy * 0.50, 0.0],
+                [sx * 0.12, sy * 0.46, sz * 0.90], dark)
+    elif label == "Bed":
+        box([0.0, sy * 0.14, 0.0], [sx, sy * 0.28, sz])
+        box([0.0, sy * 0.42, sz * 0.04], [sx * 0.94, sy * 0.28, sz * 0.88], light)
+        box([0.0, sy * 0.52, -sz * 0.32], [sx * 0.60, sy * 0.12, sz * 0.22])
+        box([0.0, sy * 0.55, -sz * 0.48], [sx, sy * 0.90, sz * 0.08], dark)
+    elif label == "Laptop":
+        box([0.0, sy * 0.06, sz * 0.10], [sx, sy * 0.12, sz * 0.75])
+        box([0.0, sy * 0.58, -sz * 0.34], [sx, sy * 0.84, sz * 0.10], light)
+        box([0.0, sy * 0.58, -sz * 0.33], [sx * 0.86, sy * 0.70, sz * 0.03],
+            np.array([0.10, 0.16, 0.24], dtype=np.float32))
+    elif label == "Book":
+        box([0.0, sy * 0.25, 0.0], [sx, sy * 0.50, sz], dark)
+        box([0.0, sy * 0.55, 0.0], [sx * 0.94, sy * 0.50, sz * 0.94],
+            np.array([0.94, 0.92, 0.84], dtype=np.float32))
+        box([0.0, sy * 0.85, 0.0], [sx, sy * 0.30, sz], light)
+    elif label == "Cup":
+        cylinder(origin, sx * 0.46, sx * 0.40, sy * 0.86, 12)
+        cylinder([0.0, sy * 0.86, 0.0], sx * 0.52, sx * 0.50, sy * 0.14, 12, light)
+    elif label == "Vessel":
+        cylinder(origin, sx * 0.44, sx * 0.50, sy * 0.60, 12)
+        cylinder([0.0, sy * 0.60, 0.0], sx * 0.22, sx * 0.44, sy * 0.20, 12, light)
+        cylinder([0.0, sy * 0.80, 0.0], sx * 0.20, sx * 0.20, sy * 0.14, 10)
+        cylinder([0.0, sy * 0.94, 0.0], sx * 0.24, sx * 0.24, sy * 0.06, 10, dark)
+    elif label == "Plate":
+        cylinder(origin, sx * 0.50, sx * 0.42, sy * 0.55, 14)
+        cylinder([0.0, sy * 0.55, 0.0], sx * 0.34, sx * 0.34, sy * 0.35, 14, light)
+    elif label == "Screen":
+        box([0.0, sy * 0.62, 0.0], [sx, sy * 0.76, sz], dark)
+        box([0.0, sy * 0.62, sz * 0.55], [sx * 0.88, sy * 0.64, sz * 0.10],
+            np.array([0.12, 0.16, 0.22], dtype=np.float32))
+        box([0.0, sy * 0.18, 0.0], [sx * 0.18, sy * 0.36, sz * 0.18], dark)
+        box([0.0, sy * 0.04, 0.0], [sx * 0.55, sy * 0.08, sz * 0.70], dark)
+    elif label == "Shelf":
+        for side in (-1.0, 1.0):
+            box([side * sx * 0.46, sy * 0.50, 0.0], [sx * 0.08, sy, sz], dark)
+        for level in (0.08, 0.40, 0.72, 0.96):
+            box([0.0, sy * level, 0.0], [sx, sy * 0.06, sz])
+    elif label == "Crate":
+        box([0.0, sy * 0.50, 0.0], [sx, sy, sz])
+        for level in (0.10, 0.90):
+            box([0.0, sy * level, 0.0], [sx * 1.02, sy * 0.08, sz * 1.02], dark)
+        box([0.0, sy * 0.50, 0.0], [sx * 0.34, sy * 0.08, sz * 1.02], dark)
+    elif label == "Bin":
+        cylinder(origin, sx * 0.46, sx * 0.40, sy * 0.90, 12)
+        cylinder([0.0, sy * 0.90, 0.0], sx * 0.50, sx * 0.48, sy * 0.10, 12, light)
+    elif label == "Bag":
+        box([0.0, sy * 0.38, 0.0], [sx, sy * 0.76, sz])
+        box([0.0, sy * 0.86, 0.0], [sx * 0.12, sy * 0.28, sz * 0.12], dark)
+        box([0.0, sy * 0.96, 0.0], [sx * 0.34, sy * 0.08, sz * 0.12], dark)
+    elif label == "Pillar_Lamp":
+        cylinder(origin, sx * 0.12, sx * 0.16, sy * 0.86, 10, dark)
+        sphere([0.0, sy * 0.90, 0.0], sy * 0.10, 5, 10, light)
+    elif label == "Bike":
+        for dz in (-0.36, 0.36):
+            box([0.0, sy * 0.31, dz * sz], [sx * 0.16, sy * 0.62, sz * 0.10], dark)
+        box([0.0, sy * 0.60, 0.0], [sx * 0.18, sy * 0.40, sz * 0.70])
+        box([0.0, sy * 0.88, -sz * 0.12], [sx * 0.30, sy * 0.12, sz * 0.30], light)
+    elif kind == "cylinder":
+        cylinder(origin, sx * 0.5, sx * 0.5, sy, 12)
+    elif kind == "dodeca":
+        # An ellipsoid exactly sx by sy by sz, resting on the floor. The old
+        # sphere used one radius for every axis, so a wide boulder grew taller
+        # than its scale and sank into the ground.
+        raw = _make_sphere_tris([0.0, 0.5, 0.0], 0.5, 4, 6, color, seg_id)
+        for p0, p1, p2, tri_color, tri_seg in raw:
+            local.append((
+                np.array([p0[0] * sx, p0[1] * sy, p0[2] * sz]),
+                np.array([p1[0] * sx, p1[1] * sy, p1[2] * sz]),
+                np.array([p2[0] * sx, p2[1] * sy, p2[2] * sz]),
+                tri_color, tri_seg,
+            ))
+    elif kind == "cone":
+        # A standing cone, base on the floor, matching the editor's
+        # ConeGeometry instead of lying along z through the ground.
+        cylinder(origin, 0.0, sx * 0.5, sy, 10)
+    else:
+        box([0.0, sy * 0.5, 0.0], [sx, sy, sz])
+    return local
+
+
+def _build_scene_triangles(scene, norm_t, pose_translation_scale=1.0,
+                           track_targets="all_foreground",
+                           track_points_per_actor="head_torso"):
+    tris = []
+    env = scene.get("env", {})
+    ground = _hex_to_rgb01(env.get("groundColor", "#1f2937"))
+    step = 4.0
+    for gx in np.arange(-16.0, 16.0, step):
+        for gz in np.arange(-16.0, 16.0, step):
+            p0 = np.array([gx, 0.0, gz + step])
+            p1 = np.array([gx + step, 0.0, gz + step])
+            p2 = np.array([gx + step, 0.0, gz])
+            p3 = np.array([gx, 0.0, gz])
+            tris.append((p0, p1, p2, ground, 1))
+            tris.append((p0, p2, p3, ground, 1))
+    if env.get("interior", False):
+        wall = np.array([0.22, 0.26, 0.33], dtype=np.float32)
+        for wx in np.arange(-8.0, 8.0, 4.0):
+            p0 = np.array([wx, 0.0, -6.5])
+            p1 = np.array([wx + 4.0, 0.0, -6.5])
+            p2 = np.array([wx + 4.0, 6.0, -6.5])
+            p3 = np.array([wx, 6.0, -6.5])
+            tris.append((p0, p1, p2, wall, 2))
+            tris.append((p0, p2, p3, wall, 2))
+
+    objects = scene.get("objects", [])
+    # Track targets follow the actors, never the set or the props. "primary"
+    # scales only the first actor's motion; "all_foreground" scales every
+    # actor, so a walk keeps its relation to the rest of the cast.
+    actor_indexes = [
+        index for index, obj in enumerate(objects)
+        if str(obj.get("kind") or "").lower() in ("character", "quadruped")
+    ]
+    tracked = set(actor_indexes)
+    if track_targets == "primary" and actor_indexes:
+        tracked = {actor_indexes[0]}
+    scale = max(
+        0.0, min(4.0, float(
+            pose_translation_scale if pose_translation_scale is not None else 1.0
+        )),
+    )
+    for index, obj in enumerate(objects):
+        # A set piece this shot hides is not in the lens: it casts no depth,
+        # so the guide shows the actor and not the piece in front of them.
+        if obj.get("hidden"):
+            continue
+        seg_id = 3 + index
+        pos, yaw, pitch = _eval_object_transform(obj, norm_t)
+        if index in tracked and scale != 1.0:
+            path = obj.get("path") if isinstance(obj.get("path"), list) else []
+            anchor = np.array(
+                path[0].get("pos") if path else obj.get("pos") or [0.0, 0.0, 0.0],
+                dtype=np.float64,
+            )
+            moved = anchor + (pos - anchor) * scale
+            # head_torso tracks the body through the set; full_body also
+            # scales vertical motion, so crouches and jumps follow the path.
+            if track_points_per_actor == "head_torso":
+                moved[1] = pos[1]
+            pos = moved
+        sx, sy, sz = obj.get("scale", [1.0, 1.0, 1.0])
+        color = _hex_to_rgb01(obj.get("color", "#4ea8de"))
+        label = obj.get("label") or re.sub(r"_\d+$", "", str(obj.get("name") or ""))
+        pose = _pose_at(
+            obj.get("path") if isinstance(obj.get("path"), list) else [],
+            norm_t, obj.get("pose") or "stand",
+        )
+        local = _object_triangles(
+            obj.get("kind", "box"), label,
+            float(sx), float(sy), float(sz), color, seg_id, pose,
+        )
+        tris += _transform_local_tris(local, pos, yaw, pitch, seg_id=seg_id)
+    return tris
+
+
+def _world_to_cam(points, cam_pos, yaw, pitch):
+    rel = points - cam_pos
+    cy, sy = math.cos(-yaw), math.sin(-yaw)
+    x1 = rel[:, 0] * cy + rel[:, 2] * sy
+    y1 = rel[:, 1]
+    z1 = -rel[:, 0] * sy + rel[:, 2] * cy
+    cp, sp = math.cos(-pitch), math.sin(-pitch)
+    return np.stack([x1, y1 * cp - z1 * sp, y1 * sp + z1 * cp], axis=-1)
+
+
+def _clip_near_plane(tri_cam, near_z=0.15):
+    verts = [tri_cam[0], tri_cam[1], tri_cam[2]]
+    inside = [vertex[2] <= -near_z for vertex in verts]
+    count = sum(inside)
+    if count == 0:
+        return []
+    if count == 3:
+        return [tri_cam]
+
+    def intersect(a, b):
+        t = (-near_z - a[2]) / (b[2] - a[2])
+        return a + t * (b - a)
+
+    poly = []
+    for index in range(3):
+        cur, cur_in = verts[index], inside[index]
+        prev, prev_in = verts[index - 1], inside[index - 1]
+        if cur_in:
+            if not prev_in:
+                poly.append(intersect(prev, cur))
+            poly.append(cur)
+        elif prev_in:
+            poly.append(intersect(prev, cur))
+    if len(poly) == 3:
+        return [np.array(poly, dtype=np.float64)]
+    if len(poly) == 4:
+        return [
+            np.array([poly[0], poly[1], poly[2]], dtype=np.float64),
+            np.array([poly[0], poly[2], poly[3]], dtype=np.float64),
+        ]
+    return []
+
+
+def _render_frame(scene, norm_t, width, height, depth_near=0.5, depth_far=20.0,
+                  pose_translation_scale=1.0, track_targets="all_foreground",
+                  track_points_per_actor="head_torso",
+                  include_background_lock_tracks=True):
+    """One frame: lit RGB, normalised depth, raw z-buffer and segment ids."""
+    pose = camera_at(scene, norm_t)
+    # Background lock tracks keep the camera's authored move. Without them the
+    # camera translation follows pose_translation_scale with the actors.
+    if not include_background_lock_tracks:
+        scale = max(
+            0.0, min(4.0, float(
+                pose_translation_scale
+                if pose_translation_scale is not None else 1.0
+            )),
+        )
+        if scale != 1.0:
+            keys = scene.get("keyframes") or []
+            anchor = np.array(
+                keys[0].get("pos") if keys else [0.0, 1.6, 6.0],
+                dtype=np.float64,
+            )
+            pose["pos"] = anchor + (pose["pos"] - anchor) * scale
+    cam_pos, yaw, pitch, fov = pose["pos"], pose["yaw"], pose["pitch"], pose["fov"]
+    focal = (height * 0.5) / math.tan(math.radians(max(10.0, min(120.0, fov))) * 0.5)
+    half_w, half_h = width * 0.5, height * 0.5
+
+    sky = _hex_to_rgb01(scene.get("env", {}).get("skyColor", "#161b26"))
+    rgb = np.broadcast_to(sky, (height, width, 3)).copy()
+    z_buf = np.full((height, width), np.inf, dtype=np.float32)
+    seg_buf = np.zeros((height, width), dtype=np.int32)
+
+    light = np.array([[0.48, 0.78, 0.40]], dtype=np.float64)
+    light /= np.linalg.norm(light)
+    cam_light = _world_to_cam(light + cam_pos, cam_pos, yaw, pitch)[0]
+    cam_light /= max(1e-6, np.linalg.norm(cam_light))
+
+    triangles = _build_scene_triangles(
+        scene, norm_t,
+        pose_translation_scale=pose_translation_scale,
+        track_targets=track_targets,
+        track_points_per_actor=track_points_per_actor,
+    )
+    if triangles:
+        world = np.array(
+            [[tri[0], tri[1], tri[2]] for tri in triangles], dtype=np.float64,
+        ).reshape(-1, 3)
+        cam_points = _world_to_cam(world, cam_pos, yaw, pitch).reshape(-1, 3, 3)
+        for index, (_, _, _, base_color, seg_id) in enumerate(triangles):
+            tri_cam = cam_points[index]
+            normal = np.cross(tri_cam[1] - tri_cam[0], tri_cam[2] - tri_cam[0])
+            length = np.linalg.norm(normal)
+            if length < 1e-8:
+                continue
+            normal /= length
+            if np.dot(normal, tri_cam[0]) > 0.0:
+                normal = -normal
+            diffuse = max(0.0, float(np.dot(normal, cam_light)))
+            lit = np.clip(base_color * (0.38 + 0.68 * diffuse), 0.0, 1.0).astype(np.float32)
+            for clipped in _clip_near_plane(tri_cam):
+                depths = -clipped[:, 2]
+                inv_z = 1.0 / depths
+                sx = half_w + (clipped[:, 0] * focal) * inv_z
+                sy = half_h - (clipped[:, 1] * focal) * inv_z
+                min_x = max(0, int(math.floor(min(sx))))
+                max_x = min(width - 1, int(math.ceil(max(sx))))
+                min_y = max(0, int(math.floor(min(sy))))
+                max_y = min(height - 1, int(math.ceil(max(sy))))
+                if min_x > max_x or min_y > max_y:
+                    continue
+                denom = ((sy[1] - sy[2]) * (sx[0] - sx[2])
+                         + (sx[2] - sx[1]) * (sy[0] - sy[2]))
+                if abs(denom) < 1e-6:
+                    continue
+                inv_denom = 1.0 / denom
+                xs = np.arange(min_x, max_x + 1, dtype=np.float32) + 0.5
+                ys = np.arange(min_y, max_y + 1, dtype=np.float32) + 0.5
+                gx, gy = np.meshgrid(xs, ys)
+                w0 = ((sy[1] - sy[2]) * (gx - sx[2])
+                      + (sx[2] - sx[1]) * (gy - sy[2])) * inv_denom
+                w1 = ((sy[2] - sy[0]) * (gx - sx[2])
+                      + (sx[0] - sx[2]) * (gy - sy[2])) * inv_denom
+                w2 = 1.0 - w0 - w1
+                inside = (w0 >= -1e-5) & (w1 >= -1e-5) & (w2 >= -1e-5)
+                if not np.any(inside):
+                    continue
+                pix_z = 1.0 / np.maximum(
+                    1e-6, w0 * inv_z[0] + w1 * inv_z[1] + w2 * inv_z[2],
+                )
+                view = (slice(min_y, max_y + 1), slice(min_x, max_x + 1))
+                visible = inside & (pix_z < z_buf[view])
+                if not np.any(visible):
+                    continue
+                z_buf[view][visible] = pix_z[visible]
+                rgb[view][visible] = lit
+                seg_buf[view][visible] = seg_id
+
+    sky_mask = np.isinf(z_buf)
+    span = max(0.1, float(depth_far) - float(depth_near))
+    depth = 1.0 - np.clip((z_buf - float(depth_near)) / span, 0.0, 1.0)
+    depth[sky_mask] = 0.0
+    return rgb.astype(np.float32), depth.astype(np.float32), z_buf, seg_buf
+
+
+# ---------------------------------------------------------------------------
+# Public renders.
+# ---------------------------------------------------------------------------
+def film_size(aspect_ratio, width=PREVIZ_WIDTH):
+    """A film-aspect previz size at the requested width."""
+    text = str(aspect_ratio or "").strip()
+    match = re.match(r"^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)", text)
+    if match:
+        aspect = float(match.group(1)) / max(1e-6, float(match.group(2)))
+    elif text.lower().startswith("21:9"):
+        aspect = 21.0 / 9.0
+    else:
+        aspect = 16.0 / 9.0
+    width = max(256, int(width))
+    height = max(256, int(round(width / max(1e-6, aspect))))
+    return width, height
+
+
+def render_depth_frames(scene, width, height, frame_count,
+                        depth_near=0.5, depth_far=20.0):
+    """The depth pass for one shot, as [N, H, W, 3] float32 in 0..1."""
+    scene = normalize_scene(scene)
+    count = max(2, int(frame_count))
+    frames = np.empty((count, int(height), int(width), 3), dtype=np.float32)
+    for index in range(count):
+        _rgb, depth, _z, _seg = _render_frame(
+            scene, index / float(count - 1), int(width), int(height),
+            depth_near=depth_near, depth_far=depth_far,
+        )
+        frames[index] = np.stack([depth, depth, depth], axis=-1)
+    return frames
+
+
+def render_previz_frame(scene, width, height):
+    """Frame 0 as a lit colour still: the storyboard's blocking reference."""
+    rgb, _depth, _z, _seg = _render_frame(normalize_scene(scene), 0.0, int(width), int(height))
+    return rgb
+
+
+def _grow_mask(mask, pixels):
+    """Dilate one boolean mask by whole pixels, capped for render speed."""
+    out = np.asarray(mask, dtype=bool)
+    steps = max(0, min(24, int(pixels or 0)))
+    for _ in range(steps):
+        padded = np.pad(out, 1, mode="constant", constant_values=False)
+        out = (
+            padded[1:-1, 1:-1] | padded[:-2, 1:-1] | padded[2:, 1:-1]
+            | padded[1:-1, :-2] | padded[1:-1, 2:]
+        )
+    return out
+
+
+def _edge_map(rgb, low_threshold, high_threshold):
+    """A cheap Canny-style gradient map in 0..1 for the control pass.
+
+    Normals are not rescaled by a 95th percentile: the thresholds are the
+    values the ControlNet tab exposes, so the same numbers mean the same
+    thing from shot to shot and from one render size to another.
+    """
+    rgb = np.asarray(rgb, dtype=np.float32)
+    gray = rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
+    gx = np.zeros_like(gray)
+    gy = np.zeros_like(gray)
+    gx[:, 1:-1] = gray[:, 2:] - gray[:, :-2]
+    gy[1:-1, :] = gray[2:, :] - gray[:-2, :]
+    magnitude = np.hypot(gx, gy)
+    low = max(0.0, min(1.0, float(low_threshold)))
+    high = max(low + 1e-4, min(1.0, float(high_threshold)))
+    return np.clip((magnitude - low) / (high - low), 0.0, 1.0)
+
+
+def _draw_composition_guides(frame):
+    """Rule-of-thirds guides on frame 0 of the control pass."""
+    height, width = frame.shape[:2]
+    colour = 0.65
+    for x in (width // 3, (2 * width) // 3):
+        frame[:, max(0, x - 1):min(width, x + 1), :] = colour
+    for y in (height // 3, (2 * height) // 3):
+        frame[max(0, y - 1):min(height, y + 1), :, :] = colour
+
+
+def depth_tensor(scene, width, height, frame_count, out_width=None, out_height=None,
+                 depth_near=0.5, depth_far=20.0, pose_translation_scale=1.0,
+                 track_targets="all_foreground",
+                 track_points_per_actor="head_torso",
+                 include_background_lock_tracks=True,
+                 include_frame0_composition_guides=False,
+                 mask_target="primary", mask_grow_px=0,
+                 canny_low_threshold=0.18, canny_high_threshold=0.38,
+                 include_canny_edges=False):
+    """The control video as a torch IMAGE batch, resized to the H3 size.
+
+    Frames render at the Blocking tab's own film-aspect size and are resized
+    one at a time, so a 124-frame shot never holds a second full-size copy of
+    the pass in memory. The depth range, actor tracking and mask all come from
+    the ControlNet tab and are applied per frame. Canny edge detail is opt-in:
+    with include_canny_edges off the pass stays a pure depth pass, whatever the
+    two thresholds say.
+    """
+    import torch
+    import torch.nn.functional as functional
+
+    scene = normalize_scene(scene)
+    count = max(2, int(frame_count))
+    out_width = max(64, int(out_width or width))
+    out_height = max(64, int(out_height or height))
+    tensor = torch.empty((count, out_height, out_width, 3), dtype=torch.float32)
+    resize = (int(width) != out_width) or (int(height) != out_height)
+    objects = scene.get("objects") or []
+    actor_indexes = [
+        index for index, obj in enumerate(objects)
+        if str(obj.get("kind") or "").lower() in ("character", "quadruped")
+    ]
+    if mask_target == "primary" and actor_indexes:
+        mask_segments = {3 + actor_indexes[0]}
+    elif actor_indexes:
+        mask_segments = {3 + index for index in actor_indexes}
+    else:
+        mask_segments = {3 + index for index in range(len(objects))}
+    apply_edges = (
+        bool(include_canny_edges)
+        and 0.0 <= float(canny_low_threshold) < float(canny_high_threshold) <= 1.0
+        and bool(mask_segments)
+    )
+    for index in range(count):
+        rgb, depth, _z, seg = _render_frame(
+            scene, index / float(count - 1), int(width), int(height),
+            depth_near=depth_near, depth_far=depth_far,
+            pose_translation_scale=pose_translation_scale,
+            track_targets=track_targets,
+            track_points_per_actor=track_points_per_actor,
+            include_background_lock_tracks=include_background_lock_tracks,
+        )
+        guide = depth
+        if apply_edges:
+            mask = np.isin(seg, list(mask_segments))
+            mask = _grow_mask(mask, mask_grow_px)
+            edges = _edge_map(rgb, canny_low_threshold, canny_high_threshold)
+            guide = np.clip(depth + edges * mask * 0.35, 0.0, 1.0)
+        if index == 0 and include_frame0_composition_guides:
+            guide = np.repeat(guide[..., None], 3, axis=-1).copy()
+            _draw_composition_guides(guide)
+            guide = guide[..., 0]
+        frame = torch.from_numpy(np.stack([guide, guide, guide], axis=-1))
+        if resize:
+            frame = functional.interpolate(
+                frame.permute(2, 0, 1).unsqueeze(0),
+                size=(out_height, out_width), mode="bilinear",
+                align_corners=False, antialias=True,
+            )[0].permute(1, 2, 0)
+        tensor[index] = frame
+    return tensor

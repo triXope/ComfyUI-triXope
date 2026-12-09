@@ -35,6 +35,5 @@ GitPython             # ComfyUI revision shown by GroupMonitor (guarded import)
 # sam3                # Meta SAM3 detector; install from source or vendor into vendor/sam3
 
 # --- Not pip packages -------------------------------------------------------------
-# taehv.py                          optional fast VAE decode, place beside __init__.py
 # dlss5/ + install_runtime.py       optional DLSS 5 runtime
 # repositories/ultimate_sd_upscale  auto-downloaded by __init__.py on first start

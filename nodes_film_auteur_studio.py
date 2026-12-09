@@ -2,8 +2,8 @@
 
 One node renders a film shot by shot: the H3 sampler produces each shot's
 latent, the upscale stage resizes/tile-diffuses it, the shot is decoded and
-written as its own clip, and the timeline editor in the node body shows the
-shots.
+written as its own clip, and the studio opened from the node's Launch Studio
+button shows the shots.
 
 The node is video-only. Characters, props and locations are generated
 internally from the H3 Screenwriter's list outputs. When image_model and
@@ -283,7 +283,7 @@ THUMBNAIL_SIZE = 64
 VOICE_PEAK = 0.95
 VOICE_REFERENCE_MEGAPIXELS = 0.5
 AUDIO_FILE_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus")
-#: A screenplay text file loaded beside Script Override; the picker accepts
+#: A screenplay text file loaded beside Script Mode; the picker accepts
 #: these and the server checks them again before copying.
 TEXT_SOURCE_EXTENSIONS = (".txt", ".md", ".markdown", ".fountain", ".text")
 #: A voice reference loaded from disk is copied into ComfyUI's input folder so
@@ -662,7 +662,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.Audio.Input(
                     "audio_override", optional=True,
                     tooltip=(
-                        "Audio socket for both audio jobs. With Script Override set to "
+                        "Audio socket for both audio jobs. With Script Mode set to "
                         "audio it is transcribed into a screenplay; with the Assets tab's "
                         "Audio drive on it replaces every shot's generated voices "
                         "and audio and drives the performance."
@@ -980,19 +980,19 @@ class FilmAuteurStudio(io.ComfyNode):
                                 extra_dict={"hidden": True},
                                 tooltip="LoRAs applied to the image model for generated stills."),
                 # ---- write ------------------------------------------------------
-                io.Combo.Input("script_override_mode", options=["off", "text", "audio"], default="off",
+                io.Combo.Input("script_override_mode", options=["off", "story", "text", "audio"], default="off",
                                tooltip=(
-                                   "Script Override. off uses the Screenwriter tab's Raw Script (or invents "
-                                   "one when it is blank); text formats the screenplay text typed here "
-                                   "or fed through the script_override socket; audio transcribes the "
-                                   "audio_override socket into a screenplay, exactly like the H3 "
-                                   "Screenwriter."
+                                   "Script Mode. Writer uses the Screenwriter tab's Raw Script (or invents "
+                                   "one when it is blank); Story Builder asks the LLM for an original "
+                                   "screenplay from the Story Builder fields, even when Raw Script has "
+                                   "text; Text File formats the screenplay text typed here or fed through "
+                                   "the script_override socket; Audio File transcribes the audio_override "
+                                   "socket into a screenplay, exactly like the H3 Screenwriter."
                                )),
                 io.String.Input("script_override_text", default="", multiline=True, socketless=True,
                                 tooltip="Screenplay text used when script_override_mode is text. The script_override input carries the same text and wins when it is connected."),
                 io.Boolean.Input("write_auto_capitalize", default=True),
                 io.Combo.Input("write_output_format", options=["Standard Plain Text", "HTML Visual Script", "Fountain Syntax", "Print-Ready (US Letter)"], default="Standard Plain Text"),
-                io.Combo.Input("write_aspect_ratio", options=["16:9", "2.39:1", "4:3", "9:16", "1:1"], default="16:9"),
                 io.String.Input("write_trigger_words", default=""),
                 io.Combo.Input("write_style_preset", options=_style_names(), default=_style_default()),
                 io.String.Input("write_custom_style", default=""),
@@ -1094,8 +1094,8 @@ class FilmAuteurStudio(io.ComfyNode):
                 # drawn in the Story Builder card by js/film_auteur_studio.js.
                 io.Int.Input("write_story_duration", default=1, min=1, max=600, step=1,
                              tooltip=("Target Duration (minutes) for the screenplay invented from a blank "
-                                      "Raw Script: 1 writes about a one-page script, 120 about a 120-page "
-                                      "one, at one page per minute.")),
+                                      "Raw Script or by Story Builder: 1 writes about a one-page script, "
+                                      "120 about a 120-page one, at one page per minute.")),
                 # Appended after the existing slots so old workflows keep every
                 # positional widget value. The editor draws the dropdown and the
                 # folder buttons; the paths stay hidden but travel in the workflow
@@ -1106,7 +1106,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     default="Off",
                     tooltip=(
                         "Off renders each shot's own voices and audio. Same as script "
-                        "uses the audio loaded for Script Override (the audio_override "
+                        "uses the audio loaded for Script Mode (the audio_override "
                         "socket or the file chosen beside it) and falls back to off when "
                         "none is loaded. Load from file copies an audio file into the "
                         "project folder and drives the whole film with it, replacing "
@@ -1118,10 +1118,151 @@ class FilmAuteurStudio(io.ComfyNode):
                                 tooltip="Audio file copied into the project folder for the Audio Drive dropdown."),
                 io.String.Input("script_text_file", default="", socketless=True,
                                 extra_dict={"hidden": True},
-                                tooltip="Screenplay text file copied into the project folder beside Script Override."),
+                                tooltip="Screenplay text file copied into the project folder beside Script Mode."),
                 io.String.Input("script_audio_file", default="", socketless=True,
                                 extra_dict={"hidden": True},
-                                tooltip="Audio file copied into the project folder for Script Override transcription."),
+                                tooltip="Audio file copied into the project folder for Script Mode transcription."),
+                # Appended last like every later input, so no saved workflow's
+                # widget values shift. The Models tab draws it directly below
+                # Audio VAE File, which is where the control patch belongs.
+                io.Combo.Input(
+                    "controlnet_file", options=["none"] + _model_patch_names(),
+                    default="none",
+                    tooltip=(
+                        "MiniMax H3 Fun ControlNet patch from ComfyUI/models/model_patches. "
+                        "When set, every shot's Blocking previz depth pass is applied as "
+                        "its control_video through Apply MiniMax H3 Fun ControlNet."
+                    ),
+                ),
+                # Appended after every earlier slot so saved workflows keep their
+                # widget order. The ControlNet tab draws these rows between
+                # Sampling and Upscale; they shape the Blocking control pass and
+                # the Apply node's own strength and sampling window.
+                io.Float.Input(
+                    "pose_translation_scale", default=1.0, min=0.0, max=4.0,
+                    step=0.01,
+                    tooltip=(
+                        "Scales how far tracked actors travel along their Blocking "
+                        "action paths in the control pass. 1 keeps the staged motion; "
+                        "0 holds every tracked actor at its first mark."
+                    ),
+                ),
+                io.Combo.Input(
+                    "track_targets", options=["all_foreground", "primary"],
+                    default="all_foreground",
+                    tooltip=(
+                        "Which actors pose_translation_scale follows: every actor in "
+                        "the shot, or only the shot's primary actor."
+                    ),
+                ),
+                io.Combo.Input(
+                    "track_points_per_actor", options=["head_torso", "full_body"],
+                    default="head_torso",
+                    tooltip=(
+                        "head_torso scales the actor's movement through the set; "
+                        "full_body also scales vertical motion, so crouches and jumps "
+                        "follow the path."
+                    ),
+                ),
+                io.Boolean.Input(
+                    "include_background_lock_tracks", default=True,
+                    tooltip=(
+                        "On keeps the camera's authored Blocking move, so the set stays "
+                        "locked while tracked actors scale. Off lets pose_translation_scale "
+                        "move the camera with them."
+                    ),
+                ),
+                io.Boolean.Input(
+                    "include_frame0_composition_guides", default=False,
+                    tooltip=(
+                        "Draw rule-of-thirds guide lines on frame 0 of the Blocking "
+                        "control pass. The storyboard plate never includes them."
+                    ),
+                ),
+                io.Combo.Input(
+                    "mask_target", options=["primary", "all_foreground"],
+                    default="primary",
+                    tooltip=(
+                        "Which actors receive the Canny edge detail: only the primary "
+                        "actor, or every actor in the shot."
+                    ),
+                ),
+                io.Int.Input(
+                    "mask_grow_px", default=0, min=0, max=24, step=1,
+                    tooltip=(
+                        "Grow the mask_target region by up to 24 pixels before the "
+                        "Canny edge detail is added to the control pass."
+                    ),
+                ),
+                io.Float.Input(
+                    "depth_near", default=0.5, min=0.05, max=100.0, step=0.05,
+                    tooltip=(
+                        "Near plane of the Blocking depth pass. Raise it when the "
+                        "control video clips the foreground to white."
+                    ),
+                ),
+                io.Float.Input(
+                    "depth_far", default=20.0, min=0.1, max=500.0, step=0.5,
+                    tooltip=(
+                        "Far plane of the Blocking depth pass. Raise it for wide "
+                        "exteriors, lower it to keep distant actors readable."
+                    ),
+                ),
+                io.Float.Input(
+                    "canny_low_threshold", default=0.18, min=0.0, max=1.0,
+                    step=0.01,
+                    tooltip=(
+                        "Lower Canny threshold for the edge detail Include Canny "
+                        "edges adds to the Blocking control pass inside mask_target."
+                    ),
+                ),
+                io.Float.Input(
+                    "canny_high_threshold", default=0.38, min=0.0, max=1.0,
+                    step=0.01,
+                    tooltip=(
+                        "Upper Canny threshold. It must stay above the lower "
+                        "threshold, and only shapes the edge detail when Include "
+                        "Canny edges is on."
+                    ),
+                ),
+                io.Float.Input(
+                    "strength", default=1.0, min=0.0, max=10.0, step=0.01,
+                    tooltip=(
+                        "Apply MiniMax H3 Fun ControlNet strength for the Blocking "
+                        "control pass. 0 turns the patch off for every shot."
+                    ),
+                ),
+                io.Float.Input(
+                    "start_percent", default=0.0, min=0.0, max=1.0, step=0.001,
+                    tooltip="First fraction of the sampling schedule where the Blocking control applies.",
+                ),
+                io.Float.Input(
+                    "end_percent", default=1.0, min=0.0, max=1.0, step=0.001,
+                    tooltip="Last fraction of the sampling schedule where the Blocking control applies.",
+                ),
+                # Appended after the apply window so every earlier widget keeps
+                # its saved positional value. The ControlNet tab draws it above
+                # the two thresholds, where it belongs.
+                io.Boolean.Input(
+                    "include_canny_edges", default=False,
+                    tooltip=(
+                        "Blend Canny edge detail into the Blocking control pass "
+                        "inside mask_target. Off keeps the control video a pure "
+                        "depth pass, whatever the thresholds say."
+                    ),
+                ),
+                # Appended last so every earlier widget keeps its saved
+                # positional value. Off is the offline builder; the LLM parse
+                # is opt-in and falls back to it on any error.
+                io.Combo.Input(
+                    "blocking_llm", options=["off", "on"], default="off",
+                    tooltip=(
+                        "Optional parse when a shot first gets its Blocking setup. "
+                        "It runs the Models tab's own text model (a Local: encoder "
+                        "or an Ollama: model). Off uses the offline builder; any "
+                        "error falls back to it, and Reset stays offline."
+                    ),
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo, io.Hidden.unique_id],
             outputs=[
@@ -1187,7 +1328,15 @@ class FilmAuteurStudio(io.ComfyNode):
             "export", "join", "write", "write_script", "reset", "preview",
             "split", "find_cuts",
         )
-        models = _resolve_studio_models(kwargs) if needs_media else {}
+        # Only a run that can render a clip loads the control patch: reference
+        # and storyboard passes use the image model alone.
+        models = _resolve_studio_models(
+            kwargs,
+            with_controlnet=(
+                action not in ("references", "storyboards")
+                and not str(action).startswith("voice:")
+            ),
+        ) if needs_media else {}
         model = models.get("model")
         image_model = models.get("image_model")
         upscale_model = models.get("upscale_model")
@@ -1196,11 +1345,12 @@ class FilmAuteurStudio(io.ComfyNode):
         video_vae = models.get("video_vae")
         image_vae = models.get("image_vae")
         audio_vae = models.get("audio_vae")
+        controlnet_patch = models.get("controlnet_patch")
         write_result = None
         # A write whose model returned nothing leaves the project as it was.
         write_kept_previous = False
         # The Audio Drive dropdown resolves before any pass runs. Same as
-        # script reads the audio the Script Override would transcribe; Load
+        # script reads the audio the Script Mode would transcribe; Load
         # from file reads the copy the folder button stored. Passing no audio
         # means the drive is off, never an enabled drive with a missing track.
         project_root = str(state.get("project_path") or "")
@@ -1340,6 +1490,13 @@ class FilmAuteurStudio(io.ComfyNode):
         project = merge_project(
             plan_state, shots, int(fps), state.get("name") or "",
         )
+        # The writer's label map for this film, kept for the blocking build
+        # below once the project's asset lists are assembled.
+        stored_labels = (
+            _normalise_subject_labels(write_result.get("subject_labels"))
+            if write_result is not None
+            else _project_subject_labels(state)
+        )
         if fresh:
             project["fresh"] = True
         project["project_path"] = _clean_project_path(project.get("project_path"))
@@ -1401,6 +1558,15 @@ class FilmAuteurStudio(io.ComfyNode):
             "audio_drive": bool(audio_drive),
             "drive_audio": drive_audio,
         }, _recorded_reference_lists(project))
+        # The shot list is the blocking's source: a shot gets its scene the
+        # moment it is planned, before any render or a visit to the tab. This
+        # runs after ``values`` is built, because that is where the writer's
+        # character, prop and location lists live for a new film.
+        _ensure_shot_blocking(
+            project.get("shots") or [], values, stored_labels,
+            _blocking_llm_settings(kwargs),
+            story_beats=values.get("story_beats"),
+        )
         # Supplied batches become project assets before anything is generated,
         # so the missing-asset checks already see them and those entries are
         # never rendered.
@@ -1795,6 +1961,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     model=model, upscale_model=upscale_model, clip=clip, vae=video_vae,
                     audio_vae=audio_vae, settings=render_settings,
                     force_full=action == "regenerate",
+                    controlnet_patch=controlnet_patch,
                 )
             finally:
                 project["assets"] = assets
@@ -1848,6 +2015,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 node_id=node_id, project=project, values=values, assets=assets,
                 model=model, upscale_model=upscale_model,
                 clip=clip, vae=video_vae, audio_vae=audio_vae, settings=render_settings,
+                controlnet_patch=controlnet_patch,
             )
         else:
             print("[FilmAuteurStudio] shot render skipped: connect model, clip, video_vae and audio_vae")
@@ -2781,7 +2949,7 @@ def _input_audio_path(name):
 
 
 def _source_file_path(project_path, value):
-    """Resolve a Script Override or Audio Drive file inside the project.
+    """Resolve a Script Mode or Audio Drive file inside the project.
 
     The folder button stores an absolute path, but a project moved as a folder
     keeps ``sources/<name>`` readable when the recorded path is relative. A
@@ -2803,10 +2971,10 @@ def _source_file_path(project_path, value):
 
 
 def _read_text_source(path):
-    """Read a text screenplay copied beside Script Override."""
+    """Read a text screenplay copied beside Script Mode."""
     path = str(path or "").strip()
     if not path or not os.path.isfile(path):
-        raise ValueError("the script override text file is missing: %s" % path)
+        raise ValueError("the Script Mode text file is missing: %s" % path)
     extension = os.path.splitext(path)[1].lower()
     if extension and extension not in TEXT_SOURCE_EXTENSIONS:
         raise ValueError(
@@ -2816,7 +2984,7 @@ def _read_text_source(path):
         with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
             return handle.read()
     except OSError as error:
-        raise ValueError("cannot read the script override text file: %s" % error) from error
+        raise ValueError("cannot read the Script Mode text file: %s" % error) from error
 
 
 def _save_source_upload(project_path, kind, raw, filename, slot="script"):
@@ -2898,7 +3066,7 @@ def _resolve_drive_audio(mode, *, legacy=False, script_mode="", script_audio_pat
                          override_audio=None, drive_file="", project_path=""):
     """The AUDIO dict the Audio Drive dropdown asks for, or None.
 
-    Same as script uses the audio the Script Override would transcribe: the
+    Same as script uses the audio the Script Mode would transcribe: the
     connected socket first, then the file chosen beside the dropdown. It never
     turns a text or off script into audio; none loaded means no drive.
     """
@@ -7493,11 +7661,16 @@ def _edited_shot_line(shot, local_number):
     # would be named twice.
     has_camera = bool(split_shot_camera(description)[0])
     camera = "" if has_camera else str(shot.get("camera") or "")
+    # Keep the scene heading the shot already plays in. A description that
+    # opens with its own heading is left as written, exactly as the shot-list
+    # formatter would leave it.
+    heading = "" if split_scene_heading(description)[0] else str(shot.get("heading") or "").strip()
     line = _shot_prompt_line(
         local_number,
         camera,
         description,
         _continuity_clause(shot),
+        heading=heading,
     )
     # The formatter lowercases a sentence's first letter for H3's phrasing;
     # this text is the user's own, so put its own capital back.
@@ -7662,7 +7835,7 @@ def _storyboard_panel_prompt(text, anchors, pictures=(), cast=(),
                            locations=(), plate=False, camera="",
                            previous=True, start_state="",
                            previous_end_state="", inherited=False,
-                           time_of_day="", jump=False):
+                           time_of_day="", jump=False, blocking=False):
     """One panel's prompt: a single frame, its own shot, cast and pictures.
 
     A storyboard is never described as a cell of a grid: it is one full-frame
@@ -7731,6 +7904,16 @@ def _storyboard_panel_prompt(text, anchors, pictures=(), cast=(),
         lines.extend([""] + state_lines)
     if camera_lock:
         lines.extend(["", camera_lock])
+    if blocking:
+        lines.extend([
+            "",
+            "BLOCKING REFERENCE:",
+            "- The last attached picture is %s: it fixes where every body, "
+            "prop and the camera stand in this shot's first frame." % _BLOCKING_PICTURE_NAME,
+            "- Keep its staging, its screen direction and its framing. Draw "
+            "the real set, wardrobe and light in place of its placeholder "
+            "shapes and flat colours, and never copy its primitive geometry.",
+        ])
     return "\n".join(lines)
 
 
@@ -7811,7 +7994,7 @@ def _storyboard_sheet_seed(sheet_hash):
 
 
 def _storyboard_panel_digest(sheet_hash, shot_id, cell, settings, aspect_ratio,
-                             project_path, plate_hash=""):
+                             project_path, plate_hash="", blocking_hash=""):
     """One storyboard's key: its batch, its shot, its plate and its polish."""
     return _hash_text("|".join((
         "storyboard-v%d" % STORYBOARD_SHEET_KEY_VERSION,
@@ -7820,6 +8003,7 @@ def _storyboard_panel_digest(sheet_hash, shot_id, cell, settings, aspect_ratio,
         "storyboard=%02d" % (int(cell) + 1),
         _storyboard_polish_signature(settings, aspect_ratio),
         "plate=%s" % (plate_hash or ""),
+        "blocking=%s" % (blocking_hash or ""),
         _hash_text(project_path),
     )))
 
@@ -8083,7 +8267,8 @@ def _storyboard_panel_refs(cache, pictures, plate=None):
 
 def _render_storyboard(*, prompt, text, label, seed, pictures, plate, cache,
                        values, image_model, clip, image_vae, audio_vae, steps,
-                       sampler_name, scheduler, settings, use_h3_image):
+                       sampler_name, scheduler, settings, use_h3_image,
+                       blocking=None):
     """One storyboard: its own full frame, guarded against a cast it lacks.
 
     The frame is generated at 10752x4608 with its place plate and the pictures
@@ -8093,6 +8278,13 @@ def _render_storyboard(*, prompt, text, label, seed, pictures, plate, cache,
     never stop a film from being storyboarded.
     """
     refs = _storyboard_panel_refs(cache, pictures, plate)
+    if blocking is not None:
+        # The blocking frame is appended last, exactly where its picture sits
+        # in the panel's prompt, so every earlier <Picture n> keeps its slot.
+        import torch
+        refs = blocking if refs is None else torch.cat(
+            _unify_reference_batch([refs, blocking]), dim=0,
+        )
     checked = bool(_storyboard_character_names(values or {}))
     tile = None
     attempt_prompt = prompt
@@ -8771,6 +8963,16 @@ _RENDER_SETTING_KEYS = (
     "upscale_mode", "latent_upscale_model", "pixel_upscale_model",
     "upscaling_mode", "enable_dlss5", "enable_face_detailer",
     "enable_colorfx", "segment_crf", "audio_drive",
+    # ControlNet tab: changing any of these changes the Blocking control pass
+    # or its apply window, so the shot has to be rebuilt. The Models tab's
+    # controlnet_file belongs here too: another patch conditions the same pass
+    # differently, so the clip it produced is not the clip this patch makes.
+    "pose_translation_scale", "track_targets", "track_points_per_actor",
+    "include_background_lock_tracks", "include_frame0_composition_guides",
+    "include_canny_edges", "mask_target", "mask_grow_px", "depth_near",
+    "depth_far",
+    "canny_low_threshold", "canny_high_threshold", "strength",
+    "start_percent", "end_percent", "controlnet_file",
 ) + _POLISH_SETTING_KEYS + _COLOR_SETTING_KEYS
 
 
@@ -8791,7 +8993,8 @@ def _render_signature(settings, fps, aspect_ratio, megapixels, seed, duration):
 
 def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_hash,
                         key_hash, audio_signature, settings, fps, aspect_ratio,
-                        megapixels, seed, project_path, duration_override=None):
+                        megapixels, seed, project_path, duration_override=None,
+                        blocking_hash=""):
     """What the base H3 pass was made from.
 
     The base pass's own length is used, not the edited timeline length, so
@@ -8812,10 +9015,10 @@ def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_has
             )
         except (TypeError, ValueError):
             base_duration = 0.0
-    return _hash_text("%s|%s|%s|%s|%s|%s|%s|%s" % (
+    return _hash_text("%s|%s|%s|%s|%s|%s|%s|%s|%s" % (
         shot_prompt, shot_beats, ref_hash, location_hash, key_hash, audio_signature,
         _render_signature(settings, fps, aspect_ratio, megapixels, seed, base_duration),
-        _hash_text(project_path),
+        _hash_text(project_path), blocking_hash or "",
     ))
 
 
@@ -11000,7 +11203,7 @@ def _load_segment_tail_audio(asset, seconds, end_seconds=None):
 
 def _render_single_shot(*, node_id, project, values, assets, shot_id, model,
                         upscale_model=None, clip, vae, audio_vae, settings,
-                        force_full=False):
+                        force_full=False, controlnet_patch=None):
     """Render one shot on its own, either extending it or replacing it.
 
     ``force_full`` is the Timeline's Regenerate button: it rebuilds the whole
@@ -11035,6 +11238,7 @@ def _render_single_shot(*, node_id, project, values, assets, shot_id, model,
         node_id=node_id, project=project, values=values, assets=assets,
         model=model, upscale_model=upscale_model, clip=clip, vae=vae,
         audio_vae=audio_vae, settings=settings, only_shot=shot_id,
+        controlnet_patch=controlnet_patch,
     )
 
 
@@ -11042,7 +11246,7 @@ def _apply_shot_extension(
         *, node_id, project, shot, shots, position, shot_prompt, settings, fps,
         model, upscale_model, clip, vae, audio_vae, refs, ref_videos, ref_audios,
         head, tail, seed, full_digest, project_path, base_w, base_h,
-        context_frames, reference_face=None, face_mask=None):
+        context_frames, controlnet_patch=None, reference_face=None, face_mask=None):
     """Generate the seconds a clip's edge gained and splice them onto its media.
 
     The clip's own visible edge is pinned as the first frame of a tail pass (or
@@ -11149,8 +11353,25 @@ def _apply_shot_extension(
         )
         _guard_shot_memory({**shot, "duration": seconds}, settings)
         last_prompt = _extension_instruction(shot_prompt, direction, seconds)
+        # This pass conditions on its own shorter length, so its control video
+        # is built on that same H3 frame count instead of the whole shot's.
+        pass_model = model
+        if controlnet_patch is not None:
+            control_video = _shot_control_frames(
+                shot, settings, base_w, base_h,
+                seconds=seconds + _EXTENSION_OVERLAP_SECONDS,
+            )
+            if control_video is not None:
+                pass_model = _apply_shot_controlnet(
+                    model, controlnet_patch, vae, control_video, settings,
+                )
+                print(
+                    "[FilmAuteurStudio] shot %s %s extension: %d-frame "
+                    "blocking control video"
+                    % (shot.get("id"), direction, int(control_video.shape[0]))
+                )
         shot_result = _run_shot_pass(
-            model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+            model=pass_model, clip=clip, vae=vae, audio_vae=audio_vae,
             prompt=last_prompt,
             mode=mode, refs=refs, ref_videos=ref_videos,
             ref_audios=ref_audios, keyframe=keyframe,
@@ -11888,7 +12109,7 @@ def _encode_tail_audio(audio_vae, audio):
 
 def _render_shots(*, node_id, project, values, assets, model, upscale_model=None,
                   clip, vae, audio_vae, settings, only_shot=None,
-                  preview=False, ignore_stop=False):
+                  preview=False, ignore_stop=False, controlnet_patch=None):
     """Render every dirty shot with the polished references and storyboard keyframes.
 
     When ``only_shot`` is set, other clips are left untouched (and rendered ones
@@ -11943,6 +12164,13 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     shots = project.get("shots") or []
     if not shots:
         return "[]"
+    # Every shot gets a blocking scene before it is rendered or storyboarded,
+    # so the ControlNet always has a pass to control and the storyboard always
+    # has a reference frame. A scene that already exists is left alone.
+    _ensure_shot_blocking(
+        shots, assets, _project_subject_labels(project),
+        story_beats=project.get("story_beats"),
+    )
     # The shot list strips dialogue into the beats, so a rendered shot prompt
     # cannot show that a later repeat was written on purpose. Read the locked
     # screenplay instead and let the speech guard know which lines it repeats.
@@ -12130,6 +12358,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             audio_signature=audio_signature, settings=settings, fps=fps,
             aspect_ratio=aspect_ratio, megapixels=megapixels, seed=shot_seed,
             project_path=project_path, duration_override=shot_seconds,
+            blocking_hash=_shot_blocking_hash(shot),
         )
         digest = full_digest
         edge_plan = _shot_edge_plan(shot)
@@ -12164,6 +12393,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 megapixels=megapixels, seed=shot_seed,
                 project_path=project_path,
                 duration_override=edge_plan["media"],
+                blocking_hash=_shot_blocking_hash(shot),
             )
             if shot.get("hash") != base_digest:
                 extension_ready = False
@@ -12319,6 +12549,29 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         else:
             mode = "text"
         print("[FilmAuteurStudio] shot %s: mode=%s" % (shot.get("id"), mode))
+        # The Blocking previz's depth pass is this shot's ControlNet control
+        # video. It is built only when a patch is chosen, and every shot gets
+        # its own pass, so editing one shot's blocking never moves another's.
+        shot_model = model
+        if controlnet_patch is not None and not extension_ready:
+            # The whole-shot pass uses shot_seconds, so the control video does
+            # too. An extension pass gets its own shorter control video below.
+            control_video = _shot_control_frames(
+                shot, settings, base_w, base_h, seconds=shot_seconds,
+            )
+            if control_video is not None:
+                shot_model = _apply_shot_controlnet(
+                    model, controlnet_patch, vae, control_video, settings,
+                )
+                print(
+                    "[FilmAuteurStudio] shot %s: %d-frame blocking control video"
+                    % (shot.get("id"), int(control_video.shape[0]))
+                )
+            else:
+                print(
+                    "[FilmAuteurStudio] shot %s: no blocking scene; rendering without ControlNet"
+                    % (shot.get("id"))
+                )
         if extension_ready:
             print(
                 "[FilmAuteurStudio] shot %s: extending %s from the clip's own "
@@ -12344,6 +12597,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                     full_digest=full_digest, project_path=project_path,
                     base_w=base_w, base_h=base_h,
                     context_frames=context_frames,
+                    controlnet_patch=controlnet_patch,
                     reference_face=values.get("reference_face"),
                     face_mask=values.get("face_mask"),
                 )
@@ -12387,7 +12641,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         try:
             _guard_shot_memory(shot, settings)
             shot_result = _run_shot_pass(
-                model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+                model=shot_model, clip=clip, vae=vae, audio_vae=audio_vae,
                 prompt=shot_prompt, mode=mode, refs=refs, ref_videos=ref_videos,
                 ref_audios=ref_audios, keyframe=keyframe, seed=shot_seed,
                 steps=int(settings.get("steps", 20) or 20),
@@ -15003,6 +15257,12 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
     location_ref_alpha = _safe_reference_alpha(settings.get("ref_alpha"))
     still_reference_weight = _h3_image_reference_weight(settings)
 
+    # A run that is only about to draw storyboards still needs every shot's
+    # blocking scene: frame 0 is attached to the storyboard it belongs to.
+    _ensure_shot_blocking(
+        project.get("shots") or [], assets, _project_subject_labels(project),
+        story_beats=project.get("story_beats"),
+    )
     asset_keys = ("character_list", "prop_list", "location_list", "storyboards")
     old_lists = {
         key: list(assets.get(key) or [])
@@ -15676,8 +15936,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                         scene_breaks=storyboard_breaks,
                     )
                     reference_cache = _StoryboardReferenceCache(
-                        picture
-                        for pictures in sheet["pictures"]
+                        picture for pictures in sheet["pictures"]
                         for picture in pictures
                     )
                     print(
@@ -15707,6 +15966,9 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                     previous_ref = None
                     continue
                 plan = sheet["panels"][cell]
+                # The scene's signature is part of this panel's key, so only
+                # the shot whose blocking moved renders again.
+                blocking_hash = _shot_blocking_hash(shot)
                 place_key = _storyboard_place_key(plan["places"])
                 # The plate is the previous scene's light. Keep it through a
                 # jump that stays in the same locked hour; drop it only when
@@ -15737,7 +15999,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                     continue
                 digest = _storyboard_panel_digest(
                     sheet["hash"], shot["id"], cell, settings, aspect_ratio,
-                    project_path, plate_hash,
+                    project_path, plate_hash, blocking_hash,
                 )
                 if _reuse_cached_asset(
                     regenerate=False, is_target=is_target,
@@ -15786,17 +16048,36 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                             "%s cannot be read: %s" % (shot["id"], error)
                         )
                         plate_image = None
+                # Frame 0 of this shot's blocking joins its pictures last, so
+                # every picture before it keeps the slot it already had. Only
+                # a panel that is actually drawn builds it: a reused storyboard
+                # never renders a previz frame it will not attach.
+                blocking_picture = (
+                    _shot_previz_picture(
+                        shot, aspect_ratio, project_path, node_id,
+                        created_files=created_files,
+                    )
+                    if blocking_hash else None
+                )
+                if blocking_picture is not None:
+                    plan["pictures"] = list(plan["pictures"]) + [
+                        blocking_picture["asset"],
+                    ]
                 prompt = plan["prompt"]
-                if plate_image is not None:
+                if plate_image is not None or blocking_picture is not None:
                     # A plate exists only for a place this run has already
-                    # storyboarded, so this frame does have a predecessor.
+                    # storyboarded, so this frame does have a predecessor. A
+                    # blocking picture changes the slot list either way, so
+                    # the panel's prompt is rebuilt with it in place.
                     prompt = _storyboard_panel_prompt(
                         plan["text"], sheet["anchors"], plan["pictures"],
-                        plan["cast"], plan["places"], plate=True,
+                        plan["cast"], plan["places"],
+                        plate=plate_image is not None,
                         camera=_storyboard_panel_camera(cell),
                         previous=True,
                         start_state=plan.get("start_state", ""),
                         previous_end_state=plan.get("previous_end_state", ""),
+                        blocking=blocking_picture is not None,
                     )
                 tile = frame = polished = None
                 try:
@@ -15809,6 +16090,10 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                         steps=steps, sampler_name=sampler_name,
                         scheduler=scheduler, settings=settings,
                         use_h3_image=use_h3_image,
+                        blocking=(
+                            blocking_picture["tensor"]
+                            if blocking_picture is not None else None
+                        ),
                     )
                     plate_image = None
                     frame = _storyboard_final_frame(tile)
@@ -18617,6 +18902,57 @@ def _register_routes():
                 payload, headers={"Cache-Control": "no-store"},
             )
 
+    if "/film_auteur_studio/blocking_initial" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/blocking_initial")
+        async def blocking_initial(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response(
+                    {"error": "blocking request must be JSON"}, status=400,
+                )
+            shot = body.get("shot") if isinstance(body, dict) else None
+            if not isinstance(shot, dict):
+                return web.json_response(
+                    {"error": "shot is required"}, status=400,
+                )
+            assets, stored = _blocking_route_context(body)
+            try:
+                payload = _blocking_initial_payload(shot, assets, stored)
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            except RuntimeError as error:
+                return web.json_response({"error": str(error)}, status=500)
+            return web.json_response(
+                payload, headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/blocking_migrate" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/blocking_migrate")
+        async def blocking_migrate(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response(
+                    {"error": "blocking request must be JSON"}, status=400,
+                )
+            shot = body.get("shot") if isinstance(body, dict) else None
+            blocking = body.get("blocking") if isinstance(body, dict) else None
+            if not isinstance(shot, dict) or not isinstance(blocking, dict):
+                return web.json_response(
+                    {"error": "shot and blocking are required"}, status=400,
+                )
+            assets, stored = _blocking_route_context(body)
+            try:
+                payload = _blocking_migrate_payload(shot, blocking, assets, stored)
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            except Exception as error:
+                return web.json_response({"error": str(error)}, status=500)
+            return web.json_response(
+                payload, headers={"Cache-Control": "no-store"},
+            )
+
     if "/film_auteur_studio/file" not in existing:
         @PromptServer.instance.routes.get("/film_auteur_studio/file")
         async def serve_project_file(request: web.Request) -> web.StreamResponse:
@@ -18716,12 +19052,1194 @@ def _apply_lora_stack(model, rows):
     return model
 
 
+#: The name a storyboard's blocking reference picture is attached under.
+_BLOCKING_PICTURE_NAME = "this shot's Blocking previz frame"
+
+
+def _model_patch_names():
+    """The Fun ControlNet patches in ComfyUI/models/model_patches."""
+    try:
+        import folder_paths
+        return sorted(str(name) for name in folder_paths.get_filename_list("model_patches"))
+    except Exception:
+        return []
+
+
+def _load_model_patch(name):
+    """Load one model_patches file through ComfyUI's own Model Patch loader."""
+    text = str(name or "").strip()
+    if not text or text.lower() == "none":
+        return None
+    loader_class = None
+    try:
+        from nodes import ModelPatchLoader as loader_class
+    except Exception:
+        try:
+            from comfy_extras.nodes_model_patch import ModelPatchLoader as loader_class
+        except Exception as error:
+            raise RuntimeError(
+                "[FilmAuteurStudio] this ComfyUI has no Model Patch loader, so "
+                "%s cannot be loaded: %s" % (text, error)
+            )
+    loader = loader_class()
+    for method in ("load_model_patch", "load", "execute"):
+        function = getattr(loader, method, None)
+        if callable(function):
+            result = function(text)
+            if isinstance(result, (tuple, list)):
+                return result[0]
+            return getattr(result, "args", [result])[0]
+    raise RuntimeError(
+        "[FilmAuteurStudio] the Model Patch loader has no load method for %s" % text
+    )
+
+
+def _apply_shot_controlnet(model, model_patch, vae, control_video, settings=None):
+    """Patch one shot's model with the Fun ControlNet and its depth pass.
+
+    The core node returns the model untouched when strength is 0 or no control
+    video is attached, so an empty pass is safe to hand it; the studio skips
+    the call entirely in that case anyway. Strength and the two schedule
+    percentages come from the ControlNet tab.
+    """
+    if model_patch is None or control_video is None:
+        return model
+    values = _controlnet_settings(settings)
+    if values["strength"] <= 0.0:
+        return model
+    node_class = None
+    try:
+        from comfy_extras.nodes_minimax_h3 import MiniMaxH3FunControlNetApply as node_class
+    except Exception:
+        try:
+            import nodes as comfy_nodes
+            node_class = comfy_nodes.NODE_CLASS_MAPPINGS.get("MiniMaxH3FunControlNetApply")
+        except Exception:
+            node_class = None
+    if node_class is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] the installed ComfyUI has no Apply MiniMax H3 "
+            "Fun ControlNet node; update ComfyUI or set ControlNet to none"
+        )
+    result = node_class.execute(
+        model=model, model_patch=model_patch, vae=vae,
+        strength=values["strength"],
+        start_percent=values["start_percent"],
+        end_percent=values["end_percent"],
+        control_video=control_video,
+    )
+    arguments = getattr(result, "args", None)
+    if arguments:
+        return arguments[0]
+    return result[0] if isinstance(result, (tuple, list)) else result
+
+
+_BLOCKING_SUBJECT_LABEL_RE = re.compile(r"<Subject\s+(\d+)>", re.IGNORECASE)
+_BLOCKING_CHARACTER_NOTE = "four-panel sheet layout"
+
+
+def _normalise_subject_labels(stored):
+    """A stored <Subject N> map as {number: {name, kind}}, or ``{}``."""
+    if not isinstance(stored, dict):
+        return {}
+    labels = {}
+    for number, info in stored.items():
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        name = " ".join(str(info.get("name") or "").split())
+        kind = str(info.get("kind") or "").strip().lower()
+        if not name or kind not in ("character", "location", "prop", "palette"):
+            continue
+        labels[number] = {"name": name, "kind": kind}
+    return labels
+
+
+def _project_subject_labels(project):
+    """The writer's <Subject N> to asset map stored with this project.
+
+    Newer projects keep the map on their write record. A project saved before
+    that still carries the writer's shot list, whose definitions are the same
+    map, so it is read from there.
+    """
+    write = project.get("write") if isinstance(project, dict) else None
+    if not isinstance(write, dict):
+        return {}
+    labels = _normalise_subject_labels(write.get("subject_labels"))
+    if labels:
+        return labels
+    text = str(write.get("shot_list") or "")
+    return _shot_subject_labels({"prompt": text}) if text.strip() else {}
+
+
+def _shot_subject_labels(shot, stored=None):
+    """The shot's <Subject N> labels, as the name and kind each one stands for.
+
+    The writer's ``subject_definitions`` block travels on the shot's own
+    prompt. A location line names an environment and cites a <Video N>, a
+    character line carries the character-sheet note, a palette line says
+    "color palette", and any other <Picture N> subject is a prop. Labels the
+    shot's own prompt leaves out are filled from ``stored``, the project's
+    copy of the writer's map, so a label still resolves by its number.
+    """
+    if not isinstance(shot, dict):
+        return {}
+    labels = {}
+    for text in (shot.get("subject_definitions"), shot.get("prompt")):
+        for line in str(text or "").splitlines():
+            match = _PROMPT_SUBJECT_DEFINITION_RE.search(line)
+            if match is None:
+                continue
+            subject = _BLOCKING_SUBJECT_LABEL_RE.search(match.group(0))
+            if subject is None:
+                continue
+            name = match.group("name").strip()
+            name = re.sub(r"^the\s+", "", name, flags=re.IGNORECASE)
+            name = re.sub(r"\s+environment$", "", name, flags=re.IGNORECASE)
+            name = name.strip()
+            if not name:
+                continue
+            folded = name.casefold()
+            line_text = line.casefold()
+            if "color palette" in folded:
+                kind = "palette"
+            elif match.group("kind").casefold() == "video" or "environment" in line_text:
+                kind = "location"
+            elif _BLOCKING_CHARACTER_NOTE in line_text:
+                kind = "character"
+            else:
+                kind = "prop"
+            labels[int(subject.group(1))] = {"name": name, "kind": kind}
+    for number, info in _normalise_subject_labels(stored).items():
+        labels.setdefault(number, info)
+    return labels
+
+
+def _shot_blocking_prompt(shot, stored=None):
+    """The shot text a heuristic blocking scene is built from.
+
+    <Subject N> citations are resolved first, because the offline builder
+    reads words, not references: a character or prop becomes its asset name,
+    and a location or palette label is dropped from the staging text. The
+    location's name still reaches the builder as an environment hint; see
+    ``_generated_blocking_scene``.
+    """
+    text = ". ".join(
+        part for part in (
+            " ".join(str(shot.get(key) or "").split())
+            for key in ("heading", "description", "action", "start_state",
+                        "end_state", "camera")
+        ) if part
+    )
+    labels = _shot_subject_labels(shot, stored)
+    if labels:
+        def replace(match):
+            info = labels.get(int(match.group(1)))
+            if info is None:
+                return match.group(0)
+            if info["kind"] in ("location", "palette"):
+                return ""
+            return info["name"]
+        text = _BLOCKING_SUBJECT_LABEL_RE.sub(replace, text)
+    return " ".join(text.split())
+
+
+_QUOTED_SPEECH_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
+
+
+def _without_quoted_speech(text):
+    """Text with quoted speech blanked: a spoken name is not an on-screen use."""
+    return _QUOTED_SPEECH_RE.sub(
+        lambda match: " " * len(match.group(0)), str(text or ""),
+    )
+
+
+def _names_in_text(names, text):
+    """True when one of ``names`` appears in ``text`` as a whole name."""
+    haystack = " ".join(str(text or "").split()).casefold()
+    if not haystack:
+        return False
+    for name in names:
+        pattern = r"(?<!\w)%s(?!\w)" % re.escape(str(name).casefold())
+        if re.search(pattern, haystack):
+            return True
+    return False
+
+
+def _blocking_asset_cast(assets, text=""):
+    """The project's own cast and places, for a shot with no definitions.
+
+    A shot whose prompt carries no ``subject_definitions`` cannot resolve a
+    label number, but its prose can still name a character, a prop or a
+    location. The asset lists are the same source the writer's definitions
+    came from, so the builder knows which names are people and which are not.
+    A character, prop or location joins the cast only when this shot names
+    it: another entry in the project must not shape this shot, and a caps prop
+    name in front of a known verb must not be staged as a person.
+    """
+    if not isinstance(assets, dict):
+        return []
+    cast = []
+    for key, kind in (
+        ("character_list", "character"),
+        ("prop_list", "prop"),
+        ("location_list", "location"),
+    ):
+        for entry in assets.get(key) or []:
+            if not isinstance(entry, dict):
+                continue
+            name = " ".join(str(entry.get("name") or "").split())
+            aliases = [
+                " ".join(str(alias).split())
+                for alias in entry.get("aliases") or []
+                if " ".join(str(alias).split())
+            ]
+            if not _names_in_text(
+                    [name] + aliases, _without_quoted_speech(text),
+            ):
+                continue
+            if name:
+                cast.append({"name": name, "kind": kind})
+            for alias in aliases:
+                if alias.casefold() != name.casefold():
+                    cast.append({"name": alias, "kind": kind})
+    return cast
+
+
+def _blocking_cast(shot, assets=None, stored=None):
+    """Characters, places and props the Blocking builder must know by name.
+
+    Definitions win for the labels they cover, the project's stored label map
+    fills the missing numbers, and the project's own cast and place lists fill
+    the names both leave out. A shot with only some of its labels defined
+    still gets the rest of its cast, instead of losing the fallback for the
+    whole shot.
+    """
+    if not isinstance(shot, dict):
+        return []
+    labels = _shot_subject_labels(shot, stored)
+    cast = [
+        {"name": info["name"], "kind": info["kind"]}
+        for info in labels.values()
+        if info["kind"] in ("character", "location", "prop")
+    ]
+    known = {entry["name"].casefold() for entry in cast}
+    for entry in _blocking_asset_cast(assets, _shot_blocking_prompt(shot, stored)):
+        if entry["name"].casefold() in known:
+            continue
+        known.add(entry["name"].casefold())
+        cast.append(entry)
+    return cast
+
+
+def _blocking_llm_settings(state):
+    """The opt-in parse for a new shot's Blocking setup, or ``{}``.
+
+    The parse runs the Models tab's ``text_clip`` model, the same one the
+    Write tab uses: a ``Local:`` encoder runs in process, and an ``Ollama:``
+    model runs on the local Ollama server. There is no separate endpoint or key.
+    """
+    state = state if isinstance(state, dict) else {}
+    if str(state.get("blocking_llm") or "off").strip().lower() not in (
+            "on", "true", "1"):
+        return {}
+    text_model = str(state.get("text_clip") or "").strip()
+    if not text_model or text_model.lower() == "none":
+        return {}
+    if text_model.lower().startswith("ollama:"):
+        model = text_model.split(":", 1)[1].strip()
+        if not model or model.lower() in ("none", "none / ollama offline"):
+            return {}
+        return {"mode": "ollama", "model": model, "url": _ollama_url()}
+    return {"mode": "clip", "model": text_model}
+
+
+def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.0,
+                                    beats="", previous=None, heading="",
+                                    previous_heading="", layout=None):
+    """Ask the Models tab's own text model for one Blocking scene.
+
+    A ``Local:`` encoder runs through the writer's in-process CLIP path; an
+    ``Ollama:`` pick runs through the writer's Ollama path. Both are the same
+    code the Write tab uses, so there is no second model setting and no cloud
+    key. Any reply the normalizer rejects raises, and the caller falls back to
+    the offline builder. ``beats`` is the shot's own timed beat line; the same
+    timing pass the offline builder uses places the reply's actors on it.
+    ``previous`` is the previous shot's end state, read by the same continuity
+    pass as the offline builder.
+    """
+    from .nodes_writing import ScreenplayFormatterNode
+    from .nodes_previz import (
+        _apply_beat_timing, _apply_end_state_continuity,
+        _apply_screen_continuity, _same_location, _separate_marks,
+        blocking_llm_prompt, scene_from_llm,
+    )
+
+    writer = ScreenplayFormatterNode()
+    prompt = blocking_llm_prompt(
+        text, cast=cast, camera=camera, duration=duration, beats=beats,
+    )
+    mode = str(settings.get("mode") or "").strip().lower()
+    if mode == "ollama":
+        reply = writer._call_ollama_api(
+            prompt, str(settings.get("model") or ""),
+            str(settings.get("url") or _ollama_url()),
+        )
+    else:
+        clip = writer._resolve_local_llm(str(settings.get("model") or ""))
+        if clip is None:
+            raise RuntimeError("no Local: text model is available")
+        reply = writer._call_clip_api(prompt, clip)
+    scene = scene_from_llm(reply, cast=cast)
+    objects = scene.get("objects") or []
+    _apply_beat_timing(objects, beats, duration)
+    if _same_location(heading, previous_heading):
+        # The text-model scene gets the same end-state read as the offline
+        # builder: a silent line keeps a seated or walking body.
+        actors = [
+            obj for obj in objects
+            if isinstance(obj, dict)
+            and str(obj.get("kind") or "") in ("character", "quadruped")
+        ]
+        actor_ids = {id(obj) for obj in actors}
+        placed = [obj for obj in objects if id(obj) not in actor_ids]
+        before = len(placed)
+        _apply_end_state_continuity(
+            actors, placed, text, previous, cast=cast,
+        )
+        if len(placed) > before:
+            # The carry added a seat. Append it without reordering the
+            # reply's own objects, so its chosen subject stays first.
+            objects.extend(placed[before:])
+        _apply_screen_continuity(objects, text, previous)
+    # A model can put a couch, a table and a body on one mark. Push the set
+    # apart with the same pass the offline builder uses; a stack the shot's
+    # own words name is kept.
+    _separate_marks(objects, text=text)
+    scene["objects"] = objects
+    return scene
+
+
+def _shot_beat_line(shot, story_beats=None, shot_count=None):
+    """The shot's own timed beat line, from the project sheet or its record.
+
+    A fresh plan reads the project's story-beat sheet: ``beats_for_shot``
+    picks this shot's block and ``trim_beats_to_duration`` keeps the beats
+    that fit its length. A shot rebuilt on its own (Reset, migrate) carries
+    the line its blocking record stored, because those routes send the shot
+    without the project sheet.
+    """
+    if not isinstance(shot, dict):
+        return ""
+    sheet = str(story_beats or "").strip()
+    if sheet and shot_count:
+        line = beats_for_shot(sheet, shot.get("index"), shot_count)
+        if line:
+            return trim_beats_to_duration(line, shot.get("duration") or 0)
+    direct = str(shot.get("beats") or "").strip()
+    if direct:
+        return direct
+    blocking = shot.get("blocking")
+    if isinstance(blocking, dict):
+        return str(blocking.get("beats") or "").strip()
+    return ""
+
+
+def _generated_blocking_scene(shot, assets=None, stored=None, llm=None):
+    """The setup the shot list generates for one shot.
+
+    The shot's own camera phrase and its first/last-frame arrangement are
+    passed separately from the prose: the builder frames from the camera
+    field and turns a frame-left to frame-right state into an actor path,
+    instead of reading camera words out of the action line. Without subject
+    definitions, the project's asset lists name the cast the prose uses.
+
+    ``llm`` is the opt-in parser settings. When it is on, the model builds the
+    scene and the builder's normalizer clamps it; any error falls back to the
+    offline builder, so a missing server never leaves a shot without a setup.
+    """
+    try:
+        from .nodes_previz import scene_from_prompt
+    except Exception as error:
+        raise RuntimeError("blocking previz is unavailable: %s" % error)
+    # Props travel too: a caps prop name followed by an action verb ("CHAIR
+    # falls to the floor") must not be staged as a person, while the prop
+    # lexicon can still place the object itself.
+    cast = _blocking_cast(shot, assets, stored)
+    text = _shot_blocking_prompt(shot, stored)
+    # A rebuild route sends the project's sheet with the shot, so a setup that
+    # predates beat timing still reads its own block without waiting for a run.
+    beats = _shot_beat_line(shot, shot.get("story_beats"), shot.get("shot_count"))
+    duration = float(shot.get("duration") or 6.0)
+    settings = llm if isinstance(llm, dict) else {}
+    mode = str(settings.get("mode") or "off").strip().lower()
+    if mode in ("clip", "ollama"):
+        try:
+            return _blocking_scene_from_text_model(
+                text, cast, settings,
+                camera=str(shot.get("camera") or ""),
+                duration=duration, beats=beats,
+                previous=shot.get("previous"),
+                heading=str(shot.get("heading") or ""),
+                previous_heading=str(shot.get("previous_heading") or ""),
+                layout=shot.get("scene_layout"),
+            )
+        except Exception as error:
+            print(
+                "[FilmAuteurStudio] blocking parse failed (%s); "
+                "using the offline builder." % error
+            )
+    return scene_from_prompt(
+        text,
+        duration=duration,
+        camera=str(shot.get("camera") or ""),
+        start_state=str(shot.get("start_state") or ""),
+        end_state=str(shot.get("end_state") or ""),
+        cast=cast,
+        beats=beats,
+        previous=shot.get("previous"),
+        heading=str(shot.get("heading") or ""),
+        previous_heading=str(shot.get("previous_heading") or ""),
+        layout=shot.get("scene_layout"),
+    )
+
+
+def _initial_blocking_scene(shot, assets=None, stored=None):
+    """The setup the shot list generates for one shot, for the Reset button.
+
+    Rebuilding from the shot's own text keeps Reset independent of any edits
+    made in the Blocking tab, and it uses the same offline heuristic that
+    planned the original scene.
+    """
+    if not isinstance(shot, dict):
+        raise ValueError("shot is required")
+    return _generated_blocking_scene(shot, assets, stored)
+
+
+def _blocking_route_context(body):
+    """The project context a Blocking route needs to rebuild one shot.
+
+    Both routes rebuild from a shot the client sent, not from the whole
+    project, so the asset lists and the writer's label map travel in the
+    request. Without them a shot whose prompt has no definitions loses the
+    cast the project already knows.
+    """
+    body = body if isinstance(body, dict) else {}
+    lists = body.get("assets") if isinstance(body.get("assets"), dict) else {}
+    assets = {
+        key: lists.get(key) if isinstance(lists.get(key), list) else []
+        for key in ("character_list", "prop_list", "location_list")
+    }
+    return assets, _normalise_subject_labels(body.get("subject_labels"))
+
+
+def _blocking_initial_payload(shot, assets=None, stored=None):
+    """The Reset route's answer for one shot.
+
+    The route rebuilds the shot's generated setup, so it takes the project's
+    lists and label map too: a shot whose prompt has no definitions keeps the
+    names the writer gave its labels.
+    """
+    scene = _initial_blocking_scene(shot, assets, stored)
+    payload = {
+        "scene": scene,
+        "prompt": _shot_blocking_prompt(shot, stored),
+        "fingerprints": _scene_fingerprints(scene),
+    }
+    beats = _shot_beat_line(shot, shot.get("story_beats"), shot.get("shot_count"))
+    if beats:
+        payload["beats"] = beats
+    return payload
+
+
+def _blocking_migrate_payload(shot, blocking, assets=None, stored=None):
+    """The migrate route's answer: one shot's blocking record after an upgrade.
+
+    The upgrade regenerates a scene from the shot text, so the project's lists
+    and label map are passed with it or the rebuilt scene loses its cast.
+    """
+    if not isinstance(shot, dict) or not isinstance(blocking, dict):
+        raise ValueError("shot and blocking are required")
+    record = dict(shot)
+    record["blocking"] = blocking
+    _ensure_shot_blocking([record], assets, stored)
+    return {"blocking": record.get("blocking") or blocking}
+
+
+def _shift_action_path(path, obj):
+    """A generated action path moved to an existing object's mark and facing."""
+    keys = [dict(key) for key in path if isinstance(key, dict)] \
+        if isinstance(path, list) else []
+    if len(keys) < 2:
+        return None
+    start = keys[0]
+    start_pos = start.get("pos") or [0.0, 0.0, 0.0]
+    pos = obj.get("pos") or [0.0, 0.0, 0.0]
+    dx = float(pos[0]) - float(start_pos[0])
+    dy = float(pos[1]) - float(start_pos[1])
+    dz = float(pos[2]) - float(start_pos[2])
+    dyaw = float(obj.get("yaw") or 0.0) - float(start.get("yaw") or 0.0)
+    dpitch = float(obj.get("pitch") or 0.0) - float(start.get("pitch") or 0.0)
+    for key in keys:
+        point = key.get("pos") or [0.0, 0.0, 0.0]
+        key["pos"] = [
+            float(point[0]) + dx,
+            max(0.0, float(point[1]) + dy),
+            float(point[2]) + dz,
+        ]
+        key["yaw"] = float(key.get("yaw") or 0.0) + dyaw
+        key["pitch"] = float(key.get("pitch") or 0.0) + dpitch
+    return keys
+
+
+def _merge_action_paths(scene, generated):
+    """Add generated action paths to a legacy scene without touching its edits.
+
+    A scene saved before fingerprints existed cannot be proven untouched, so
+    every object, placement, colour and camera key stays. The change is
+    additive: a character that has no path takes the generated one, shifted to
+    its own mark and facing.
+    """
+    try:
+        from .nodes_previz import normalize_scene
+        old = normalize_scene(scene)
+        new = normalize_scene(generated)
+    except Exception:
+        return scene
+    sources = {item["name"]: item for item in new["objects"]}
+    for item in old["objects"]:
+        if item.get("path"):
+            continue
+        source = sources.get(item.get("name"))
+        if (not source or not source.get("path")
+                or source.get("kind") != item.get("kind")):
+            continue
+        path = _shift_action_path(source["path"], item)
+        if path:
+            item["path"] = path
+    return normalize_scene(old)
+
+
+def _blocking_scene_edits(scene, fingerprints=None):
+    """What changed in a scene since it was generated: ``other`` and/or ``camera``.
+
+    ``fingerprints`` is the scene's recorded fingerprint record, or None for a
+    setup saved before a rebuilding build recorded one. Without a baseline the
+    scene is reported as both content- and camera-edited: its caller keeps
+    every byte of it, adding only missing action paths unless the record is
+    already marked hand-edited.
+    """
+    try:
+        from .nodes_previz import scene_fingerprints
+    except Exception:
+        return {"other": True, "camera": True, "recorded": False}
+    recorded = isinstance(fingerprints, dict) and bool(fingerprints.get("generated"))
+    if not recorded:
+        return {"other": True, "camera": True, "recorded": False}
+    try:
+        current = scene_fingerprints(scene)
+    except Exception:
+        return {"other": True, "camera": True, "recorded": True}
+    return {
+        "other": current["generated_content"] != str(fingerprints.get("generated_content") or ""),
+        "camera": current["generated_camera"] != str(fingerprints.get("generated_camera") or ""),
+        "recorded": True,
+    }
+
+
+def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None):
+    """Bring one older generated setup to the current builder without losing edits.
+
+    The one-time upgrade must never replace work made in the Blocking tab:
+
+    * an untouched generated scene is rebuilt in place. A scene from a build
+      that recorded fingerprints must still match them exactly; a scene from
+      before that must match the current builder's own output exactly. A
+      version-4 scene that still matches its baseline is rebuilt too, so the
+      place's shared scene layout reaches a project made before it;
+    * a scene whose only recorded edit is the camera keeps its camera keys and
+      takes the regenerated staging and action paths, which is what version 4
+      adds;
+    * any other edited scene is kept exactly and marked edited, so the
+      version-4 upgrade cannot rebuild it again;
+    * a legacy scene has no baseline, so it is kept whole and only gains the
+      action paths its characters lack, shifted to their own marks.
+
+    The recorded fingerprints stay the generated baseline even when the scene
+    keeps an edit, so a later upgrade can still tell what changed.
+    """
+    try:
+        from .nodes_previz import scene_fingerprints
+    except Exception:
+        return False
+    try:
+        version = int(blocking.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    scene = blocking.get("scene")
+    if (str(blocking.get("built") or "") == "studio"
+            or not isinstance(scene, dict)):
+        return False
+    if version >= 4:
+        # A scene of this build is rebuilt only when the place already staged
+        # a set. A single-shot place has nothing to align, and rebuilding it
+        # without the project's asset lists would lose its recorded cast.
+        layout = shot.get("scene_layout")
+        aligned = isinstance(layout, dict) and (
+            layout.get("props") or layout.get("actors"))
+        if not aligned or not _blocking_scene_untouched(scene, blocking):
+            # Every edit this build can detect is kept. Only a scene that
+            # still matches the baseline it was generated from is rebuilt.
+            return False
+    before = json.dumps(blocking, sort_keys=True, default=str)
+    generated = _generated_blocking_scene(shot, assets, stored, llm)
+    baseline = scene_fingerprints(generated)
+    generated_text = json.dumps(generated, sort_keys=True, default=str)
+    current_text = json.dumps(scene, sort_keys=True, default=str)
+    # Fingerprints live at the top level of the record (the editor spreads the
+    # server's record there); older records may still carry them nested.
+    fingerprints = blocking.get("fingerprints")
+    if not (isinstance(fingerprints, dict) and fingerprints.get("generated")):
+        fingerprints = blocking
+    edits = _blocking_scene_edits(scene, fingerprints)
+    if edits["recorded"] and not edits["other"] and not edits["camera"]:
+        # The scene still matches the baseline it was generated from, so it is
+        # untouched even if this build's builder has since changed: rebuild.
+        blocking["scene"] = generated
+        blocking.pop("edited", None)
+    elif current_text == generated_text:
+        # A legacy scene that happens to match the current builder exactly.
+        blocking["scene"] = generated
+        blocking.pop("edited", None)
+    elif edits["recorded"] and edits["camera"] and not edits["other"]:
+        staged = json.loads(json.dumps(generated))
+        staged["keyframes"] = scene.get("keyframes") or generated["keyframes"]
+        blocking["scene"] = staged
+        blocking["edited"] = True
+    elif edits["recorded"]:
+        # A hand-edited setup with a baseline: keep it exactly.
+        blocking["edited"] = True
+    elif blocking.get("edited") is True:
+        # A legacy setup the editor already marked as hand-edited: keep it
+        # exactly too. There is no baseline to merge against.
+        pass
+    else:
+        # Legacy setup with no baseline or edit marker: keep every object and
+        # camera key and only add the action paths the old builder never wrote.
+        blocking["scene"] = _merge_action_paths(scene, generated)
+        blocking["edited"] = True
+    blocking["built"] = "heuristic"
+    blocking["prompt"] = _shot_blocking_prompt(shot, stored)
+    blocking["version"] = 4
+    blocking.update(baseline)
+    return json.dumps(blocking, sort_keys=True, default=str) != before
+
+
+def _blocking_scene_untouched(scene, blocking):
+    """Whether a generated scene still matches the baseline it was built from.
+
+    The editor saves the generated fingerprints at the top level of the
+    record; older records may carry them nested. A record with no baseline
+    cannot prove it is untouched, so it is kept.
+    """
+    fingerprints = blocking.get("fingerprints")
+    if not (isinstance(fingerprints, dict) and fingerprints.get("generated")):
+        fingerprints = blocking
+    edits = _blocking_scene_edits(scene, fingerprints)
+    return bool(
+        edits["recorded"] and not edits["other"] and not edits["camera"]
+    )
+
+
+def _shot_calls_for_character(text):
+    """Whether a shot's own text stages any character, lexicon or named.
+
+    Uses the builder's own cast reader, so "A man waits", "MIRA lifts the
+    cup" and a close-up of a named lead all count; an establishing shot of a
+    street or skyline does not.
+    """
+    try:
+        from .nodes_previz import _character_groups
+    except Exception:
+        return True
+    try:
+        return bool(_character_groups(_without_quoted_speech(str(text or ""))))
+    except Exception:
+        return True
+
+
+def _cast_only_ghost(shot, blocking, stored=None, recorded_prompt=False):
+    """A generated scene whose cast was invented for a shot that names nobody.
+
+    Before the builder learned to read negation and continuity notes it could
+    give a shot with no character one or more generic stand-ins, alongside any
+    props it staged. A recorded cast name only proves an actor is real when
+    this shot's own text names it: the whole project cast must not keep an
+    actor in a shot that never cites them. A generated record with characters
+    but no character in the shot's text is that ghost; it is replaced by the
+    shot's own props and camera. A director's own scene is never touched, and
+    a camera-only or prop-only scene has no character to remove.
+    """
+    if str(blocking.get("built") or "") != "heuristic" or blocking.get("edited"):
+        return False
+    scene = blocking.get("scene")
+    objects = scene.get("objects") if isinstance(scene, dict) else None
+    if not isinstance(objects, list):
+        return False
+    characters = [
+        item for item in objects
+        if isinstance(item, dict) and item.get("kind") in ("character", "quadruped")
+    ]
+    if not characters:
+        return False
+    recorded = {
+        str(name).casefold() for name in (blocking.get("cast") or [])
+        if str(name).strip()
+    }
+    # A render or storyboard pass reads the scene without the project label
+    # map. The record's own prompt carries the names the scene was built from,
+    # so use it there; the ensure pass uses the shot's live text and catches a
+    # scene that was built from a cast the shot no longer names.
+    text = ""
+    if recorded_prompt:
+        text = str(blocking.get("prompt") or "").strip()
+    if not text:
+        text = _shot_blocking_prompt(shot, stored)
+    if recorded and any(
+            str(item.get("label") or "").casefold() in recorded
+            and _names_in_text(
+                [str(item.get("label") or "")],
+                _without_quoted_speech(text),
+            )
+            for item in characters):
+        return False
+    return not _shot_calls_for_character(text)
+
+
+def _scene_has_motion(scene):
+    """True when a scene's camera or an actor actually moves over the shot."""
+    def number(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def changed(left, right):
+        try:
+            return any(abs(float(a) - float(b)) > 0.001 for a, b in zip(left, right))
+        except (TypeError, ValueError):
+            return False
+
+    source = scene if isinstance(scene, dict) else {}
+    keyframes = source.get("keyframes")
+    keyframes = [key for key in keyframes if isinstance(key, dict)] \
+        if isinstance(keyframes, list) else []
+    if len(keyframes) >= 2:
+        first = keyframes[0]
+        for other in keyframes[1:]:
+            if (changed(first.get("pos") or [], other.get("pos") or [])
+                    or abs(number(first.get("yaw")) - number(other.get("yaw"))) > 0.001
+                    or abs(number(first.get("pitch")) - number(other.get("pitch"))) > 0.001
+                    or abs(number(first.get("fov")) - number(other.get("fov"))) > 0.001):
+                return True
+    for item in source.get("objects") or []:
+        path = item.get("path") if isinstance(item, dict) else None
+        if not isinstance(path, list) or len(path) < 2:
+            continue
+        first = path[0] if isinstance(path[0], dict) else {}
+        for other in path[1:]:
+            if not isinstance(other, dict):
+                continue
+            if (changed(first.get("pos") or [], other.get("pos") or [])
+                    or abs(number(first.get("yaw")) - number(other.get("yaw"))) > 0.001
+                    or abs(number(first.get("pitch")) - number(other.get("pitch"))) > 0.001):
+                return True
+    return False
+
+
+def _shot_blocking(shot, stored=None, recorded_prompt=False):
+    """This shot's blocking record, when it has one with a real scene.
+
+    A record carrying only a prompt, or an empty ``{}`` left by an older
+    publish, is not a setup: the generated scene must replace it. A scene with
+    either list missing could not render a camera or an actor anyway.
+    """
+    blocking = shot.get("blocking") if isinstance(shot, dict) else None
+    if not isinstance(blocking, dict):
+        return None
+    scene = blocking.get("scene")
+    if (isinstance(scene, dict)
+            and isinstance(scene.get("objects"), list)
+            and isinstance(scene.get("keyframes"), list) and scene["keyframes"]
+            and not _cast_only_ghost(
+                shot, blocking, stored, recorded_prompt=recorded_prompt,
+            )):
+        return blocking
+    return None
+
+
+def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
+                          story_beats=None):
+    """Give every shot its own blocking scene, built from its text.
+
+    ``assets`` is the project's reference lists, used when a shot's prompt has
+    no subject definitions to resolve its labels. ``story_beats`` is the
+    project's beat sheet: each shot's own block times its actors, and a shot
+    with no block keeps the builder's whole-action path.
+
+    A missing or empty scene is filled here. A scene the Blocking tab made is
+    kept exactly; an older generated scene is upgraded once by
+    ``_upgrade_blocking_scene``, which keeps every edit it can detect.
+    """
+    try:
+        from .nodes_previz import (
+            _shot_location, add_place_set, merge_scene_layout, normalize_scene,
+            scene_layout,
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] blocking previz is unavailable: %s" % error)
+        return
+    shots = list(shots or [])
+    # Each shot reads the previous shot's end state as a second source behind
+    # its own text. The list order is the story order, so a shot never reads
+    # a later shot.
+    previous_scene = None
+    previous_heading = ""
+    # One set per place: the props and the cast marks the first shots staged
+    # stay put for every later shot in the same place. A shot whose own text
+    # moves an asset restages it, and the place's layout takes the new mark.
+    # ``layouts`` drives the build and holds only props a shot names, so an
+    # added set piece cannot restage them on the next pass. ``place_sets``
+    # holds the whole set, which every shot of the place receives.
+    layouts = {}
+    place_sets = {}
+
+    def remember(place, scene, text):
+        place_sets[place] = merge_scene_layout(
+            place_sets.get(place), scene_layout(scene))
+        layouts[place] = merge_scene_layout(
+            layouts.get(place), scene_layout(scene, text))
+
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        beats = _shot_beat_line(shot, story_beats, len(shots))
+        build_shot = dict(shot)
+        place = _shot_location(str(shot.get("heading") or ""))
+        shot_text = _shot_blocking_prompt(build_shot, stored)
+        layout = layouts.get(place)
+        if isinstance(layout, dict):
+            build_shot["scene_layout"] = layout
+        if beats:
+            build_shot["beats"] = beats
+        if isinstance(previous_scene, dict):
+            build_shot["previous"] = previous_scene
+            build_shot["previous_heading"] = previous_heading
+        blocking = _shot_blocking(shot, stored)
+        if blocking is not None:
+            if beats and blocking.get("beats") != beats:
+                # Keep this shot's own timed beat line with its setup, so a
+                # later Reset rebuilds the same timing without the sheet.
+                blocking["beats"] = beats
+            if "version" not in blocking:
+                if str(blocking.get("built") or "") != "heuristic":
+                    # A record that does not even claim to be generated is the
+                    # director's own: keep it exactly.
+                    blocking["version"] = 4
+                    blocking["edited"] = True
+                    if isinstance(blocking.get("scene"), dict):
+                        previous_scene = blocking["scene"]
+                        previous_heading = str(shot.get("heading") or "")
+                        remember(place, blocking["scene"], shot_text)
+                    continue
+                # A legacy generated record with no version. Treat it as
+                # version 0 so the safe, additive migration below still runs.
+                blocking["version"] = 0
+            try:
+                blocking["scene"] = normalize_scene(blocking["scene"])
+            except Exception:
+                pass
+            # Version 4 rebuilds an untouched generated scene with the current
+            # cast/prop reader: version 3 scenes could stage a negated noun or
+            # a continuity note. An edited scene keeps its work; see
+            # ``_upgrade_blocking_scene``.
+            try:
+                _upgrade_blocking_scene(build_shot, blocking, assets, stored, llm)
+            except Exception as error:
+                print("[FilmAuteurStudio] blocking upgrade failed: %s" % error)
+            if isinstance(blocking.get("scene"), dict):
+                previous_scene = blocking["scene"]
+                previous_heading = str(shot.get("heading") or "")
+                remember(place, blocking["scene"], shot_text)
+            continue
+        # A record can exist without a scene: an older publish, a shot the
+        # editor opened before this builder ran, or a write that stored only
+        # the prompt. Fill the scene in instead of leaving the bin empty.
+        record = shot.get("blocking")
+        record = dict(record) if isinstance(record, dict) else {}
+        prompt = _shot_blocking_prompt(build_shot, stored)
+        try:
+            scene = _generated_blocking_scene(build_shot, assets, stored, llm)
+        except Exception as error:
+            print("[FilmAuteurStudio] blocking scene failed: %s" % error)
+            continue
+        record.update({
+            "scene": scene,
+            "prompt": prompt,
+            "built": "heuristic",
+            "version": 4,
+            # The names this scene's cast came from, so the ghost check knows
+            # an actor is real even when the shot's verb is not in its lists.
+            "cast": [
+                entry["name"]
+                for entry in _blocking_cast(build_shot, assets, stored)
+            ],
+        })
+        if beats:
+            record["beats"] = beats
+        record.update(_scene_fingerprints(scene))
+        record.pop("edited", None)
+        shot["blocking"] = record
+        previous_scene = scene
+        previous_heading = str(shot.get("heading") or "")
+        remember(place, scene, shot_text)
+    # A place's whole set plays in every shot of that place. The loop builds
+    # each shot in story order, so the first shot cannot know a prop that a
+    # later shot of the same place names. The place's layout now holds them
+    # all: add the ones this shot leaves out at their place mark. Only a scene
+    # that still matches its baseline is touched, and its camera keys are
+    # kept, so a close-up stays a close-up.
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        blocking = shot.get("blocking")
+        scene = blocking.get("scene") if isinstance(blocking, dict) else None
+        if not isinstance(scene, dict):
+            continue
+        if (str(blocking.get("built") or "") == "studio"
+                or blocking.get("edited") is True
+                or not _blocking_scene_untouched(scene, blocking)):
+            continue
+        layout = place_sets.get(_shot_location(str(shot.get("heading") or "")))
+        if not isinstance(layout, dict):
+            continue
+        if add_place_set(scene, layout, _shot_blocking_prompt(shot, stored)):
+            blocking.update(_scene_fingerprints(scene))
+
+
+def _scene_fingerprints(scene):
+    """The fingerprint record for one scene, or ``{}`` when previz is unavailable."""
+    try:
+        from .nodes_previz import scene_fingerprints
+        return scene_fingerprints(scene)
+    except Exception:
+        return {}
+
+
+def _shot_blocking_hash(shot):
+    """The blocking scene's part of a shot's render and storyboard keys."""
+    blocking = _shot_blocking(shot, recorded_prompt=True)
+    if blocking is None:
+        return ""
+    try:
+        from .nodes_previz import scene_signature
+        return scene_signature(blocking["scene"])
+    except Exception:
+        return ""
+
+
+def _h3_frame_count(seconds):
+    """The exact pixel-frame count one H3 pass conditions on.
+
+    This is ``nodes_film._seconds_to_frames``: 24 fps, rounded, then snapped up
+    to H3's 17k+5 pixel-frame grid. The ControlNet control video must use the
+    same count, or the patch trims or holds frames to meet the latent span.
+    """
+    try:
+        from .nodes_film import _seconds_to_frames
+        return int(_seconds_to_frames(seconds))
+    except Exception:
+        frames = max(5, int(round(float(seconds) * 24.0)))
+        return frames + (5 - (frames % 17)) % 17
+
+
+#: Defaults and allowed values for the ControlNet tab, matching the node's
+#: declared widgets so a project saved before the tab existed still renders
+#: with the same values the tab shows.
+_CONTROLNET_DEFAULTS = {
+    "pose_translation_scale": 1.0,
+    "track_targets": "all_foreground",
+    "track_points_per_actor": "head_torso",
+    "include_background_lock_tracks": True,
+    "include_frame0_composition_guides": False,
+    "include_canny_edges": False,
+    "mask_target": "primary",
+    "mask_grow_px": 0,
+    "depth_near": 0.5,
+    "depth_far": 20.0,
+    "canny_low_threshold": 0.18,
+    "canny_high_threshold": 0.38,
+    "strength": 1.0,
+    "start_percent": 0.0,
+    "end_percent": 1.0,
+}
+
+
+def _controlnet_settings(settings):
+    """The ControlNet tab's values, clamped and defaulted for one render."""
+    settings = settings if isinstance(settings, dict) else {}
+
+    def number(name, low, high):
+        default = _CONTROLNET_DEFAULTS[name]
+        try:
+            value = float(settings.get(name, default))
+        except (TypeError, ValueError):
+            value = float(default)
+        return max(low, min(high, value))
+
+    def choice(name, allowed):
+        value = str(settings.get(name) or _CONTROLNET_DEFAULTS[name]).strip().lower()
+        return value if value in allowed else _CONTROLNET_DEFAULTS[name]
+
+    def flag(name):
+        default = bool(_CONTROLNET_DEFAULTS[name])
+        value = settings.get(name, default)
+        if value is None:
+            return default
+        if isinstance(value, str):
+            return value.strip().lower() not in ("", "0", "false", "off", "no")
+        return bool(value)
+
+    return {
+        "pose_translation_scale": number("pose_translation_scale", 0.0, 4.0),
+        "track_targets": choice("track_targets", ("all_foreground", "primary")),
+        "track_points_per_actor": choice(
+            "track_points_per_actor", ("head_torso", "full_body")
+        ),
+        "include_background_lock_tracks": flag("include_background_lock_tracks"),
+        "include_frame0_composition_guides": flag(
+            "include_frame0_composition_guides"
+        ),
+        "include_canny_edges": flag("include_canny_edges"),
+        "mask_target": choice("mask_target", ("primary", "all_foreground")),
+        "mask_grow_px": int(number("mask_grow_px", 0.0, 24.0)),
+        "depth_near": number("depth_near", 0.05, 100.0),
+        "depth_far": number("depth_far", 0.1, 500.0),
+        "canny_low_threshold": number("canny_low_threshold", 0.0, 1.0),
+        "canny_high_threshold": number("canny_high_threshold", 0.0, 1.0),
+        "strength": number("strength", 0.0, 10.0),
+        "start_percent": number("start_percent", 0.0, 1.0),
+        "end_percent": number("end_percent", 0.0, 1.0),
+    }
+
+
+def _shot_control_frames(shot, settings, out_width=None, out_height=None,
+                         seconds=None):
+    """One shot's Blocking depth pass, as the ControlNet's control video.
+
+    The pass renders at the Blocking tab's own film-aspect preview size and is
+    resized to this shot's H3 size. ``seconds`` is the length the shot pass is
+    actually given, so its frame count is exactly the H3 grid count that pass
+    samples; the ControlNet then has no frames to trim or hold. Every ControlNet
+    tab value is passed through, so the track, mask, depth and edge settings
+    shape this exact pass.
+    """
+    blocking = _shot_blocking(shot, recorded_prompt=True)
+    if blocking is None:
+        return None
+    try:
+        from .nodes_previz import depth_tensor, film_size
+    except Exception as error:
+        print("[FilmAuteurStudio] blocking previz is unavailable: %s" % error)
+        return None
+    width, height = film_size(str(settings.get("aspect_ratio") or "16:9"))
+    try:
+        length = float(seconds if seconds is not None else shot.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        length = 0.0
+    frame_count = _h3_frame_count(max(0.5, length))
+    options = _controlnet_settings(settings)
+    # Strength and the apply window belong to the apply node, not the renderer.
+    for name in ("strength", "start_percent", "end_percent"):
+        options.pop(name, None)
+    return depth_tensor(
+        blocking["scene"], width, height, frame_count,
+        out_width=out_width, out_height=out_height,
+        **options,
+    )
+
+
+def _shot_previz_picture(shot, aspect_ratio, project_path, node_id,
+                         created_files=None):
+    """Frame 0 of a shot's blocking, saved as its storyboard reference.
+
+    The picture is the lit previz frame, not the depth pass or the composition
+    guide: the storyboard is asked to keep where every body and the camera
+    stand, never the guide lines. It is saved once per scene and reused while
+    the scene, the film aspect and the renderer stay the same.
+    """
+    blocking = _shot_blocking(shot, recorded_prompt=True)
+    if blocking is None:
+        return None
+    # A storyboard reference has to become an IMAGE tensor. A host without
+    # torch (the test suite's stub) simply renders the storyboard without the
+    # blocking picture instead of saving a file it cannot attach.
+    try:
+        import numpy as np
+        import torch
+        if not hasattr(torch, "from_numpy"):
+            return None
+    except Exception:
+        return None
+    try:
+        from .nodes_previz import render_previz_frame, scene_signature
+        width, height = _previz_film_size(aspect_ratio)
+    except Exception as error:
+        print("[FilmAuteurStudio] blocking reference unavailable: %s" % error)
+        return None
+    signature = _hash_text(
+        "blocking-frame-v1|%s|%dx%d"
+        % (scene_signature(blocking["scene"]), width, height)
+    )
+    cached = blocking.get("frame") if isinstance(blocking.get("frame"), dict) else {}
+    try:
+        frame = render_previz_frame(blocking["scene"], width, height)
+    except Exception as error:
+        print("[FilmAuteurStudio] blocking reference render failed: %s" % error)
+        return None
+    if cached.get("hash") == signature and _asset_exists(cached):
+        asset = dict(cached)
+    else:
+        asset = _save_image_asset(
+            node_id, frame, "blocking", int(shot.get("index") or 1),
+            "%s_previz" % shot.get("id"),
+            created_files=created_files, project_path=project_path,
+        )
+        asset.update({"hash": signature, "shot_id": shot.get("id")})
+        blocking["frame"] = dict(asset)
+    tensor = torch.from_numpy(np.asarray(frame, dtype=np.float32)).unsqueeze(0)
+    frame = None
+    return {
+        "asset": dict(asset, name=_BLOCKING_PICTURE_NAME,
+                      storyboard_role="blocking"),
+        "tensor": tensor,
+    }
+
+
+def _previz_film_size(aspect_ratio):
+    from .nodes_previz import film_size
+    return film_size(aspect_ratio)
+
+
 def _studio_model_key(settings):
     return json.dumps({
         name: settings.get(name)
         for name in (
             "video_model", "image_model_file", "h3_clip", "video_vae_file",
-            "image_vae_file", "audio_vae_file", "weight_dtype",
+            "image_vae_file", "audio_vae_file", "controlnet_file", "weight_dtype",
             "distribution_mode", "manual_unet_device", "manual_clip_device",
             "manual_vae_device", "model_attention_backend", "turbo_lora",
             "turbo_lora_strength", "upscale_lora", "upscale_lora_strength",
@@ -18731,9 +20249,11 @@ def _studio_model_key(settings):
     }, sort_keys=True)
 
 
-def _resolve_studio_models(settings):
+def _resolve_studio_models(settings, with_controlnet=True):
     """Load the Models tab's files and return the routed model variants."""
     cache_key = _studio_model_key(settings)
+    if not with_controlnet:
+        cache_key += "|no-controlnet"
     cached = _MODEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -18817,6 +20337,10 @@ def _resolve_studio_models(settings):
         "video_vae": video_vae,
         "image_vae": image_vae,
         "audio_vae": audio_vae,
+        "controlnet_patch": (
+            _load_model_patch(settings.get("controlnet_file"))
+            if with_controlnet else None
+        ),
     }
     _MODEL_CACHE.clear()
     _MODEL_CACHE[cache_key] = result
@@ -18830,6 +20354,15 @@ def _resolve_studio_models(settings):
         )
     )
     return result
+
+
+def _aspect_ratio_only(value):
+    """The ratio in an aspect label: "21:9 (Ultrawide)" -> "21:9"."""
+    match = re.match(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)",
+                     str(value or ""))
+    if not match:
+        return ""
+    return "%s:%s" % (match.group(1), match.group(2))
 
 
 def _run_write_stage(settings, *, script_override="", audio_override=None,
@@ -18878,7 +20411,7 @@ def _run_write_stage(settings, *, script_override="", audio_override=None,
             "Ollama: model" % text_model
         )
     source = str(settings.get("script_override_mode") or "off").strip().lower()
-    if source not in ("text", "audio"):
+    if source not in ("story", "text", "audio"):
         source = "off"
     override_text = str(script_override or "").strip()
     if source == "text" and not override_text:
@@ -18890,7 +20423,7 @@ def _run_write_stage(settings, *, script_override="", audio_override=None,
             override_text = _read_text_source(path).strip()
             if override_text:
                 print(
-                    "[FilmAuteurStudio] script override text read from %s" % path
+                    "[FilmAuteurStudio] Script Mode text read from %s" % path
                 )
         else:
             override_text = str(
@@ -18905,13 +20438,13 @@ def _run_write_stage(settings, *, script_override="", audio_override=None,
                 audio_override = _load_audio_file(path)
             except Exception as error:
                 raise RuntimeError(
-                    "[FilmAuteurStudio] cannot read the Script Override "
+                    "[FilmAuteurStudio] cannot read the Script Mode "
                     "audio file %s: %s" % (path, error)
                 ) from error
     if source == "audio" and audio_override is None:
         raise RuntimeError(
             "[FilmAuteurStudio] script source is audio but no audio is loaded; "
-            "use the folder button beside Script Override or connect audio_override"
+            "use the folder button beside Script Mode or connect audio_override"
         )
     raw_script = str(settings.get("write_raw_script") or "")
     print(
@@ -18926,7 +20459,12 @@ def _run_write_stage(settings, *, script_override="", audio_override=None,
         result = writer._process_screenplay(
             auto_capitalize_headers=bool(settings.get("write_auto_capitalize", True)),
             output_format=output_format,
-            default_aspect_ratio=str(settings.get("write_aspect_ratio") or "16:9"),
+            # The writer plans every shot list for the frame the film
+            # renders in, so the Render tab's aspect is its target aspect.
+            # The render label is "21:9 (Ultrawide)"; the writer's prompt
+            # only needs the ratio before it.
+            default_aspect_ratio=_aspect_ratio_only(
+                settings.get("aspect_ratio")) or "16:9",
             use_ollama_ai=bool(ollama_model),
             ollama_model=ollama_model or text_model,
             ollama_url=_ollama_url() if ollama_model else "",
@@ -18986,6 +20524,14 @@ def _run_write_stage(settings, *, script_override="", audio_override=None,
             "location_list": str(locations or ""),
             "color_palette": str(palette or ""),
             "asset_list": str(asset_list or ""),
+        },
+        # The writer's own <Subject N> table, kept with the project so a shot
+        # whose prompt lost its definitions still resolves every label.
+        "subject_labels": {
+            str(number): info
+            for number, info in _shot_subject_labels(
+                {"prompt": str(shot_list or "")}
+            ).items()
         },
     }
     print(

@@ -32,7 +32,7 @@ bottom of that file.
 | To do this | You need |
 |---|---|
 | Render anything | your usual video/image models (MiniMax H3, LTXV, Wan, upscale models), or the pack's Universal Loader |
-| Render a film in Film Auteur Studio | an H3 video pipeline and its models (picked in the node's Models tab); an H3 Image model for the reference stills and storyboards |
+| Render a film in Film Auteur Studio | an H3 video pipeline and its models (picked in the node's Models tab); an H3 Image model for the reference stills and storyboards; optionally a MiniMax H3 Fun ControlNet from `models/model_patches` for Blocking previz |
 | Use the AI writing options | a connected text-encoder CLIP, a `Local:` model, or an Ollama server |
 | Transcribe audio into a screenplay | `openai-whisper` |
 | Restore faces / remove backgrounds | YOLO face models, ComfyUI BiRefNet or SAM3 |
@@ -44,22 +44,30 @@ bottom of that file.
 
 1. Add **triXope Film Auteur Studio** to an empty canvas. It is an output node — nothing needs to
    be connected downstream.
-2. Open **Screenwriter** in the node, paste or write a script, pick genre, structure, flow, style
-   and length, then press **Write/Process Screenplay**. Leaving the script empty lets the AI write
-   an original one.
+2. Press **Launch Studio** in the node to open the studio, then open **Screenwriter**, paste or
+   write a script, pick genre, structure, flow, style and length, then press
+   **Write/Process Screenplay**. Leaving the script empty lets the AI write an original one.
 3. Open **Assets** and press **Generate References**: every character, prop and location gets
    its own image, with a ↻ on each thumbnail to re-roll one. A 📁 on any card or placeholder loads an
    image you already have instead.
 4. Open **Storyboards** and press **Generate Storyboards** to draw the missing keyframe for each shot.
-5. Check the **Shot List** — **✎** edits each shot's description (camera phrase included), its story
+5. Open **Blocking**: every shot already has a scene built from its text, with its camera
+   framing and a short camera/actor move, and its own bin that previews it. Click a bin to stage
+   that shot in 3D in the full editor.
+6. Check the **Shot List** — **✎** edits each shot's description (camera phrase included), its story
    beats and where everyone and everything stands at its first and last frame, and **More** shows the
    exact H3 prompt the shot will be fed.
-6. Queue the node. Every shot that is not finished yet is rendered; finished shots are kept, so a
+7. Queue the node. Every shot that is not finished yet is rendered; finished shots are kept, so a
    stopped run resumes where it left off.
-7. Open **Timeline** to arrange, trim and score the cut, then **Export** to write the MP4.
+8. Open **Timeline** to arrange, trim and score the cut, then **Export** to write the MP4.
 
 Projects live as folders inside one projects folder (chosen in the Project Manager), and a project
 keeps its plan, its settings and everything it generated.
+
+A workflow does not hold the film itself. It saves only the path of the project folder, and the
+studio reads the film back from that folder when the workflow opens. This keeps ComfyUI's browser
+draft small. Keep the workflow and its project folder together: a workflow moved without its folder
+opens the Project Manager with a load error, and you can point it at the project file again.
 
 ## Node reference
 
@@ -85,23 +93,37 @@ keeps its plan, its settings and everything it generated.
 
 #### Film Auteur Studio
 
-Seven views in the node head, and every one of them remembers its state in the project.
-The **⛶** beside **Re-plan** (the same icon as the monitor's fullscreen button) fills the
-whole ComfyUI window with the studio; press it again or Escape to return it to the node.
+On the canvas the node is only a small **Launch Studio** card: every control is hidden and one
+large button fills the node body. **Launch Studio** opens the studio in the full ComfyUI window.
+The node stays that small card while the studio is open, and it returns to the card when the
+studio closes. The card takes its size from the node's own layout, so the five sockets and the
+button fit. That size rounds up to ComfyUI's snap-to-grid size (10 by default), and the card has
+no resize handle.
+
+The studio has six view names in its head, and every one of them remembers its state in the project. The
+gear between **Re-plan** and the expand button opens Settings; pressing it again returns to the
+view it was opened from.
+The **⛶** at the right of the head (the same icon as the monitor's fullscreen button) leaves the
+full window and returns the studio to its launch card; Escape does the same.
 While the studio fills the window, or the monitor is in native fullscreen, a circular
 progress ring in the bottom-right corner shows the running render's percentage in its
-centre, standing in for the ComfyUI progress bars the overlay hides.
+centre, standing in for the ComfyUI progress bars the overlay hides. While references,
+storyboards or a character's AI voice are being generated, the card for the asset currently
+being drawn also shows its own progress bar along the bottom of its thumbnail.
 Each view name has a circled **i** on its right that opens that tab's own instructions;
-click outside, press Escape, or choose **Got it** to close them:
+click outside, press Escape, or choose **Got it** to close them. The Settings gear has no
+instructions control of its own:
 
 - **Screenwriter** — write, load or transcribe a script, set genre, structure, flow and period,
   premise, cast, style and trigger words, and watch the formatted preview as you type.
   **Write/Process Screenplay** produces the screenplay, the shot list, the story beats, the shot
-  lengths and the character, prop and location lists, and locks them into the project. 📁 beside
-  Script Override loads a screenplay text file when the source is text, or an audio file when it is
-  audio; the server copies the chosen file into the project's `sources/` folder without touching the
-  original, overwriting an earlier copy of the same name. Text fills the override, while audio is
-  transcribed into a screenplay. Writing
+  lengths and the character, prop and location lists, and locks them into the project. **Script Mode**
+  chooses the source: **Writer** uses Raw script (or invents one when it is blank), **Story Builder**
+  writes a new screenplay from the Story Builder fields even when Raw script has text, **Text File**
+  loads a screenplay text file, and **Audio File** transcribes an audio file. 📁 beside Script Mode
+  loads the chosen file; the server copies it into the project's `sources/` folder without touching
+  the original, overwriting an earlier copy of the same name. Text fills the text source, while audio
+  is transcribed into a screenplay. Writing
   again replaces the film: the previous screenplay's timeline, edited shots, rendered clips,
   references, storyboards and voices are cleared from the project folder (exports are kept),
   and the new screenplay plans the film from scratch.
@@ -114,7 +136,7 @@ click outside, press Escape, or choose **Got it** to close them:
   shows an hour replaces only that hour. If there is nothing to
   build yet (no lists, or no shot list for storyboards), the tab says so and offers a button that
   runs the writing pass. The **Audio Drive** dropdown can stay **Off**, follow the audio loaded for
-  Script Override (**Same as script**, falling back to off when none is loaded), or copy an audio
+  Script Mode (**Same as script**, falling back to off when none is loaded), or copy an audio
   file into the project folder and drive the whole film with it (**Load from file**). **Reset**
   beside it asks first, then deletes every generated file of
   that set — including images earlier runs left behind — from the project folder and ComfyUI's
@@ -145,7 +167,53 @@ click outside, press Escape, or choose **Got it** to close them:
   drawn at its shot's first-frame arrangement; a shot's last-frame arrangement places the
   storyboard after it. **Reset** wipes every keyframe the same way, and the shots render again from
   the fresh ones.
-- **Blocking** — Coming Soon!
+- **Blocking** — a 3D previz for every shot. The tab opens as one bin per shot, in the same card
+  grid as Storyboards: each bin previews its shot's previz, and clicking it opens that shot's setup
+  where the full editor and its controls live (**← All shots** returns to the bins). Planning the
+  shot list gives each shot its own scene, built offline from its heading, description, beats,
+  camera phrase and start/end arrangement, with framing taken from that camera phrase and a
+  camera move split into one key per beat ("push in, then truck right" is two keys, and an arc
+  gets a middle key), a tracking beat that travels with a walking actor, and a lens that re-aims
+  at the subject after a push, truck, arc or follow, plus a keyframed action path for every
+  character: each actor reads the clause around its own mention, so a walk, turn, look, sit, jump or fall plays on the actor the
+  shot names instead of every body sharing the lead's beat. The builder stages the named
+  cast and props in mention order at realistic relative sizes, on the floor or the tabletop, and
+  widens the framing only as far as needed when the staged set would otherwise spill out of the
+  named shot. Every stand-in is built from detailed primitives (legs, torso, arms and a head on a
+  person; a cabin and wheels on a car; a top and legs on a table) in both the editor and the depth
+  pass, and the **Key track** dropdown lists the camera and every actor and prop in the scene;
+  the scene is saved on the shot
+  (`blocking`), so opening the tab never restages it. The **Blocking LLM** switch (off by
+  default) can parse a new shot's setup with the Models tab's own text model, the same Local:
+  encoder or Ollama: model the Write tab uses; the reply goes through the same normalizer, and any
+  error falls back to the offline builder. Upgrading an older generated setup once
+  never discards edits: a scene still matching its generated fingerprint is rebuilt, a camera-only
+  edit keeps its keys and takes the new staging, any other edit is preserved, and a legacy scene
+  with no fingerprint is merged additively (every object, placement and camera key stays; untouched
+  actors without a path gain one), while one already marked as hand-edited is kept exactly. The bins keep a 16:9 preview at every node width. Three viewports (camera, top,
+  side): select and drag actors or the amber camera rig shown in Top/Side, or use the selected
+  item's colour-coded move axes and pitch/yaw rings for constrained drags. Edit an actor's name,
+  kind, scale, yaw and colour, and control the camera's position, yaw, pitch and FOV (or drag its
+  rig). Actors and key props come from the shot list, so the editor stages them rather than adding
+  them. Keyframe the camera and every actor across the shot, drag a key to retime it (dragging
+  an end key inward leaves a hold at that end, so the move can start late or end early),
+  play/scrub, undo/redo, and
+  import/export the scene as JSON. **↺ Reset** rebuilds the whole setup with the same offline
+  builder the shot list uses, so one camera setup can go back to its generated staging without
+  touching the other shots; Undo brings an edited staging back. The shot's duration comes from the
+  Script and its first/last-frame arrangements, so the tab places motion and keyframes, never
+  length. The scene renders as a grey depth pass at the film's aspect ratio, ~1280 wide; each
+  shot's render feeds those frames to **Apply MiniMax H3 Fun ControlNet**, patched with the Models
+  tab's **ControlNet (model_patches)** file. The Settings gear's **ControlNet** tab shapes that
+  pass: actor translation and the track targets/points, background lock tracks, frame-0 composition
+  guides, the mask target and grow, the depth near/far planes, opt-in Canny edge detail with its
+  low/high thresholds, and the apply node's strength and start/end percentages. Blocking resolves the shot's `<Subject N>` citations
+  from its own `subject_definitions`, the writer's `<Subject N>` map stored with the project, and
+  the project's character, prop and location lists for the names those leave out, so a labelled
+  character stages by name and a labelled location shapes the set instead of becoming a prop. A name that appears only inside quoted speech is talked about, not on screen: Blocking does not stage it. The shot's own story beats time the actors and the camera: a beat at 3 s of a 6 s shot puts its pose and its camera move at half the scene, and each actor plays the beats that name it. A shot with no timed beats keeps the path and camera slices read from its text. A pose verb sets the body: sit, kneel, crouch and lie fold or lower the stand-in, while walk, run, jump, climb and dance keep the standing body and move it. A seated actor goes onto the couch, chair or bench its clause names, and a character the shot shows on a television or screen is drawn small on the screen instead of standing in the room. Blocking reads the previous shot's end state as a second source behind the shot's own text, so a character left on a screen stays there when the new line only says he continues. A line that puts him somewhere new, such as "stands in the doorway", keeps the shot's own staging and drops the old screen. The same end state also carries a seated or walking body: when the next line does not restate the pose, a seated actor stays on the seat and a walking actor keeps walking the same way. A turn or look in the new line still changes the walking body's facing, and a pose or movement word in the new line always wins. A cut to a different scene heading starts a new set, so the old screen or seat does not follow the actor. A camera size word such as "two-shot" sets the framing, not the cast count. Frame 0 is attached last to that shot's storyboard as
+  its **blocking** reference, so the keyframe keeps the staging; editing the scene refreshes both
+  the storyboard and the clip the next time either is generated. The viewport's three.js is bundled
+  with the pack (`js/vendor/three.module.js`, MIT), so Blocking works without a network connection.
 - **Timeline** — monitor, transport and a multitrack editor, with a control panel to the left of
   the monitor whenever a video clip, audio clip or adjustment layer is selected (and no panel when
   nothing is). A video clip gets opacity and live Color FX (exposure, contrast, saturation,
@@ -181,8 +249,8 @@ click outside, press Escape, or choose **Got it** to close them:
   those seconds), several video and audio
   tracks, playhead scrub, zoom/fit, fullscreen monitor, undo/redo, and empty space that exports as
   black and silence. **Download export** appears when an export is ready.
-- **Settings** — Models, Render, Sampling, Upscale, Face Detailer, DLSS5, Color FX, Output and
-  Advanced.
+- **Settings** (the gear beside **Re-plan**) — Models, Render, Sampling, ControlNet, Upscale, Face Detailer,
+  DLSS5, Color FX, Output and Advanced.
 
 What it can do:
 

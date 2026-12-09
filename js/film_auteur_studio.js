@@ -1,14 +1,17 @@
-// triXope — Film Auteur Studio: the timeline is the node body.
+// triXope — Film Auteur Studio: a launch card on the canvas opens the studio.
 //
-// The DOM widget fills the node: project header, monitor + transport, a canvas
-// timeline of shots, tabs over the Film Auteur H3 and H3 Upscaler settings that
-// drive rendering, and References/Storyboards tabs for the generated assets
-// (one card per asset, with a placeholder until it is generated and its name
-// below; click a card to view it fullscreen). The header's Project Manager creates, opens and deletes the
+// The node body is one large Launch Studio button. The studio opens in a
+// full-window overlay: project header, monitor + transport, a canvas timeline
+// of shots, tabs over the Film Auteur H3 and H3 Upscaler settings that drive
+// rendering, and References/Storyboards tabs for the generated assets (one card
+// per asset, with a placeholder until it is generated and its name below; click
+// a card to view it fullscreen). The header's Project Manager creates, opens and deletes the
 // projects; a project only opens once one is loaded.
 //
 // Every native widget is hidden and drawn as a DOM control in its tab, so the
-// values still serialize with the workflow; project_json keeps the editor state.
+// values still serialize with the workflow. The workflow stores only the
+// project folder path: the film itself lives in the project file there, which
+// keeps ComfyUI's browser draft small. Opening the workflow loads it back.
 // The timeline is planned from the prompt (| sections, [Shot N] headers) both
 // here and in film_auteur_studio_plan.py; the backend is authoritative on queue.
 
@@ -19,12 +22,13 @@ import {
   writerProfileNames as readWriterProfileNames,
 } from "./h3_upstream.js";
 import { screenplayPreviewHtml } from "./screenplay_preview.js";
+import { castNameConflict, resolveCastName } from "./film_auteur_asset_names.js";
 
 const NODE_TYPE = "triXope FilmAuteurStudio";
 // Says which build the browser actually loaded: a stale cache or a second copy
 // of the pack in custom_nodes shows up here as an older marker (or none), which
 // is a different problem from the editor itself misbehaving.
-const BUILD = "2026-12-07.scene-headings";
+const BUILD = "2026-12-08.blocking-migrate";
 // Only the browser needs this line: node tooling imports the module to read
 // its exported helpers and expects a clean stdout, so it stays silent there.
 if (typeof process === "undefined") {
@@ -36,6 +40,65 @@ try {
   // A bare module scope without a global is fine; nothing depends on the marker.
 }
 const DOM_NAME = "film_auteur_studio_editor";
+// On the canvas the node is only a launch card: one large button in a small
+// horizontal rectangle. The studio itself opens in the full-window overlay.
+// The size comes from the node's own layout, so the five sockets and the
+// button always fit; the card cannot resize.
+const STUDIO_LAUNCH_SIZE = [320, 180];
+
+function studioGridSize() {
+  const configured = Number(
+    app?.ui?.settings?.getSettingValue?.("Comfy.SnapToGrid.GridSize"),
+  );
+  if (Number.isFinite(configured) && configured > 0) return configured;
+  const lite = Number(globalThis.LiteGraph?.CANVAS_GRID_SIZE);
+  return Number.isFinite(lite) && lite > 0 ? lite : 10;
+}
+
+let studioMeasureCanvas = null;
+
+// Text the canvas draws outside the measured socket rows: the node title above
+// the body and the launch button inside it.
+function studioTextWidth(text, font) {
+  try {
+    studioMeasureCanvas ||= document.createElement("canvas");
+    const context = studioMeasureCanvas.getContext?.("2d");
+    if (!context) return 0;
+    context.font = font;
+    return context.measureText(String(text || "")).width;
+  } catch (error) {
+    return 0;
+  }
+}
+
+// The node's layout reports the width and height its sockets and DOM widget
+// need. The title and the button text are measured on top, then the result is
+// rounded up to the grid so the card is always big enough and on the grid.
+function studioLaunchSize(node) {
+  const grid = studioGridSize();
+  let computed = null;
+  try {
+    computed = typeof node?.computeSize === "function" ? node.computeSize() : null;
+  } catch (error) {
+    computed = null;
+  }
+  const layoutWidth = Number(computed?.[0]);
+  const layoutHeight = Number(computed?.[1]);
+  const baseWidth = Number.isFinite(layoutWidth) && layoutWidth > 0
+    ? layoutWidth : STUDIO_LAUNCH_SIZE[0];
+  const baseHeight = Number.isFinite(layoutHeight) && layoutHeight > 0
+    ? layoutHeight : STUDIO_LAUNCH_SIZE[1];
+  const state = node?._h3t;
+  const title = String(node?.title || node?.constructor?.title || "");
+  const button = String(state?.launchButton?.textContent || "Launch Studio");
+  const neededWidth = Math.max(
+    baseWidth,
+    studioTextWidth(title, "14px sans-serif") + 44,
+    studioTextWidth(button, "700 16px sans-serif") + 48,
+  );
+  const snapUp = (value) => Math.max(grid, Math.ceil(value / grid) * grid);
+  return [snapUp(neededWidth), snapUp(baseHeight)];
+}
 const HIDDEN_WIDGETS = new Set([
   "project_json", "ui_action", "write_craft_fields", "write_setting_choices",
   // The script comes in through the script_override socket; this widget stays
@@ -66,8 +129,8 @@ const PROJECT_CARRIED_HIDDEN = new Set([
 // Inside the Upscale tab these are the H3 Upscaler's own seed controls, so
 // they read like the original node instead of "Upscale Seed".
 const LABELS = {
-  script_override_mode: "Script Override",
-  script_override_text: "Script override text",
+  script_override_mode: "Script Mode",
+  script_override_text: "Script text",
   audio_drive_mode: "Audio Drive",
   write_raw_script: "Raw script",
   prompt_text: "prompt",
@@ -81,6 +144,7 @@ const LABELS = {
   write_story_period: "Time Period",
   write_story_premise: "Premise",
   write_story_duration: "Target Duration (minutes)",
+  controlnet_file: "ControlNet (model_patches)",
 };
 // The real controls and their help copy read these names from here, so a
 // renamed action cannot leave the instructions describing a button that is gone.
@@ -615,6 +679,7 @@ const TABS = [
   { id: "models", label: "Models" },
   { id: "render", label: "Render" },
   { id: "sampling", label: "Sampling" },
+  { id: "controlnet", label: "ControlNet" },
   { id: "upscale", label: "Upscale" },
   { id: "face", label: "Face Detailer" },
   { id: "dlss", label: "DLSS5" },
@@ -633,7 +698,7 @@ const SETTINGS_TABS = new Set(TABS.map((tab) => tab.id));
 // owns, so the tab map and the card cannot drift apart.
 const SCREENPLAY_SETTINGS = [
   "write_auto_capitalize", "script_override_mode",
-  "write_output_format", "write_aspect_ratio", "write_trigger_words",
+  "write_output_format", "write_trigger_words",
   "write_style_preset", "write_custom_style", "shot_scope",
 ];
 const WRITE_SETTINGS = [
@@ -648,11 +713,12 @@ const TAB_OF = {};
 function assignTab(tab, names) {
   for (const name of names.split(/\s+/)) TAB_OF[name] = tab;
 }
-assignTab("models", "video_model image_model_file h3_clip text_clip video_vae_file image_vae_file audio_vae_file weight_dtype distribution_mode manual_unet_device manual_clip_device manual_vae_device model_attention_backend turbo_lora turbo_lora_strength video_loras_json upscale_lora upscale_lora_strength location_lora location_lora_strength image_loras_json");
+assignTab("models", "video_model image_model_file h3_clip text_clip video_vae_file image_vae_file audio_vae_file controlnet_file weight_dtype distribution_mode manual_unet_device manual_clip_device manual_vae_device model_attention_backend turbo_lora turbo_lora_strength video_loras_json upscale_lora upscale_lora_strength location_lora location_lora_strength image_loras_json");
 assignTab("write", WRITE_SETTINGS.join(" "));
 assignTab("references", "audio_drive audio_drive_mode");
 assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha fps");
 assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity sliding_windows window_frames_mode window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
+assignTab("controlnet", "pose_translation_scale track_targets track_points_per_actor include_background_lock_tracks include_frame0_composition_guides include_canny_edges mask_target mask_grow_px depth_near depth_far canny_low_threshold canny_high_threshold strength start_percent end_percent");
 assignTab("upscale", "upscale_mode latent_upscale_model pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
 assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard");
 assignTab("dlss", "enable_dlss5 upscaling_mode nr_preset nr_style nr_intensity local_tone_strength local_structure_strength skin_structure_strength automatic_mask dlss_model_preset motion scene_change_threshold warmup_frames runtime_dir verify_neural_rendering");
@@ -668,6 +734,8 @@ function isModelSetting(name) {
 
 // Section headings inside a tab. The heading is inserted before the row.
 const SECTION_START = {
+  pose_translation_scale: "Track and depth",
+  strength: "Apply MiniMax H3 Fun ControlNet",
   shot_guard: "Safety",
   flush_models: "Runtime flush",
   tile_width: "Tile diffusion",
@@ -686,7 +754,7 @@ const TAB_HELP = {
     summary: "Write the screenplay here, then build the film from it.",
     points: [
       "Write or paste the script in the editor, then press Write/Process Screenplay to lock the script, shot list, beats and lengths into the project.",
-      "📁 beside Script Override loads a text or audio file into the project folder: text fills the override, audio is transcribed into a screenplay.",
+      "📁 beside Script Mode loads a text or audio file into the project folder: text fills the override, audio is transcribed into a screenplay.",
       "When a film already exists, Write/Process Screenplay asks first: writing again clears the previous screenplay's timeline, edited shots, rendered clips, references, storyboards and voices (exports are kept).",
       "Story Builder, Screenplay Settings and the character, prop and location Assets shape that writing pass; the chips above each list insert that cue into the script.",
       "The writer's cast, prop and location lists are saved with the project.",
@@ -702,7 +770,7 @@ const TAB_HELP = {
       "Click a finished thumbnail to view it fullscreen, or ↻ to regenerate just that asset with a new seed.",
       "Each generated character's voice selector sits in that character's card, under its thumbnail and name.",
       "Load local voice file... in that selector opens a file browser; the server copies the chosen audio into ComfyUI's input folder and uses it as that character's reference.",
-      "The Audio Drive dropdown can stay Off, follow the audio loaded for Script Override, or load its own audio file; each chosen file is copied into the project folder, and the track replaces every character's locked voice and drives the performance.",
+      "The Audio Drive dropdown can stay Off, follow the audio loaded for Script Mode, or load its own audio file; each chosen file is copied into the project folder, and the track replaces every character's locked voice and drives the performance.",
       "The writer's character, prop and location lists are the source for these cards.",
       "📁 on a thumbnail or placeholder loads any stored image for that asset; the server copies it into the project folder, and that card keeps your image until you press its ↻ or Reset.",
       "A place used at more than one time of day fills every one of its plates when you load an image onto its untimed placeholder; a plate that shows an hour replaces only that hour.",
@@ -721,8 +789,21 @@ const TAB_HELP = {
   },
   blocking: {
     title: "Blocking",
-    summary: "Blocking is not available yet.",
-    points: ["Coming Soon!"],
+    summary: "Stage every shot in 3D before it is rendered.",
+    points: [
+      "Blocking opens as one bin per shot, like the Storyboards grid: a bin previews that shot's previz, and clicking it opens the setup where all the controls live.",
+      "A generated setup is framed from the shot's camera phrase and starts with a camera move and an action path, so every shot previews with motion. Editing it replaces that starting motion.",
+      "← All shots returns to the bins; a bin with no scene yet opens the setup generated from that shot's text.",
+      "Drag an actor in the Top or Side view to move it on the set; click an actor in any view to select it.",
+      "A selected actor or the camera shows colour-coded move axes and pitch/yaw rings in Top/Side; drag a handle for a constrained move or rotation.",
+      "The inspector sets the selected actor's name, primitive, size, yaw and colour, and deletes actors.",
+      "+ Key adds the camera's pose (or the selected actor's position) at the playhead; − Key removes it. Drag the track to scrub, drag a middle key to retime it, and click a key to jump to it.",
+      "Dragging an end key inward leaves a hold at that end, so the scene still starts and ends with the shot; ↺ Reset restores the whole setup from the shot list (Undo brings your staging back).",
+      "A shot's duration is the shot's own: the Blocking tab edits motion and keyframe placement, never its length.",
+      "The camera's depth pass becomes the ControlNet control video when the shot is rendered; the ControlNet tab shapes its track, mask, depth and Canny settings, and frame 0 is attached to the shot's storyboard as its blocking reference picture.",
+      "Editing a shot's blocking re-renders its storyboard and clip the next time either is generated; finished files stay until then.",
+      "Undo and Redo cover blocking edits; ⬇ and ⬆ export and import one shot's blocking JSON.",
+    ],
   },
   shots: {
     title: "Shot List",
@@ -774,7 +855,7 @@ const TAB_HELP = {
       "Use + V / − V for video tracks and + A / − A for audio tracks.",
       "Use + ADJ / − ADJ for adjustment layers; an adjustment layer sits above the video tracks and applies its grade and effects to everything below it.",
       "Wheel zooms, Fit fits the whole film, and − and + zoom.",
-      "Fullscreen expands the monitor; the ⛶ beside Re-plan fills the ComfyUI window with the studio, and pressing it again or Escape returns it.",
+      "Fullscreen expands the monitor; the ⛶ beside Re-plan returns the studio to its launch card on the canvas, and Escape does the same.",
       "A circular percentage ring in the bottom-right shows the running render's progress while the studio is expanded or the monitor is fullscreen; the overlay hides ComfyUI's own progress bars.",
       "Undo and Redo (Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z) cover timeline edits.",
       "Export joins every rendered shot and its audio into one MP4 with each cut's transition; a partial film exports as long as one shot is rendered.",
@@ -812,6 +893,19 @@ const TAB_HELP = {
       "Transition Prompt is the instruction read when Transition Mode is prompt, and Control After Generate changes the seed after each queued run (fixed, increment, decrement or randomize).",
       "Enforce Cuts adds a hard-cut note to every shot after the first in its section.",
       "Effect transitions between finished clips are added by right-clicking a cut on the Timeline; Dip color sets the colour a dip fades through.",
+    ],
+  },
+  controlnet: {
+    title: "ControlNet",
+    summary: "Shape the Blocking control video and how the Fun ControlNet applies to it.",
+    points: [
+      "These settings apply only when a ControlNet (model_patches) file is chosen on the Models tab; without a patch Blocking still renders, with no control pass.",
+      "Pose Translation Scale follows how far tracked actors travel along their Blocking action paths.",
+      "Track Targets picks every actor or only the primary actor; Track Points per Actor keeps that move horizontal or also follows crouches and jumps.",
+      "Background Lock Tracks keeps the camera's authored move; turn it off to scale the camera with the actors.",
+      "Mask Target and Mask Grow decide which actors can receive Canny edge detail and how far it spreads.",
+      "Depth Near and Depth Far set the Blocking depth range. Include Canny edges is off by default, so the control video is a pure depth pass; turn it on to blend edge detail inside the mask, shaped by the Canny thresholds.",
+      "Apply MiniMax H3 Fun ControlNet holds the patch Strength and the Start/End percentages of the sampling schedule; Strength 0 turns the patch off.",
     ],
   },
   upscale: {
@@ -1046,6 +1140,14 @@ const CSS = `
 .h3t-screen:fullscreen{height:100vh;width:100vw;background:#000}
 .h3t-expanded{position:fixed;inset:0;z-index:100000;display:flex;background:#0b0d11}
 .h3t-expanded>.h3t-root{flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0}
+/* Collapsed on the canvas: every control hides and one large button fills the
+   body. The expanded overlay leaves data-collapsed at 0 and restores it all. */
+.h3t-launch{display:none;align-items:center;justify-content:center;width:100%;height:100%;min-height:0;padding:0 18px;box-sizing:border-box;border:1px solid #3a6ea5;border-radius:8px;background:linear-gradient(180deg,#2a6fb0,#1e4f80);color:#f2f8ff;font:700 16px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.3px;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.14)}
+.h3t-launch:hover{background:linear-gradient(180deg,#3480c7,#245d94);border-color:#5b96d4}
+.h3t-launch:focus-visible{outline:2px solid #8fc2ff;outline-offset:2px}
+.h3t-root[data-collapsed="1"]{padding:6px;gap:0}
+.h3t-root[data-collapsed="1"]>:not(.h3t-launch){display:none!important}
+.h3t-root[data-collapsed="1"]>.h3t-launch{display:flex}
 .h3t-actions button.h3t-settings-toggle{font-size:14px;line-height:1;padding:4px 8px}
 .h3t-actions button.h3t-settings-toggle[data-active="1"]{background:#2e4462;border-color:#54749c;color:#eef6ff}
 .h3t-actions button[data-act="expand"][aria-pressed="true"]{background:#2e4462;border-color:#54749c;color:#eef6ff}
@@ -1152,6 +1254,8 @@ const CSS = `
 .h3t-write-card>b{color:#dbe3ee;font-size:11.5px;font-weight:600}
 .h3t-write-list{display:flex;flex-direction:column;gap:5px;flex:0 0 auto}
 .h3t-write-entry{display:flex;flex-direction:column;gap:5px;border:1px solid #242c38;border-radius:5px;padding:6px;background:#141920;flex:0 0 auto}
+.h3t-write-entry[data-conflict="1"]{border-color:#7d5a2b}
+.h3t-write-entry-note{display:none;color:#e0a86a;font-size:10px;line-height:1.3}
 .h3t-write-entry-row{display:flex;gap:5px;align-items:center;min-width:0}
 .h3t-write-entry-row>button{flex:0 0 auto}
 .h3t-write-entry .h3t-input,.h3t-write-entry .h3t-select{flex:1 1 auto;min-width:0}
@@ -1174,8 +1278,65 @@ const CSS = `
 .h3t-write-preview{background:#303030;border:1px solid #232b36;border-radius:6px;padding:6px;flex:1 1 auto;min-height:120px;overflow:auto}
 .h3t-panes{flex:1 1 auto;min-height:0;overflow:auto;padding:4px 2px 8px}
 .h3t-pane{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px 18px;align-content:start}
-.h3t-pane[data-tab="blocking"]{grid-template-columns:1fr;place-content:center;justify-items:center;min-height:220px;padding:24px;box-sizing:border-box}
+.h3t-pane[data-tab="blocking"]{display:flex;flex-direction:column;gap:8px;min-height:0;padding:0;box-sizing:border-box}
 .h3t-coming-soon{color:#8f9fb5;font:600 18px/1.2 system-ui,sans-serif;letter-spacing:.04em}
+.h3t-blocking-head{display:flex;align-items:center;gap:10px;flex:0 0 auto;padding:2px 2px 6px;border-bottom:1px solid #262d38;flex-wrap:wrap}
+.h3t-blocking-host{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:6px}
+.h3t-blocking{display:flex;flex-direction:column;gap:6px;flex:1 1 auto;min-height:0;width:100%}
+.h3t-blocking-stage{position:relative;flex:1 1 auto;min-height:300px;background:#0d1017;border:1px solid #2b3245;border-radius:6px;overflow:hidden}
+.h3t-blocking-stage canvas{display:block;width:100%;height:100%;outline:none}
+.h3t-blocking-label{position:absolute;padding:2px 7px;background:rgba(15,23,42,.82);border:1px solid rgba(100,116,139,.45);border-radius:3px;color:#f8fafc;font:700 10.5px/1.3 system-ui,sans-serif;letter-spacing:.03em;pointer-events:none;z-index:3}
+.h3t-blocking-label[data-view="camera"]{left:8px;top:7px}
+.h3t-blocking-label[data-view="top"]{left:calc(58% + 8px);top:7px}
+.h3t-blocking-label[data-view="side"]{left:calc(58% + 8px);top:calc(50% + 7px)}
+.h3t-blocking-duration{position:absolute;right:10px;top:8px;padding:2px 7px;border-radius:3px;background:rgba(15,23,42,.82);border:1px solid rgba(100,116,139,.45);color:#cbd5e1;font:600 10.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;z-index:3;pointer-events:none}
+.h3t-blocking-stage-hint{position:absolute;left:10px;bottom:8px;color:#94a3b8;font:10.5px/1.3 system-ui,sans-serif;pointer-events:none;z-index:3;text-shadow:0 1px 2px #000}
+.h3t-blocking-transport{display:flex;align-items:center;gap:6px;flex:0 0 auto;font:11px/1.3 system-ui,sans-serif;flex-wrap:wrap}
+.h3t-blocking-transport button{background:#293246;border:1px solid #3b4761;color:#f1f5f9;border-radius:4px;padding:3px 8px;font:11px/1.3 system-ui,sans-serif;cursor:pointer}
+.h3t-blocking-transport button:hover{background:#313c54}
+.h3t-blocking-spacer{flex:1 1 auto}
+.h3t-blocking-track{padding:2px 6px;border-radius:3px;background:#1e293b;color:#38bdf8;font:600 10.5px/1.3 system-ui,sans-serif}
+.h3t-blocking-time{font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#cbd5e1;margin-left:auto}
+.h3t-blocking-track-wrap{position:relative;height:26px;flex:0 0 auto;background:#0f131d;border:1px solid #2d364d;border-radius:4px;cursor:ew-resize;user-select:none}
+.h3t-blocking-fill{position:absolute;left:0;top:0;bottom:0;background:rgba(59,130,246,.16);pointer-events:none}
+.h3t-blocking-playhead{position:absolute;top:-2px;bottom:-2px;width:2px;background:#ef4444;pointer-events:none;z-index:4}
+.h3t-blocking-keys{position:absolute;inset:0;pointer-events:none}
+.h3t-blocking-key{position:absolute;top:5px;width:10px;height:14px;margin-left:-5px;background:#38bdf8;border:1px solid #0b1220;border-radius:2px;pointer-events:auto;cursor:ew-resize;box-shadow:0 0 4px rgba(56,189,248,.55)}
+.h3t-blocking-key:hover{background:#7dd3fc}
+.h3t-blocking-key[data-locked="1"]{cursor:ew-resize;background:#64748b;box-shadow:none}
+.h3t-blocking-bins{width:100%}
+.h3t-blocking-bins .h3t-refs{align-items:start;grid-auto-rows:max-content}
+.h3t-blocking-bin[data-clickable="1"]{cursor:pointer}
+.h3t-blocking-bin{cursor:pointer;text-align:left}
+.h3t-blocking-bin:hover{border-color:#4c6a9e}
+.h3t-blocking-bin:focus-visible{outline:2px solid #6fa8ff;outline-offset:1px}
+/* The preview keeps its 16:9 frame at every node width: the box is a fixed
+   ratio and the image is laid over it, so a resize cannot stretch the bin. */
+.h3t-blocking-bin .h3t-ref-thumb{flex:0 0 auto;height:auto;aspect-ratio:16/9}
+.h3t-blocking-bin .h3t-ref-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.h3t-blocking-badge{position:absolute;left:5px;top:5px;z-index:2;background:rgba(10,12,16,.82);border:1px solid #38414f;border-radius:4px;color:#c3cddd;font-size:9px;padding:1px 5px;text-transform:uppercase;letter-spacing:.04em;pointer-events:none}
+.h3t-blocking-bin-line{display:block;color:#8f9fb5;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.h3t-blocking-bin-hint{display:block;color:#64748b;font-size:9.5px;margin-top:3px}
+.h3t-blocking-detail-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;flex:0 0 auto;padding:0 2px 6px;border-bottom:1px solid #262d38}
+.h3t-blocking-back{background:#232933;border:1px solid #333c4a;color:#cfd6e2;border-radius:5px;padding:4px 9px;font:600 10.5px/1.2 inherit;cursor:pointer;white-space:nowrap}
+.h3t-blocking-back:hover{background:#2b3340;border-color:#465366}
+.h3t-blocking-detail-title{color:#dfe7f3;font-size:12px}
+.h3t-blocking-detail-meta{color:#8f9fb5;font-size:10.5px}
+.h3t-blocking-detail-hint{color:#64748b;font-size:9.5px;margin-left:auto}
+.h3t-blocking-detail{display:flex;flex:1 1 auto;min-height:0;width:100%}
+.h3t-blocking-detail .h3t-blocking-stage{min-height:180px;max-height:min(42vh,360px)}
+.h3t-blocking-detail .h3t-blocking-inspector{max-height:min(20vh,160px);overflow:auto;padding-right:2px}
+.h3t-blocking-inspector{display:flex;flex-direction:column;gap:5px;flex:0 0 auto}
+.h3t-blocking-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font:10.5px/1.3 system-ui,sans-serif;color:#94a3b8}
+.h3t-blocking-row>b{color:#dbe3ee;font-weight:600}
+.h3t-blocking-field{display:inline-flex;align-items:center;gap:3px;color:#94a3b8;flex:0 0 auto}
+.h3t-blocking-field input,.h3t-blocking-row input[type="number"],.h3t-blocking-row input[type="text"],.h3t-blocking-row select{background:#0b0e16;color:#f1f5f9;border:1px solid #334155;border-radius:3px;padding:2px 5px;font:10.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;box-sizing:border-box}
+.h3t-blocking-row input[type="number"]{width:58px}
+.h3t-blocking-name{width:104px}
+.h3t-blocking-color{width:24px;height:21px;padding:0;border:1px solid #475569;border-radius:3px;background:transparent;cursor:pointer}
+.h3t-blocking-del{background:#991b1b;color:#fecaca;border:1px solid #b91c1c;border-radius:3px;padding:2px 6px;font:10.5px/1.3 system-ui,sans-serif;cursor:pointer}
+.h3t-blocking-note{color:#64748b;font:10px/1.3 system-ui,sans-serif}
+.h3t-blocking-empty{color:#8f9fb5;font:11.5px/1.4 system-ui,sans-serif;padding:14px}
 .h3t-row{display:flex;flex-direction:column;gap:3px;min-width:0;flex:0 0 auto}
 .h3t-row.wide{grid-column:1/-1}
 .h3t-label{color:#9aa5b6;font-size:11px}
@@ -1767,6 +1928,59 @@ function readProject(node) {
   }
 }
 
+// A workflow must stay small: ComfyUI keeps every workflow draft in the
+// browser's storage, and the whole film there can fill it. The workflow keeps
+// only a pointer to the project folder; the project file holds the film, its
+// assets and its settings. The live widget value stays whole, so a queued
+// prompt still sends the full project to the server.
+const WORKFLOW_PROJECT_MARKER = "workflow_project";
+const WORKFLOW_PROJECT_KEYS = ["project_path", "name"];
+
+function workflowProjectStub(project) {
+  const stub = { [WORKFLOW_PROJECT_MARKER]: 1 };
+  for (const key of WORKFLOW_PROJECT_KEYS) {
+    const value = String(project?.[key] || "").trim();
+    if (value) stub[key] = value;
+  }
+  return stub;
+}
+
+function isWorkflowProjectStub(project) {
+  return Boolean(project && typeof project === "object"
+    && project[WORKFLOW_PROJECT_MARKER]
+    && !Array.isArray(project.shots)
+    && String(project.project_path || "").trim());
+}
+
+// Replace the full project in a serialized node with its folder pointer. Both
+// the positional and the named widget registers are written by ComfyUI; a
+// stale copy in either one would make the draft large again.
+function stubWorkflowProjectValues(node, data) {
+  const state = node?._h3t;
+  const target = widget(node, "project_json");
+  const values = data?.widgets_values;
+  if (!state?.loaded || state.fileError || !target) return false;
+  if (!String(projectPath(node) || "").trim()) return false;
+  if (!Array.isArray(values)) return false;
+  const full = target.value;
+  if (typeof full !== "string" || !full) return false;
+  const stub = JSON.stringify(workflowProjectStub(state.project));
+  if (stub.length >= full.length) return false;
+  let replaced = false;
+  const named = data?.widgets_values_named;
+  if (named && named.project_json === full) {
+    named.project_json = stub;
+    replaced = true;
+  }
+  let index = values.indexOf(full);
+  while (index >= 0) {
+    values[index] = stub;
+    replaced = true;
+    index = values.indexOf(full, index + 1);
+  }
+  return replaced;
+}
+
 const ENTRY_SEPARATOR = "\n\n| \n\n";
 const PROMPT_NAME_PREFIXES = [
   "integrated_multimodal_description", "subject_definitions", "summary",
@@ -2070,6 +2284,9 @@ const MERGED_SHOT_FIELDS = [
   // each end of the shot. They survive a re-plan like any other edit. The
   // recorded conditioning prompt is the exact text the last render fed H3.
   "description", "start_state", "end_state", "conditioning_prompt", "preview_prompt",
+  // The Blocking tab's scene is the shot's own staging edit, so a re-plan
+  // must not restage it.
+  "blocking",
   // The clip's own grade, optical effects, opacity and audio gain.
   "opacity", "color_fx", "effects", "volume",
   // A scene pass writes one clip on its first row and leaves the rows it
@@ -3113,7 +3330,7 @@ const VIEWS = [
   { id: "references", label: "Assets", title: "Characters, props and locations" },
   { id: "shots", label: "Shot List", title: "Rendered shots" },
   { id: "storyboards", label: "Storyboards", title: "Storyboard keyframes" },
-  { id: "blocking", label: "Blocking", title: "Blocking is coming soon" },
+  { id: "blocking", label: "Blocking", title: "Stage the camera and actors for each shot" },
   { id: "edit", label: "Timeline", title: "Render, monitor and edit the timeline" },
   { id: "settings", label: "Settings", title: "Models and every other setting" },
 ];
@@ -3424,6 +3641,20 @@ function insertScriptText(node, text) {
   }
 }
 
+// The screenplay the manual lists are checked against. Script Mode's text is
+// the screenplay when Text File is on, Story Builder's last written screenplay
+// when Story Builder is on, otherwise Raw script; a locked write record covers
+// a project whose editor box has already been cleared.
+function castScriptText(node) {
+  const mode = String(widget(node, "script_override_mode")?.value || "off").trim().toLowerCase();
+  if (mode === "story") return String(node?._h3t?.project?.write?.script || "");
+  const override = String(widget(node, "script_override_text")?.value || "");
+  if (mode === "text" && override.trim()) return override;
+  const raw = String(widget(node, "write_raw_script")?.value || "");
+  if (raw.trim()) return raw;
+  return String(node?._h3t?.project?.write?.script || "");
+}
+
 function emptyCastEntry(kind) {
   if (kind === "characters") return { name: "", details: "", craft: {}, description: "" };
   if (kind === "props") return { name: "", description: "" };
@@ -3510,6 +3741,17 @@ function buildCastEditor(node, kind) {
     list.forEach((entry, index) => {
       const cardRow = el("div", "h3t-write-entry");
       const top = el("div", "h3t-write-entry-row");
+      const note = el("div", "h3t-write-entry-note", "");
+      const showCastConflict = (name) => {
+        note.textContent = `"${name}" is already added; edit that entry instead.`;
+        note.style.display = "block";
+        cardRow.dataset.conflict = "1";
+      };
+      const clearCastConflict = () => {
+        note.textContent = "";
+        note.style.display = "none";
+        delete cardRow.dataset.conflict;
+      };
       let settingSelect = null;
 
       if (kind === "locations") {
@@ -3537,8 +3779,25 @@ function buildCastEditor(node, kind) {
         customInput.placeholder = "Location name";
         customInput.title = "Location name not in the Setting list";
         customInput.value = String(entry?.name || "");
+        let acceptedName = String(entry?.name || "");
         customInput.addEventListener("input", () => {
+          clearCastConflict();
           list[index].name = customInput.value;
+          commit(list);
+        });
+        customInput.addEventListener("change", () => {
+          const result = resolveCastName("locations", list, index, customInput.value, castScriptText(node));
+          if (result.conflict) {
+            customInput.value = acceptedName;
+            list[index].name = acceptedName;
+            showCastConflict(result.conflict);
+            commit(list);
+            return;
+          }
+          customInput.value = result.name;
+          list[index].name = result.name;
+          acceptedName = result.name;
+          clearCastConflict();
           commit(list);
         });
         customRow.appendChild(customInput);
@@ -3548,8 +3807,19 @@ function buildCastEditor(node, kind) {
             customInput.focus();
             return;
           }
+          const conflict = castNameConflict("locations", list, index, name.value, castScriptText(node));
+          if (conflict) {
+            name.value = acceptedName;
+            list[index].name = acceptedName;
+            showCastConflict(conflict);
+            commit(list);
+            return;
+          }
           customRow.style.display = "none";
           list[index].name = name.value;
+          acceptedName = name.value;
+          customInput.value = name.value;
+          clearCastConflict();
           commit(list);
         });
         settingSelect = name;
@@ -3558,9 +3828,32 @@ function buildCastEditor(node, kind) {
         const name = el("input", "h3t-input h3t-name");
         name.placeholder = config.title.slice(0, -1) + " name";
         name.value = String(entry?.name || "");
+        let acceptedName = String(entry?.name || "");
         name.addEventListener("input", () => {
+          clearCastConflict();
           list[index].name = name.value;
           commit(list);
+        });
+        name.addEventListener("change", () => {
+          const result = resolveCastName(kind, list, index, name.value, castScriptText(node));
+          if (result.conflict) {
+            name.value = acceptedName;
+            list[index].name = acceptedName;
+            showCastConflict(result.conflict);
+            commit(list);
+            return;
+          }
+          name.value = result.name;
+          list[index].name = result.name;
+          acceptedName = result.name;
+          clearCastConflict();
+          commit(list);
+        });
+        name.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            name.blur();
+          }
         });
         top.appendChild(name);
       }
@@ -3693,6 +3986,7 @@ function buildCastEditor(node, kind) {
       // custom-name row is added first and starts hidden, so a querySelector for
       // the first row would bury the button inside it.
       top.appendChild(remove);
+      cardRow.appendChild(note);
       listBox.appendChild(cardRow);
     });
     const add = el("button", "h3t-lora-add", "+ Add " + config.title.slice(0, -1));
@@ -3798,7 +4092,7 @@ function buildModelsPane(node) {
   const modelCard = writeCard("Model files");
   modelCard.appendChild(writeRows(node, [
     "video_model", "image_model_file", "h3_clip", "text_clip",
-    "video_vae_file", "image_vae_file", "audio_vae_file",
+    "video_vae_file", "image_vae_file", "audio_vae_file", "controlnet_file",
   ]));
   const loadCard = writeCard("Loading");
   loadCard.appendChild(writeRows(node, [
@@ -3835,31 +4129,52 @@ function buildModelsPane(node) {
 
 const WRITE_PREVIEW_EMPTY = "The writer has not written a script yet. Press "
   + "Write/Process Screenplay, or type into the writer box to preview it here.";
+const STORY_PREVIEW_EMPTY = "The Story Builder has not written a script yet. Press "
+  + "Write/Process Screenplay to build one.";
 
 // The Write tab's page viewer runs the Screenwriter's own formatter, so the
-// two previews can never drift apart.
-function writePreviewHtml(rawText) {
-  return screenplayPreviewHtml(rawText, WRITE_PREVIEW_EMPTY);
+// two previews can never drift apart. A formatted override file is shown as it
+// was written: keeping its own indentation, blank lines and block spacing.
+function writePreviewHtml(rawText, preserveFormatting = false, empty = WRITE_PREVIEW_EMPTY) {
+  return screenplayPreviewHtml(rawText, empty, { preserveFormatting });
 }
 
 // Which screenplay the Live preview shows. A script typed into Raw script is the
 // film's own: the page keeps it exactly as it was typed, in its own screenplay
 // formatting, even after Write/Process Screenplay runs (that run only plans the
 // typed script's shots and beats). The writer's stored screenplay fills the page
-// only when the LLM randomly invented one (Raw script blank) or when Script
-// Override supplied it.
+// when the LLM randomly invented one (Writer mode with a blank Raw script),
+// when Story Builder wrote one, or when Text File or Audio File supplied it.
 function writePreviewScript(node, stored, typing) {
   const raw = String(widget(node, "write_raw_script")?.value || "");
-  if (typing) return raw;
   const mode = String(widget(node, "script_override_mode")?.value || "off")
     .trim().toLowerCase();
-  const override = mode === "text"
-    ? Boolean(linkedOrigin(node, "script_override")
-      || String(widget(node, "script_override_text")?.value || "").trim())
-    : mode === "audio" && Boolean(linkedOrigin(node, "audio_override"));
-  // off, or an override left empty (the writer falls back to raw_script then).
+  const story = mode === "story";
+  const overrideText = mode === "text"
+    ? String(widget(node, "script_override_text")?.value || "")
+    : "";
+  const override = story || (mode === "text"
+    ? Boolean(linkedOrigin(node, "script_override") || overrideText.trim())
+    : mode === "audio" && Boolean(linkedOrigin(node, "audio_override")));
+  // Typing follows the keys only while no Script Mode source supplies the script.
+  if (typing && !override) return raw;
+  // Writer, or Text File left empty (the writer falls back to raw_script then).
   if (!override && raw.trim()) return raw;
-  return stored ? String(stored) : raw;
+  if (stored) return String(stored);
+  // Before the first write, a loaded Text File is the page.
+  if (overrideText.trim()) return overrideText;
+  // Story Builder ignores the Raw Script box, even before its first write.
+  return story ? "" : raw;
+}
+
+// A screenplay supplied through Script Mode's Text File is the author's page:
+// show its own line spacing and block layout instead of re-indenting it.
+function previewKeepsFormatting(node, stored) {
+  const mode = String(widget(node, "script_override_mode")?.value || "")
+    .trim().toLowerCase();
+  if (mode !== "text") return false;
+  const override = String(widget(node, "script_override_text")?.value || "");
+  return Boolean(override.trim() || stored);
 }
 
 // A write replaces the film: the server retires the previous screenplay's
@@ -3897,8 +4212,8 @@ function screenplaySettingsCard(node) {
   const card = writeCard("Screenplay Settings");
   const list = writeRows(node, SCREENPLAY_SETTINGS);
   card.appendChild(list);
-  // The folder button belongs to the Script Override row, so it is drawn only
-  // when that row is present and can carry the button to the dropdown's right.
+  // The folder button belongs to the Script Mode row, so it is drawn only when
+  // that row is present and can carry the button to the dropdown's right.
   const modeRow = [...(list.children || [])].find(
     (row) => row?.dataset?.widget === "script_override_mode",
   );
@@ -3973,7 +4288,13 @@ function buildWritePane(node) {
   const syncPreview = (typing) => {
     if (typing) typed = true;
     const stored = node._h3t.project?.write?.script;
-    preview.innerHTML = writePreviewHtml(writePreviewScript(node, stored, typed));
+    const mode = String(widget(node, "script_override_mode")?.value || "off")
+      .trim().toLowerCase();
+    preview.innerHTML = writePreviewHtml(
+      writePreviewScript(node, stored, typed),
+      previewKeepsFormatting(node, stored),
+      mode === "story" ? STORY_PREVIEW_EMPTY : WRITE_PREVIEW_EMPTY,
+    );
   };
   previewCard.appendChild(preview);
   writerGrid.append(writerCard, previewCard);
@@ -4127,14 +4448,16 @@ function sourceFileLabel(path) {
 }
 
 const SCRIPT_MODE_LABELS = Object.freeze({
-  off: "Off",
-  text: "Script",
-  audio: "Audio",
+  off: "Writer",
+  story: "Story Builder",
+  text: "Text File",
+  audio: "Audio File",
 });
 
 // The selected choice carries the loaded source's name, so the dropdown itself
-// shows which file will be used without opening anything else.
-function labelSourceModeSelect(select, mode, name) {
+// shows which file will be used without opening anything else. The labels map
+// is optional: Audio Drive uses the option text it drew.
+function labelSourceModeSelect(select, mode, name, labels = null) {
   if (!select) return;
   const current = String(mode || "").trim().toLowerCase();
   const suffix = String(name || "").trim();
@@ -4143,7 +4466,7 @@ function labelSourceModeSelect(select, mode, name) {
     if (!choice) continue;
     const value = String(choice.value || "").trim().toLowerCase();
     const base = choice.dataset?.baseLabel
-      || SCRIPT_MODE_LABELS[value]
+      || (labels?.[value])
       || String(choice.textContent || "");
     if (choice.dataset) choice.dataset.baseLabel = base;
     choice.textContent = value === current && suffix
@@ -4177,9 +4500,9 @@ function refreshWritePreview(node) {
   for (const editor of node?._h3t?.writeEditors || []) editor.refresh?.();
 }
 
-// The folder button to the right of Script Override. It chooses a screenplay
-// text file in text mode and an audio file in audio mode, and the server keeps
-// a copy in the project folder so the source survives a browser refresh.
+// The folder button to the right of Script Mode. It chooses a screenplay text
+// file in Text File mode and an audio file in Audio File mode, and the server
+// keeps a copy in the project folder so the source survives a browser refresh.
 function buildScriptSourceControl(node, row) {
   const modeItem = widget(node, "script_override_mode");
   const select = row?.querySelector?.("select");
@@ -4196,12 +4519,12 @@ function buildScriptSourceControl(node, row) {
       ? widget(node, "script_audio_file")?.value
       : mode === "text" ? widget(node, "script_text_file")?.value : "";
     const name = sourceFileLabel(path);
-    labelSourceModeSelect(select, mode, name);
+    labelSourceModeSelect(select, mode, name, SCRIPT_MODE_LABELS);
     button.hidden = mode !== "text" && mode !== "audio";
     const what = mode === "audio" ? "audio" : "screenplay text";
     button.title = name
-      ? `Loaded ${name} for Script Override; click to choose another ${what} file`
-      : `Load a local ${what} file into the project folder for Script Override`;
+      ? `Loaded ${name} for Script Mode; click to choose another ${what} file`
+      : `Load a local ${what} file into the project folder for Script Mode`;
     button.setAttribute("aria-label", button.title);
   };
   select.addEventListener("change", () => {
@@ -4278,9 +4601,9 @@ function buildAudioDriveInline(node) {
       const path = widget(node, "script_audio_file")?.value;
       if (scriptMode === "audio") name = sourceFileLabel(path);
       select.title = scriptMode !== "audio"
-        ? "Script Override is not audio, so there is no script audio to drive; each shot keeps its own voices."
+        ? "Script Mode is not Audio File, so there is no script audio to drive; each shot keeps its own voices."
         : path
-          ? `Uses ${name} from Script Override.`
+          ? `Uses ${name} from Script Mode.`
           : "Uses the connected audio_override socket, or falls back to off when none is connected.";
     } else if (mode === "Load from file") {
       const path = widget(node, "audio_drive_file")?.value;
@@ -4663,7 +4986,26 @@ function buildPane(node, tabId) {
   const pane = el("div", "h3t-pane");
   pane.dataset.tab = tabId;
   if (tabId === "blocking") {
-    pane.appendChild(el("div", "h3t-coming-soon", "Coming Soon!"));
+    const state = node._h3t;
+    const head = el("div", "h3t-blocking-head");
+    head.appendChild(el("span", "h3t-shots-title", "Blocking"));
+    const status = el("span", "h3t-gen-status", "");
+    head.appendChild(status);
+    pane.appendChild(head);
+    const host = el("div", "h3t-blocking-host");
+    pane.appendChild(host);
+    if (state) {
+      // This pane owned the old host; its viewport must not keep drawing into
+      // a detached element. Clearing the shot key rebuilds it below.
+      if (state.blockingEditor) {
+        state.blockingEditor.destroy();
+        state.blockingEditor = null;
+      }
+      state.blockingShotId = "";
+      state.blockingCreating = false;
+      state.paneBlocking = host;
+      state.blockingStatus = status;
+    }
     return pane;
   }
   if (tabId === "shots") {
@@ -4690,6 +5032,14 @@ function buildPane(node, tabId) {
       pane.appendChild(el("div", "h3t-section", SECTION_START[widgetItem.name]));
     }
     pane.appendChild(buildControl(node, widgetItem));
+  }
+  if (tabId === "controlnet") {
+    // Include Canny edges is appended last in the node schema so every earlier
+    // widget keeps its saved positional value; draw it above the thresholds
+    // that only matter once it is on.
+    const edgeRow = pane.querySelector('[data-widget="include_canny_edges"]');
+    const thresholdRow = pane.querySelector('[data-widget="canny_low_threshold"]');
+    if (edgeRow && thresholdRow) pane.insertBefore(edgeRow, thresholdRow);
   }
   if (tabId === "sampling") {
     // A dip fades through one colour for the whole film. It is project data,
@@ -8822,6 +9172,7 @@ function renderTabs(node) {
     pane.style.display = pane.dataset.tab === state.tab ? "" : "none";
   }
   if (state.tab === "shots") renderShotsPane(node);
+  if (state.tab === "blocking") void renderBlocking(node);
   if (state.tab === "references" || state.tab === "storyboards") renderReferences(node);
   // Ollama models come and go outside ComfyUI, so the picker is asked for a
   // fresh list every time Models is opened, not only when the panes are built.
@@ -8984,6 +9335,477 @@ function selectShot(node, id, seek) {
 
 // ---------------------------------------------------------------------------
 // References.
+
+// The Blocking tab: one bin per shot, like the Storyboards grid. A bin previews
+// that shot's previz and clicking it opens the setup, where the 3D editor and
+// its controls live. The editor module is loaded once per node and saves back
+// onto the shot it was opened for.
+function blockingShotPrompt(shot) {
+  return [
+    shot?.heading, shot?.description, shot?.action,
+    shot?.start_state, shot?.end_state, shot?.camera,
+  ].map((part) => String(part || "").trim().replace(/\.$/, ""))
+    .filter(Boolean).join(". ");
+}
+
+function blockingShotLabel(shot) {
+  return String(shot?.label || shot?.id || "Shot").trim() || "Shot";
+}
+
+// The writer's <Subject N> map, stored on the project's write record. The
+// Blocking routes rebuild a scene from the shot text, so the map travels with
+// the request or a shot without definitions loses its resolved cast.
+function projectSubjectLabels(node) {
+  const stored = node?._h3t?.project?.write?.subject_labels;
+  return stored && typeof stored === "object" ? stored : {};
+}
+
+// The project's own cast, props and places, in the shape the Blocking routes
+// read: names and aliases only, so a rebuild without definitions still knows
+// which names are people and which are not.
+function projectBlockingAssets(node) {
+  const assets = node?._h3t?.project?.assets;
+  if (!assets || typeof assets !== "object") return {};
+  const picked = {};
+  for (const key of ["character_list", "prop_list", "location_list"]) {
+    const entries = Array.isArray(assets[key]) ? assets[key] : [];
+    picked[key] = entries.map((entry) => ({
+      name: String(entry?.name || entry?.legacy_name || ""),
+      aliases: Array.isArray(entry?.aliases) ? entry.aliases : [],
+    }));
+  }
+  return picked;
+}
+
+// A rebuilt setup reads the shot's own length and timed beat line too, so a
+// Reset keeps each actor's pose at its beat's time instead of falling back to
+// one path for the whole action. The beat line was stored with the setup the
+// first time the shot was planned.
+function blockingShotRequest(node, shot) {
+  const request = Object.fromEntries([
+    "heading", "description", "action", "start_state", "end_state", "camera",
+  ].map((key) => [key, String(shot?.[key] || "")]));
+  request.index = Number(shot?.index) || 0;
+  request.duration = Number(shot?.duration) || 0;
+  request.beats = String(shot?.beats || shot?.blocking?.beats || "");
+  // An older project's setup may have no stored beat line yet. The project's
+  // sheet and the shot list's length let the server read the shot's own block.
+  request.story_beats = String(node?._h3t?.project?.story_beats || "");
+  request.shot_count = Number(node?._h3t?.project?.shots?.length) || 0;
+  // The previous shot's end state is a second source for this setup, behind
+  // this shot's own words: a line like "the clown continues to dance" keeps
+  // him on the TV without naming the TV again.
+  const shots = Array.isArray(node?._h3t?.project?.shots)
+    ? node._h3t.project.shots : [];
+  const index = Number(shot?.index) || 0;
+  const before = index > 1
+    ? shots.find((entry) => Number(entry?.index) === index - 1)
+    : null;
+  const previous = before?.blocking?.scene;
+  if (previous && typeof previous === "object"
+      && Array.isArray(previous.objects)) {
+    request.previous = previous;
+  }
+  // The previous heading tells the server when the cut changes the place, so
+  // a screen or seat from another set never follows the actor.
+  if (before?.heading) request.previous_heading = String(before.heading);
+  return request;
+}
+
+// The Reset button asks the node's own prompt route to run the heuristic
+// builder again, so a restored setup is the same setup planning the shot list
+// produced: the editor never carries a second copy of that builder.
+async function blockingInitialData(node, shot) {
+  const response = await api.fetchApi("/film_auteur_studio/blocking_initial", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      shot: blockingShotRequest(node, shot),
+      subject_labels: projectSubjectLabels(node),
+      assets: projectBlockingAssets(node),
+    }),
+  });
+  const data = await readJson(response);
+  if (!response.ok) {
+    throw new Error(data?.error || `HTTP ${response.status}`);
+  }
+  if (!data?.scene || typeof data.scene !== "object") {
+    throw new Error("the server returned no generated setup");
+  }
+  return data;
+}
+
+// The one-time version-4 upgrade lives on the node, where the generated scene
+// and its fingerprints are both available. It returns the whole blocking
+// record so a hand-edited setup keeps its camera keys, its objects and its
+// provenance instead of being replaced by a freshly generated scene.
+async function blockingMigrate(node, shot) {
+  const response = await api.fetchApi("/film_auteur_studio/blocking_migrate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      shot: blockingShotRequest(node, shot),
+      blocking: shot?.blocking,
+      subject_labels: projectSubjectLabels(node),
+      assets: projectBlockingAssets(node),
+    }),
+  });
+  const data = await readJson(response);
+  if (!response.ok) {
+    throw new Error(data?.error || `HTTP ${response.status}`);
+  }
+  if (!data?.blocking || typeof data.blocking !== "object") {
+    throw new Error("the server returned no migrated setup");
+  }
+  return data.blocking;
+}
+
+// Version 4 rebuilds generated scenes with the current cast/prop reader: a
+// version-3 scene could stage a negated noun or a continuity note. A project
+// saved by an older build still carries those scenes, so the tab asks the node
+// to upgrade each pending record once: the node rebuilds only a scene proven
+// untouched and keeps the director's edits. Studio scenes are kept.
+async function upgradeBlockingScenes(node, shots) {
+  const state = node?._h3t;
+  if (!state) return false;
+  const pending = shots.filter((shot) => (
+    shot?.blocking && typeof shot.blocking === "object"
+    && String(shot.blocking.built || "") === "heuristic"
+    && Number(shot.blocking.version || 0) < 4
+    && blockingSceneReady(shot.blocking.scene)
+  ));
+  if (!pending.length) return false;
+  const key = pending.map((shot) => `${shot.id}:${shot.blocking.version || 0}`).join("|");
+  if (state.blockingUpgradingKey === key) return false;
+  state.blockingUpgradingKey = key;
+  let changed = false;
+  for (const shot of pending) {
+    // The tab may have moved on while the first scenes rebuilt.
+    if (state.paneBlocking?.isConnected === false) break;
+    try {
+      shot.blocking = await blockingMigrate(node, shot);
+      changed = true;
+    } catch (error) {
+      console.warn("[FilmAuteurStudio] blocking setup upgrade failed", error);
+    }
+  }
+  if (state.blockingUpgradingKey === key) state.blockingUpgradingKey = "";
+  if (changed) scheduleWrite(node);
+  return changed;
+}
+
+// A scene is ready when it has a camera and an object list. The list may be
+// empty: an establishing shot of a street or skyline is a legitimate
+// camera-only setup. A scene with no camera keys is still treated as missing
+// so the bin opens the generated setup instead of a blank default.
+function blockingSceneReady(scene) {
+  return Boolean(scene && typeof scene === "object"
+    && Array.isArray(scene.objects)
+    && Array.isArray(scene.keyframes) && scene.keyframes.length);
+}
+
+// A bin's two text lines, kept pure so the grid and its tests agree.
+function blockingBinSummary(shot) {
+  const seconds = Number(shot?.duration) || 0;
+  const heading = String(shot?.heading || "").replace(/\s+/g, " ").trim();
+  return {
+    label: blockingShotLabel(shot),
+    line: [heading, seconds ? `${seconds.toFixed(2)}s` : ""]
+      .filter(Boolean).join(" · "),
+    hasScene: blockingSceneReady(shot?.blocking?.scene),
+  };
+}
+
+function blockingModule(node) {
+  const state = node?._h3t;
+  if (!state) return Promise.reject(new Error("Blocking is unavailable"));
+  if (!state.blockingModule) state.blockingModule = import("./film_auteur_blocking.js");
+  return state.blockingModule;
+}
+
+function destroyBlockingEditor(state) {
+  if (!state?.blockingEditor) {
+    if (state) state.blockingShotId = "";
+    return;
+  }
+  state.blockingEditor.destroy();
+  state.blockingEditor = null;
+  state.blockingShotId = "";
+}
+
+async function renderBlocking(node) {
+  const state = node?._h3t;
+  const host = state?.paneBlocking;
+  if (!host || !state?.project) return;
+  const shots = Array.isArray(state.project.shots) ? state.project.shots : [];
+  const setStatus = (text) => {
+    if (state.blockingStatus) state.blockingStatus.textContent = String(text || "");
+  };
+  if (!shots.length) {
+    destroyBlockingEditor(state);
+    host.textContent = "";
+    host.appendChild(el("div", "h3t-blocking-empty",
+      "No shots yet. Write the screenplay first; every shot then gets its own blocking bin."));
+    setStatus("");
+    return;
+  }
+  await upgradeBlockingScenes(node, shots);
+  if (!host.isConnected) return;
+  const open = shots.find((shot) => shot.id === state.blockingOpen);
+  if (open) {
+    await renderBlockingDetail(node, open);
+    return;
+  }
+  destroyBlockingEditor(state);
+  const signature = shots.map((shot) => {
+    const summary = blockingBinSummary(shot);
+    return `${shot.id}:${summary.label}:${Number(shot.duration) || 0}:${summary.hasScene ? 1 : 0}`;
+  }).join("|");
+  if (host.dataset?.blockingGrid === signature && host.firstChild) {
+    setStatus(`${shots.length} camera setup${shots.length === 1 ? "" : "s"}`);
+    return;
+  }
+  const { group, cards } = buildBlockingGrid(node, shots);
+  host.textContent = "";
+  host.appendChild(group);
+  if (host.dataset) host.dataset.blockingGrid = signature;
+  setStatus(`${shots.length} camera setup${shots.length === 1 ? "" : "s"}`);
+  void fillBlockingPreviews(node, cards);
+}
+
+function buildBlockingGrid(node, shots) {
+  // The pane header above already names the view and counts the setups; a
+  // second heading here was the duplicate line that sat directly over the bins.
+  const group = el("section", "h3t-ref-group h3t-blocking-bins");
+  const grid = el("div", "h3t-refs");
+  const cards = [];
+  for (const shot of shots) {
+    const card = buildBlockingBin(node, shot);
+    cards.push(card);
+    grid.appendChild(card.card);
+  }
+  group.appendChild(grid);
+  return { group, cards };
+}
+
+function buildBlockingBin(node, shot) {
+  const summary = blockingBinSummary(shot);
+  const card = el("div", "h3t-ref h3t-blocking-bin");
+  card.dataset.shot = String(shot.id || "");
+  card.dataset.clickable = "1";
+  card.setAttribute("role", "button");
+  card.tabIndex = 0;
+  card.title = `${summary.label} · click to open its blocking`;
+  const thumb = el("div", "h3t-ref-thumb");
+  const placeholder = el("div", "h3t-ref-placeholder");
+  placeholder.appendChild(el("span", "",
+    summary.hasScene ? "Drawing preview…" : "No blocking yet"));
+  thumb.appendChild(placeholder);
+  thumb.appendChild(el("span", "h3t-blocking-badge",
+    summary.hasScene ? "3D" : "empty"));
+  const meta = el("div", "h3t-ref-meta");
+  meta.appendChild(el("b", "", summary.label));
+  if (summary.line) {
+    meta.appendChild(el("span", "h3t-blocking-bin-line", summary.line));
+  }
+  meta.appendChild(el("span", "h3t-blocking-bin-hint",
+    summary.hasScene ? "Click to edit the setup" : "Click to set up the scene"));
+  card.appendChild(thumb);
+  card.appendChild(meta);
+  const open = () => {
+    const state = node?._h3t;
+    if (!state) return;
+    state.blockingOpen = String(shot.id || "");
+    void renderBlocking(node);
+  };
+  card.addEventListener("click", open);
+  card.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    open();
+  });
+  return { card, thumb, placeholder, shot };
+}
+
+// Bins draw immediately with a placeholder; their previews fill in one at a
+// time on the shared offscreen renderer, and an opened bin simply stops them.
+async function fillBlockingPreviews(node, cards) {
+  const pending = cards.filter(({ shot }) => blockingSceneReady(shot?.blocking?.scene));
+  if (!pending.length) return;
+  let module;
+  try {
+    module = await blockingModule(node);
+  } catch {
+    for (const { placeholder } of pending) {
+      const label = placeholder.firstChild;
+      if (label) label.textContent = "Preview unavailable";
+    }
+    return;
+  }
+  for (const { card, thumb, placeholder, shot } of pending) {
+    if (card.isConnected === false) continue;
+    try {
+      const url = await module.renderBlockingThumbnail(
+        shot.blocking.scene, 320, 180,
+      );
+      if (!url || card.isConnected === false) continue;
+      const image = el("img", "");
+      image.src = url;
+      image.alt = `${blockingShotLabel(shot)} blocking preview`;
+      image.loading = "lazy";
+      placeholder.remove?.();
+      if (typeof thumb.insertBefore === "function") {
+        thumb.insertBefore(image, thumb.firstChild || null);
+      } else {
+        thumb.appendChild(image);
+      }
+    } catch (error) {
+      const label = placeholder.firstChild;
+      if (label) label.textContent = "Preview unavailable";
+      console.warn("[FilmAuteurStudio] blocking preview unavailable", error);
+    }
+  }
+}
+
+async function renderBlockingDetail(node, shot) {
+  const state = node._h3t;
+  const host = state.paneBlocking;
+  const signature = `${shot.id}|${Number(shot.duration) || 0}`;
+  if (state.blockingShotId === signature
+      && (state.blockingEditor || state.blockingCreating)) return;
+  let module;
+  try {
+    module = await blockingModule(node);
+  } catch (error) {
+    state.blockingOpen = "";
+    host.textContent = "";
+    host.appendChild(el("div", "h3t-blocking-empty",
+      `The Blocking viewport could not load: ${error?.message || error}`));
+    return;
+  }
+  // The picker may have moved, or the view rebuilt while three.js loaded.
+  if (state.blockingOpen !== shot.id || state.paneBlocking !== host) return;
+  destroyBlockingEditor(state);
+  if (host.dataset) host.dataset.blockingGrid = "";
+  host.textContent = "";
+  const head = el("div", "h3t-blocking-detail-head");
+  const back = el("button", "h3t-blocking-back", "← All shots");
+  back.type = "button";
+  back.title = "Back to the blocking bins";
+  back.addEventListener("click", () => {
+    state.blockingOpen = "";
+    if (host.dataset) host.dataset.blockingGrid = "";
+    void renderBlocking(node);
+  });
+  head.appendChild(back);
+  head.appendChild(el("b", "h3t-blocking-detail-title", blockingShotLabel(shot)));
+  const summary = blockingBinSummary(shot);
+  if (summary.line) {
+    head.appendChild(el("span", "h3t-blocking-detail-meta", summary.line));
+  }
+  head.appendChild(el("span", "h3t-blocking-detail-hint",
+    "Duration is the shot's own; edit motion and keyframes here"));
+  host.appendChild(head);
+  const stage = el("div", "h3t-blocking-detail");
+  host.appendChild(stage);
+  if (!shot.blocking || typeof shot.blocking !== "object") {
+    shot.blocking = { prompt: blockingShotPrompt(shot), built: "studio" };
+  }
+  if (!blockingSceneReady(shot.blocking.scene)) {
+    // The server gives every planned shot a scene. An older project, or a
+    // publish that carried only the prompt, still opens the generated setup
+    // here instead of a neutral default with no framing and no motion.
+    try {
+      const data = await blockingInitialData(node, shot);
+      shot.blocking.scene = data.scene;
+      shot.blocking.prompt = data.prompt || blockingShotPrompt(shot);
+      shot.blocking.built = "heuristic";
+      shot.blocking.version = 4;
+      if (data.beats) shot.blocking.beats = data.beats;
+      if (data.fingerprints) Object.assign(shot.blocking, data.fingerprints);
+      delete shot.blocking.edited;
+    } catch (error) {
+      shot.blocking.scene = module.defaultBlockingScene();
+      shot.blocking.built = shot.blocking.built || "studio";
+      console.warn("[FilmAuteurStudio] blocking setup could not be generated", error);
+    }
+    scheduleWrite(node);
+    if (state.blockingOpen !== shot.id || state.paneBlocking !== host) return;
+  }
+  state.blockingShotId = signature;
+  state.blockingCreating = true;
+  // The editor saves into the shot it was opened for. A late debounced write
+  // after the bin changed must not restage another shot.
+  const editingId = shot.id;
+  let editor;
+  try {
+    editor = await module.createBlockingEditor({
+      host: stage,
+      scene: shot.blocking.scene,
+      duration: Number(shot.duration) || 5,
+      async onReset() {
+        const current = (state.project?.shots || [])
+          .find((entry) => entry.id === editingId);
+        const data = await blockingInitialData(node, current || shot);
+        if (current) {
+          current.blocking = {
+            ...(current.blocking || {}),
+            scene: data.scene,
+            prompt: data.prompt || blockingShotPrompt(current),
+            built: "heuristic",
+            version: 4,
+            ...(data.beats ? { beats: data.beats } : {}),
+            ...(data.fingerprints || {}),
+          };
+          delete current.blocking.edited;
+          scheduleWrite(node);
+        }
+        return data.scene;
+      },
+      onChange(scene) {
+        const current = (state.project?.shots || [])
+          .find((entry) => entry.id === editingId);
+        if (!current) return;
+        current.blocking = {
+          ...(current.blocking || {}),
+          scene,
+          prompt: blockingShotPrompt(current),
+          built: current.blocking?.built || "studio",
+          version: current.blocking?.version || 4,
+          // A legacy record has no fingerprints, so this marker is what tells
+          // a later one-time upgrade to keep this setup whole.
+          edited: true,
+        };
+        scheduleWrite(node);
+        if (state.blockingStatus) {
+          state.blockingStatus.textContent = "Blocking saved; this shot's storyboard and clip re-render on their next run.";
+        }
+      },
+      onStatus(text) {
+        if (state.blockingStatus) state.blockingStatus.textContent = String(text || "");
+      },
+    });
+  } catch (error) {
+    state.blockingCreating = false;
+    state.blockingShotId = "";
+    host.textContent = "";
+    host.appendChild(el("div", "h3t-blocking-empty",
+      `The Blocking viewport could not start: ${error?.message || error}`));
+    return;
+  }
+  state.blockingCreating = false;
+  // Back to the bins while three.js was starting: the stage is detached and
+  // the editor must not install itself into it.
+  if (state.blockingOpen !== editingId || state.paneBlocking !== host
+      || stage.isConnected === false) {
+    editor.destroy();
+    return;
+  }
+  state.blockingEditor = editor;
+  if (state.blockingStatus) {
+    state.blockingStatus.textContent = `Editing ${blockingShotLabel(shot)} · saved as you go`;
+  }
+}
 
 function renderReferences(node) {
   renderReferenceTab(node, "references", node._h3t.paneRefs);
@@ -10039,6 +10861,8 @@ function toggleStudioExpanded(node) {
   }
   const parent = state.root.parentNode;
   if (!parent) return;
+  // The overlay restores every control the launch card hides.
+  setStudioCollapsed(node, false);
   const host = el("div", "h3t-expanded");
   host.dataset.role = "expanded-studio";
   state.studioHome = { parent, nextSibling: state.root.nextSibling || null };
@@ -10096,8 +10920,29 @@ function collapseStudioExpanded(node) {
     }
   }
   host.remove();
+  // Back on the canvas the node is a launch card again.
+  setStudioCollapsed(node, true);
   updateStudioProgressView(node);
   requestAnimationFrame(() => scheduleDraw(node));
+}
+
+// Without the overlay the node body is only a launch card: the studio controls
+// hide and the large button fills the small rectangle. The node size follows
+// the button, so the card cannot stretch into the old full-editor body.
+function setStudioCollapsed(node, collapsed) {
+  const state = node?._h3t;
+  if (!state?.root) return;
+  const next = Boolean(collapsed);
+  if (next && state.studioHost) return;
+  state.collapsed = next;
+  state.root.dataset.collapsed = next ? "1" : "0";
+  if (state.launchButton) state.launchButton.hidden = !next;
+  if (!next) return;
+  if (typeof node.setSize === "function") node.setSize(studioLaunchSize(node));
+  // The card is a fixed launch target, not a resizable editor body.
+  node.resizable = false;
+  if (node.flags) node.flags.resizable = false;
+  app.graph?.setDirtyCanvas?.(true, true);
 }
 
 // A compact percentage ring mirrors the progress bars the expanded studio or
@@ -10621,8 +11466,8 @@ async function saveProjectFile(node) {
 
 // The save route records the prompts of a shot that has neither a planned nor
 // a last-render one, and returns them after writing the file. Merge them into
-// the copy the editor shows (and the workflow's project_json) without asking
-// for another save: the file already holds this text.
+// the copy the editor shows (and the live project_json) without asking for
+// another save: the file already holds this text.
 function applySavedPlannedPrompts(node, shots) {
   const state = node?._h3t;
   if (!state?.project || !mergePlannedPrompts(state.project, shots)) return;
@@ -11608,6 +12453,8 @@ function buildUI(node) {
     renderStatus: null,
     queueAllButton: null,
     expandButton: null,
+    launchButton: null,
+    collapsed: false,
     domWidget: null,
     studioHost: null,
     studioHome: null,
@@ -11694,6 +12541,7 @@ function buildUI(node) {
 
   const root = el("div", "h3t-root");
   root.innerHTML = `
+    <button class="h3t-launch" data-act="launch" type="button" title="Open the studio in the full window">Launch Studio</button>
     <div class="h3t-head">
       <div class="h3t-head-left">
         <button class="h3t-manager-open" data-act="open-manager" type="button" title="Create, open or delete film projects">Project Manager</button>
@@ -11918,6 +12766,7 @@ function buildUI(node) {
   `;
   state.root = root;
   state.expandButton = root.querySelector('[data-act="expand"]');
+  state.launchButton = root.querySelector('[data-act="launch"]');
   state.settingsButton = root.querySelector('[data-act="settings"]');
   state.progressRing = root.querySelector(".h3t-progress-ring");
   state.progressLabel = root.querySelector(".h3t-progress-pct");
@@ -12058,6 +12907,13 @@ function buildUI(node) {
   });
   if (domWidget) domWidget.serialize = false;
   state.domWidget = domWidget;
+  // The saved workflow stores the project folder, not the whole film inside it.
+  const originalSerialize = node.onSerialize;
+  node.onSerialize = function onSerialize(info) {
+    const result = originalSerialize?.apply(this, arguments);
+    stubWorkflowProjectValues(node, info);
+    return result;
+  };
   // Every declared setting is drawn in its tab; the native widget stays in the
   // node only as the serialized value behind the control.
   for (const widgetItem of node.widgets || []) {
@@ -12227,6 +13083,11 @@ function buildUI(node) {
     requestReplan(node);
   });
   state.expandButton?.addEventListener("click", () => toggleStudioExpanded(node));
+  state.launchButton?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    toggleStudioExpanded(node);
+  });
   bindStudioProgress(node);
   state.queueAllButton?.addEventListener("click", () => void queueNodeAction(node, "render"));
   state.cancelButton?.addEventListener("click", () => void cancelQueue(node));
@@ -12312,7 +13173,32 @@ function buildUI(node) {
       driveMode.value = "Same as script";
     }
     const loaded = readProject(node);
-    if (loaded && Array.isArray(loaded.shots)) {
+    const stub = isWorkflowProjectStub(loaded) ? loaded : null;
+    let hydrateProject = "";
+    if (stub) {
+      // A graph snapshot (undo, or a tab restored in this page) can name the
+      // film that is already open here. Keep its newer edits instead of
+      // replacing them with an older project file.
+      const livePath = String(state.project?.project_path || "").trim();
+      if (state.loaded && livePath && sameProjectPath(livePath, stub.project_path)) {
+        state.fileError = "";
+        writeProject(node);
+      } else {
+        // The workflow names the project folder; its film is in the file there.
+        // Keep the pointer until the file arrives, and never write an empty
+        // plan over it: a failed load leaves the manager open with its error.
+        state.saveToken += 1;
+        state.loaded = false;
+        state.project = mergeProject(
+          { name: stub.name || "", project_path: stub.project_path },
+          [],
+          Number(widget(node, "fps")?.value ?? 24) || 24,
+        );
+        state.selected = null;
+        state.zoom = state.project.zoom;
+        hydrateProject = stub.project_path;
+      }
+    } else if (loaded && Array.isArray(loaded.shots)) {
       state.project = loaded;
       // A workflow's project is loaded after its widgets, so the tab's mode is
       // known here: reconcile a pre-collapse scene project before the first
@@ -12344,9 +13230,16 @@ function buildUI(node) {
     setTimeout(() => void migrateLoadedAssetNames(node), 0);
     renderAll(node);
     setManagerOpen(node, !state.loaded);
-    // A workflow copy can open without the project's locked write record; the
-    // project file in its folder still holds the screenplay and its lists.
-    void recoverLockedWrite(node);
+    if (hydrateProject) {
+      // Opening a workflow that names a project folder loads that film back.
+      void loadProject(node, hydrateProject);
+    } else {
+      // A workflow copy can open without the project's locked write record; the
+      // project file in its folder still holds the screenplay and its lists.
+      void recoverLockedWrite(node);
+    }
+    // A saved workflow opens as the launch card, never as the old editor body.
+    setStudioCollapsed(node, true);
     return result;
   };
 
@@ -12410,6 +13303,11 @@ function buildUI(node) {
   renderAll(node);
   // A project must be created or opened before the rest of the node is usable.
   if (!state.loaded) setManagerOpen(node, true);
+  // The canvas node is a launch card; the studio opens in the overlay.
+  setStudioCollapsed(node, true);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => setStudioCollapsed(node, true));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -12651,6 +13549,10 @@ export {
   adjustShotEdge,
   buildGenerateBar,
   buildPane,
+  TAB_HELP,
+  blockingShotPrompt,
+  blockingBinSummary,
+  buildBlockingGrid,
   buildShotPromptsButton,
   CONTROL_LABELS,
   adoptProject,
@@ -12778,6 +13680,9 @@ export {
   monitorSourceTime,
   updateMonitor,
   splitShotCamera,
+  workflowProjectStub,
+  isWorkflowProjectStub,
+  stubWorkflowProjectValues,
   varyShotCameras,
   CAMERA_ANGLE_TABLE,
   shotVideoTrack,
@@ -12785,6 +13690,9 @@ export {
   timelineCanvasHeight,
   toggleConnections,
   toggleStudioExpanded,
+  setStudioCollapsed,
+  studioLaunchSize,
+  STUDIO_LAUNCH_SIZE,
   setAssetProgress,
   setStudioProgress,
   undoTimeline,
@@ -12835,6 +13743,7 @@ export {
   workflowId,
   writePreviewHtml,
   writePreviewScript,
+  previewKeepsFormatting,
   writeProject,
   xForTime,
 };

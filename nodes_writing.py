@@ -25,7 +25,7 @@ import sys
 _SCREENPLAY_RUN = threading.local()
 
 
-_SCRIPT_OVERRIDE_MODES = ("off", "text", "audio")
+_SCRIPT_OVERRIDE_MODES = ("off", "story", "text", "audio")
 
 _LOCAL_LLM_PREFIX = "Local: "
 
@@ -504,7 +504,7 @@ def _script_override_mode(value):
         return "text" if value else "off"
     mode = str(value or "off").strip().lower()
     if mode not in _SCRIPT_OVERRIDE_MODES:
-        raise ValueError("script_override_mode must be off, text, or audio")
+        raise ValueError("script_override_mode must be off, story, text, or audio")
     return mode
 
 
@@ -2156,7 +2156,7 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 8. Zero Meta-References (CRITICAL): never refer to other shots by number and never write "as seen in Shot 1". In `action` and `continuity`, explicitly state every active character's posture, spatial coordinates and the lighting condition so each shot is unambiguous.
 9. One Shot = One Continuous Take: describe no timestamps, cuts or dissolves inside a shot; a cut starts a new shot.
 10. On-Screen Text Rule: any text readable on screen (signs, labels, banners, UI) must be enclosed in standard English double quotes inside `action` and enumerated exactly.
-11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
+11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Inside the quotes write the character's real name, never a `<Subject N>` label: a name that is only spoken is not a person in the frame. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
 12. Fixed vs Variable Mapping: begin `continuity` with `FIXED:` (the assets, postures, positions and lighting that must remain consistent, including those carried over from the 3 preceding shots) followed by `VARIABLE:` (what changes in this shot, including what the 3 following shots will expect). Write each half as shot-local state a camera can see (posture, position in frame, wardrobe state, prop in hand, light direction, screen direction) in about 25 words; never restate an asset's face, hair, body or build, because appearance lives in the subject definitions.
 13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
 14. Dynamic Shot Duration: set `duration_seconds` to an integer of at least @@MIN@@ seconds, proportional to the visual action and spoken dialogue. There is no maximum duration; do not truncate a shot or dialogue to fit a time cap. Target roughly 60 seconds per formatted screenplay page (about 55 screenplay lines), with dialogue paced at a natural speaking rate and holds/actions allowed time as needed.
@@ -2191,7 +2191,7 @@ Write each asset's EXACT registry NAME in UPPERCASE every time you refer to it; 
 3. Split the shot into beats of roughly two to three seconds: about one beat per 2-3 seconds of duration (a 5-second shot gets 2-3 beats, a 12-second shot 4-6). Each beat is one observable action clause of roughly 8-20 words in present tense: what an asset does, where it moves, and the intention or feeling that drives it (a breath before a line, a weight shift, a beat of hesitation, a glance). Never re-state a pose an earlier beat already holds: describe the change or the sustained behaviour instead.
 4. Beats are micro-direction inside ONE continuous shot: never write timestamps in the prose, never mention shots or cuts, never write "the camera cuts to", and do not repeat camera moves the `camera` field already covers.
 5. Name the assets on screen on the first beat of the shot and whenever a beat changes who is acting; a beat that continues the same action does not need to repeat every name. Describe positions as explicit spatial relationships (e.g., "at frame-left"), and keep postures and positions consistent with the neighboring beats.
-6. Dialogue: write each spoken line verbatim inside its beat as `SPEAKER NAME says: "exact line"`; for a voiceover write `SPEAKER NAME says in an off-screen voiceover: "exact line"` and, if the speaker is visible on screen, add "while their lips remain completely closed" right after the line. The software converts these to the official speaker-ID syntax. Keep the same speaker spelled the same way every time. Each line is delivered exactly once in the whole sequence: never repeat it in another shot's beats and never anticipate it before its own shot.
+6. Dialogue: write each spoken line verbatim inside its beat as `SPEAKER NAME says: "exact line"`; for a voiceover write `SPEAKER NAME says in an off-screen voiceover: "exact line"` and, if the speaker is visible on screen, add "while their lips remain completely closed" right after the line. Inside the quotes write the speaker's and any named person's real name, never a `<Subject N>` label: a name that is only spoken is not a person on screen. The software converts these to the official speaker-ID syntax. Keep the same speaker spelled the same way every time. Each line is delivered exactly once in the whole sequence: never repeat it in another shot's beats and never anticipate it before its own shot.
 7. Any text readable on screen goes in standard English double quotes, spelled exactly.
 8. Never refer to other shots by number and never use the vertical bar character.
 
@@ -2229,6 +2229,94 @@ _LOC_PREFIX_RE = re.compile(
 
 def _norm(s):
     return re.sub(r"\s+", " ", str(s or "")).strip().upper()
+
+
+# Names that identify one asset. The Screenwriter merges the manual lists with
+# what the screenplay extraction found, so "TV Set" must not become a second
+# prop beside "Television Set" and "Leather Briefcase" must not sit beside
+# "Briefcase". Characters are identities: only the same normalized name
+# (parentheticals such as "(30s)" aside) is the same person, so "Sebastian"
+# and "Sebastian Cole" stay separate. Props and locations keep the looser
+# matching, where a one-word name absorbs a longer name only when that word is
+# specific enough to identify one thing.
+_NAME_ARTICLES = {"THE", "A", "AN"}
+_NAME_ABBREVIATIONS = {"TV": "TELEVISION", "TELE": "TELEVISION", "FRIDGE": "REFRIGERATOR"}
+_NAME_MIN_SINGLE_WORD = 8
+_LOCATION_TIME_RE = re.compile(
+    r"\s*[-\u2013\u2014]\s*(?:MOMENTS LATER|DAY|NIGHT|MORNING|EVENING|DUSK|DAWN|CONTINUOUS|LATER)\s*$",
+    re.IGNORECASE,
+)
+_LOCATION_SUFFIX_RE = re.compile(r"\s+(?:ENVIRONMENT|EXTERIOR|INTERIOR)\s*$", re.IGNORECASE)
+_NAME_TV_RE = re.compile(r"T\.?V\.?(?![A-Z0-9])")
+
+
+def _asset_name_tokens(kind, name):
+    text = _norm(name)
+    if not text:
+        return []
+    if kind == KIND_LOCATION:
+        text = _LOC_PREFIX_RE.sub("", text)
+        text = _LOCATION_TIME_RE.sub("", text)
+        text = _LOCATION_SUFFIX_RE.sub("", text)
+    text = re.sub(r"\([^)]*\)", " ", text)
+    text = _NAME_TV_RE.sub(" TV ", text)
+    text = text.replace("&", " AND ")
+    text = re.sub(r"[^A-Z0-9]+", " ", text)
+    return [
+        _NAME_ABBREVIATIONS.get(word, word)
+        for word in text.split()
+        if word and word not in _NAME_ARTICLES
+    ]
+
+
+def _asset_names_similar(kind, left, right):
+    first = _asset_name_tokens(kind, left)
+    second = _asset_name_tokens(kind, right)
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    if kind == KIND_CHARACTER:
+        return False
+    # Two distinctive shared words are a second spelling of the same object
+    # (RUSTIC JACK-BOX / JACK-IN-THE-BOX). One shared word is not enough: a
+    # red car and a blue car stay two props.
+    shared = set(first) & set(second)
+    if kind in (KIND_PROP, KIND_LOCATION) and len(shared) >= 2 \
+            and any(len(word) >= 4 for word in shared):
+        return True
+    short, long = (first, second) if len(first) <= len(second) else (second, first)
+    if not set(short).issubset(set(long)):
+        return False
+    if len(short) >= 2:
+        return True
+    return len(short[0]) >= _NAME_MIN_SINGLE_WORD
+
+
+def _merge_named_entries(kind, *entry_lists):
+    """One entry per asset, keeping the order the screenplay introduced.
+
+    A later duplicate's description fills the entry it duplicates, so an
+    authored list can add detail without adding a second asset.
+    """
+    merged = []
+    for entries in entry_lists:
+        for name, description in entries or ():
+            clean_name = str(name or "").strip()
+            if not clean_name:
+                continue
+            clean_description = str(description or "").strip()
+            match = next(
+                (item for item in merged if _asset_names_similar(kind, item[0], clean_name)),
+                None,
+            )
+            if match is None:
+                merged.append([clean_name, clean_description])
+            elif clean_description and not match[1]:
+                # The extraction's own description wins; an authored duplicate
+                # only fills a gap instead of replacing the script's profile.
+                match[1] = clean_description
+    return [(name, description) for name, description in merged]
 
 
 def _akey(asset):
@@ -2571,20 +2659,22 @@ def _continuity_clause(shot, max_words=28):
     return _short_desc(text, max_words)
 
 
-def _shot_prompt_line(number, camera, action, continuity=""):
-    """'[Shot N] <camera phrase> as <action>' — one shot-list line in MiniMax-H3 phrasing."""
+def _shot_prompt_line(number, camera, action, continuity="", heading=""):
+    """'[Shot N] [scene heading.] <camera phrase> as <action>' — one H3 shot-list line."""
     body = _lower_first(_collapse(action).strip(" ."))
+    head = _collapse(heading).strip(" .")
+    prefix = f"{head}. " if head else ""
     cam = _collapse(camera).strip(" .")
     if not cam:
-        line = f"[Shot {number}] {body}."
+        line = f"[Shot {number}] {prefix}{body}."
     else:
         cam = _lower_first(cam)
         if re.match(r"^(?:the\s+camera|the\s+shot|camera)\b", cam):
             lead = cam[0].upper() + cam[1:]
-            line = f"[Shot {number}] {lead}. {body[0].upper() + body[1:]}." if body else f"[Shot {number}] {lead}."
+            line = f"[Shot {number}] {prefix}{lead}. {body[0].upper() + body[1:]}." if body else f"[Shot {number}] {prefix}{lead}."
         else:
             lead = cam if re.match(r"^(?:a|an|the)\b", cam) else f"{'an' if cam[0].lower() in 'aeiou' else 'a'} {cam}"
-            line = f"[Shot {number}] {lead} as {body}." if body else f"[Shot {number}] {lead}."
+            line = f"[Shot {number}] {prefix}{lead} as {body}." if body else f"[Shot {number}] {prefix}{lead}."
     keep = _collapse(continuity).strip(" .;,")
     if keep:
         line += f" Continuity holds: {_lower_first(keep)}."
@@ -2595,8 +2685,12 @@ def _definition_line(asset, label, traits):
     """One '<Subject n> is NAME in <Picture|Video n>, traits.' line of subject_definitions."""
     traits = str(traits or "").strip(" .")
     if asset["kind"] == KIND_LOCATION:
-        # written without the INT./EXT. prefix so name-based image filters do not match a location
-        loc_name = asset["aliases"][0] if asset["aliases"] else asset["name"]
+        # written without the INT./EXT. prefix or the time so a name-based
+        # image filter does not match a location, and without an old alias:
+        # a renamed location must show its unique current name here.
+        loc_name = _LOCATION_TIME_RE.sub(
+            "", _LOC_PREFIX_RE.sub("", asset["name"]),
+        ).strip() or asset["name"]
         head = f"{label['subject']} is the {loc_name} environment in {label['source']}"
     else:
         head = f"{label['subject']} is {asset['name']} in {label['source']}"
@@ -2682,14 +2776,230 @@ class _Registry:
         return loose[0] if len(loose) == 1 else None
 
     def collisions(self):
-        """Names contained in other names confuse substring-based reference filters."""
-        out = []
+        """Names contained in other names, and exact names shared by assets of
+        different kinds, confuse substring-based reference filters."""
+        out, seen = [], set()
         pool = self.ordered()
         for a in pool:
             for b in pool:
-                if a is not b and a["name"] != b["name"] and a["name"] in b["name"]:
-                    out.append((a["name"], b["name"]))
+                if a is b:
+                    continue
+                if a["name"] == b["name"]:
+                    if a["kind"] != b["kind"]:
+                        pair = (a["name"], b["name"])
+                        if pair not in seen:
+                            seen.add(pair)
+                            out.append(pair)
+                    continue
+                if a["name"] in b["name"]:
+                    pair = (a["name"], b["name"])
+                    if pair not in seen:
+                        seen.add(pair)
+                        out.append(pair)
         return out
+
+    def resolve_collisions(self):
+        """Give every asset a name no other asset's name contains.
+
+        Reference filters match names as substrings, so JACK and
+        JACK-IN-THE-BOX would attach both images. When a prop or a location
+        contains a character's name, keep the character and rename the longer
+        asset: a character's name is a script cue, a voice key and a blocking
+        key, so it must stay exact. An exact name shared by different kinds
+        keeps the character over a prop or location, and keeps a location over
+        a prop; the other asset takes its kind name (PROP or LOCATION). Other
+        collisions rename the contained asset with its kind. Every distinct
+        old name stays an alias, so the screenplay still resolves. The rename
+        happens before the shot list and the project lists are built, so later
+        sections never see the pair.
+        """
+        labels = {
+            KIND_CHARACTER: "CHARACTER",
+            KIND_PROP: "PROP",
+            KIND_LOCATION: "LOCATION",
+        }
+        renames = []
+        for _ in range(50):
+            pairs = self.collisions()
+            if not pairs:
+                break
+            short_name, long_name = pairs[0]
+            if short_name == long_name:
+                # Exact cross-kind name: the character keeps its exact key,
+                # and the prop or location takes its kind name. Do not keep
+                # the old name as an alias: it is the character's own name and
+                # would point the reference matcher back at the character.
+                character = next(
+                    (a for a in self._assets
+                     if a["name"] == short_name and a["kind"] == KIND_CHARACTER),
+                    None,
+                )
+                prop = next(
+                    (a for a in self._assets
+                     if a["name"] == short_name and a["kind"] == KIND_PROP),
+                    None,
+                )
+                location = next(
+                    (a for a in self._assets
+                     if a["name"] == short_name and a["kind"] == KIND_LOCATION),
+                    None,
+                )
+                if character is not None:
+                    target = prop or location
+                elif location is not None:
+                    # No character: a place is a stronger name than an object.
+                    target = prop
+                else:
+                    target = None
+                if target is None:
+                    break
+                label = labels.get(target["kind"], str(target["kind"]).upper())
+                old_name, old_display = target["name"], target["display"]
+                new_name, new_display = label, label.title()
+                taken = {a["name"] for a in self._assets if a is not target}
+                base, count = new_name, 2
+                while new_name in taken:
+                    new_name = f"{base} {count}"
+                    new_display = f"{new_display} {count}"
+                    count += 1
+                target["name"] = new_name
+                target["display"] = new_display
+                target["aliases"] = [
+                    alias for alias in target["aliases"]
+                    if _norm(alias) != short_name
+                ]
+                renames.append(
+                    (old_name, old_display, new_name, new_display, target["kind"]),
+                )
+                continue
+            short = next(a for a in self._assets if a["name"] == short_name)
+            long = next(a for a in self._assets if a["name"] == long_name)
+            if (short["kind"] == KIND_CHARACTER
+                    and long["kind"] in (KIND_PROP, KIND_LOCATION)):
+                old_name, old_display = long["name"], long["display"]
+                new_name, new_display = self._renamed_long_asset(long, short)
+                if new_name:
+                    taken = {a["name"] for a in self._assets if a is not long}
+                    base, count = new_name, 2
+                    while new_name in taken:
+                        new_name = f"{base} {count}"
+                        new_display = f"{new_display} {count}"
+                        count += 1
+                    long["name"] = new_name
+                    long["display"] = new_display
+                    # A prefix-stripped location alias can equal the
+                    # character's name; drop it so the matcher keeps the
+                    # character's cue on the character.
+                    long["aliases"] = [
+                        alias for alias in long["aliases"]
+                        if _norm(alias) != short["name"]
+                    ]
+                    if old_name not in long["aliases"]:
+                        long["aliases"].append(old_name)
+                    renames.append(
+                        (old_name, old_display, new_name, new_display, long["kind"]),
+                    )
+                    continue
+            label = labels.get(short["kind"], str(short["kind"]).upper())
+            old_name, old_display = short["name"], short["display"]
+            new_name = f"{old_name} ({label})"
+            if new_name == old_name:
+                break
+            short["name"] = new_name
+            short["display"] = f"{old_display} ({label})"
+            if old_name not in short["aliases"]:
+                short["aliases"].append(old_name)
+            renames.append(
+                (old_name, old_display, new_name, short["display"], short["kind"]),
+            )
+        return renames
+
+    @staticmethod
+    def _renamed_long_asset(asset, short):
+        """A prop or location name with a character's name removed."""
+        label = "PROP" if asset["kind"] == KIND_PROP else "LOCATION"
+
+        def without(text):
+            cleaned = _name_without(text, short["display"])
+            return _name_without(cleaned, short["name"])
+
+        if asset["kind"] == KIND_LOCATION:
+            working = str(asset["display"] or asset["name"]).strip()
+            prefix = ""
+            match = _LOC_PREFIX_RE.match(working)
+            if match:
+                prefix = match.group(0)
+                working = working[match.end():]
+            suffix = ""
+            match = _LOCATION_TIME_RE.search(working)
+            if match:
+                suffix = working[match.start():]
+                working = working[:match.start()]
+            core = without(working) or label.title()
+            new_display = _norm(f"{prefix}{core}{suffix}")
+            new_name = new_display
+        else:
+            new_display = without(asset["display"] or asset["name"]) or label.title()
+            new_name = _norm(new_display) or label
+        if short["name"].casefold() in new_name.casefold():
+            new_display, new_name = label.title(), label
+        return new_name, new_display
+
+
+def _name_without(text, name):
+    """A name with another asset's name and its possessive removed."""
+    source = str(text or "")
+    if name:
+        # Remove the name as a word, not as a piece of a longer word: JACK in
+        # RUSTIC JACK-BOX goes, JACK in JACKET stays and falls back below.
+        pattern = r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(str(name))
+        source = re.sub(pattern, " ", source, flags=re.IGNORECASE)
+    source = re.sub(r"['\u2019]s\b", " ", source, flags=re.IGNORECASE)
+    source = re.sub(r"\s*[-\u2013\u2014/]+\s*", " ", source)
+    source = re.sub(r"[^A-Za-z0-9 ]+", " ", source)
+    source = re.sub(r"\s+", " ", source).strip()
+    words = source.split()
+    stop = {"A", "AN", "THE", "IN", "ON", "AT", "OF", "BY", "WITH", "FROM", "TO"}
+    while words and words[0].upper() in stop:
+        words.pop(0)
+    return " ".join(words)
+
+
+def _rename_asset_headers(entries, renames, kind):
+    """Rewrite one asset list's headers for the renames of that kind.
+
+    The writer applies the whole rename list to each list, so the kind check
+    stops a prop or location rename from changing a character's ``Name:``
+    header.
+    """
+    prefixes = {
+        KIND_CHARACTER: "Name: ",
+        KIND_PROP: "Object Name: ",
+        KIND_LOCATION: "Location Name: ",
+    }
+    prefix = prefixes.get(kind)
+    if not prefix:
+        return entries
+    for _old_name, old_display, _new_name, new_display, renamed_kind in renames:
+        if renamed_kind != kind:
+            continue
+        for index, entry in enumerate(entries):
+            first, sep, rest = str(entry).partition("\n")
+            if first == prefix + old_display:
+                entries[index] = first.replace(
+                    old_display, new_display, 1,
+                ) + sep + rest
+    return entries
+
+
+def _apply_asset_renames(character_entries, prop_entries, location_entries, renames):
+    """Rewrite each asset list with the renames of its own kind."""
+    for entries, kind in (
+        (character_entries, KIND_CHARACTER),
+        (prop_entries, KIND_PROP),
+        (location_entries, KIND_LOCATION),
+    ):
+        _rename_asset_headers(entries, renames, kind)
 
 
 def _compile_matcher(assets):
@@ -2751,7 +3061,13 @@ def _label_preview(registry, assets, include_palette=False):
 # =============================================================================
 #  Text utilities
 # =============================================================================
-_DIALOGUE_RE = re.compile(r"(<d>.*?</d>)", re.DOTALL | re.IGNORECASE)
+# A spoken line is dialogue whether it is wrapped in <d> tags or in quotes.
+# A name inside it is being said, not cited on screen: it keeps its real name
+# instead of becoming a <Subject N> label.
+_DIALOGUE_RE = re.compile(
+    r"(<d>.*?</d>|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d)",
+    re.DOTALL | re.IGNORECASE,
+)
 _SUBJ_RE = re.compile(r"<Subject\s+(\d+)>", re.IGNORECASE)
 _SRC_RE = re.compile(r"<(?:Picture|Video|Audio)\s+\d+>", re.IGNORECASE)
 _BULLET_RE = re.compile(r"^\s*(?:[-*\u2022]+|\d+[.)])\s*")
@@ -3374,8 +3690,14 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
         action = _shot_list_action(shot)
         if not action:
             warnings.append(f"shot {number} has no action text; its line carries only the camera")
+        heading = _collapse(shot.get("heading") or "").strip(" .")
+        # A legacy action that already opens with its heading must not get it
+        # a second time.
+        if heading and _SCENE_HEADING_RE.match(str(shot.get("action") or "")):
+            heading = ""
         shot_lines.append(_shot_prompt_line(
-            number, L(_collapse(shot.get("camera") or "")), L(action), L(_continuity_clause(shot))))
+            number, L(_collapse(shot.get("camera") or "")), L(action),
+            L(_continuity_clause(shot)), heading=heading))
 
     style_text = _collapse(style)
     if palette:
@@ -3635,6 +3957,48 @@ def _character_craft_fields():
     return fields
 
 
+_FORMATTED_SCENE_RE = re.compile(
+    r'^(INT\.|EXT\.|INT/EXT\.|EXT/INT\.|INT\./EXT\.|EST\.)', re.IGNORECASE,
+)
+
+
+def _looks_like_formatted_screenplay(text):
+    """True when the text already has a screenplay page's layout.
+
+    A formatted screenplay opens a scene with a scene heading and separates its
+    action and dialogue blocks with blank lines. The writer keeps such text as
+    written: it must not trim its indentation, join its lines or drop its
+    blank-line spacing.
+    """
+    lines = (
+        str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    )
+    headings = 0
+    non_empty = 0
+    blank_lines = 0
+    previous_blank = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            if not previous_blank:
+                blank_lines += 1
+            previous_blank = True
+            continue
+        previous_blank = False
+        non_empty += 1
+        if _FORMATTED_SCENE_RE.match(line):
+            headings += 1
+    return headings >= 1 and non_empty >= 3 and blank_lines >= 1
+
+
+def _formatted_source_screenplay(text):
+    """The supplied text as written when it is already a formatted screenplay."""
+    source = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not _looks_like_formatted_screenplay(source):
+        return ""
+    return source.strip("\n")
+
+
 class ScreenplayFormatterNode:
     @classmethod
     def INPUT_TYPES(cls):
@@ -3652,9 +4016,9 @@ class ScreenplayFormatterNode:
                     "tooltip": "Ollama model name, or a Local: ... entry to run a text-generation model inside ComfyUI. A Local: entry downloads on first use and needs no Ollama server; connecting the optional clip input overrides this."
                 }),
                 "ollama_url": ("STRING", {"default": "http://127.0.0.1:11434"}),
-                "script_override_mode": (["off", "text", "audio"], {
+                "script_override_mode": (["off", "story", "text", "audio"], {
                     "default": "off",
-                    "tooltip": "off uses raw_script; text uses script_override_text; audio transcribes script_override_audio into a screenplay first.",
+                    "tooltip": "Script Mode. off (Writer) uses raw_script, or invents one when it is blank; story (Story Builder) asks the LLM for an original screenplay from the Story Builder fields even when raw_script has text; text (Text File) uses script_override_text; audio (Audio File) transcribes script_override_audio into a screenplay first.",
                 }),
                 "trigger_words": ("STRING", {"default": "", "multiline": False}),
                 "style_preset": (STYLE_PRESET_NAMES, {
@@ -3678,7 +4042,7 @@ class ScreenplayFormatterNode:
                 "raw_script": ("STRING", {
                     "multiline": True,
                     "default": "",
-                    "tooltip": "Leave this blank with script_override_mode set to off and the AI model writes a complete original screenplay on its own: unique characters and a random length, always a full three-act story with a beginning, middle and end, invented to fit the selected style_preset or custom_style. The Structure group supplies the genre, structure, flow, era and premise; any of them left on Auto is randomised. Requires an AI backend (a connected clip, a Local: model, or use_ollama_ai)."
+                    "tooltip": "Leave this blank with script_override_mode set to off and the AI model writes a complete original screenplay on its own: unique characters and a random length, always a full three-act story with a beginning, middle and end, invented to fit the selected style_preset or custom_style. The Story Builder mode uses the same generator even when this has text. The Structure group supplies the genre, structure, flow, era and premise; any of them left on Auto is randomised. Requires an AI backend (a connected clip, a Local: model, or use_ollama_ai)."
                 }),
                 # Read by js/screenplay_editor.js: the Character Craft fields each
                 # character row offers, and the Setting choices a location can pick.
@@ -3923,6 +4287,20 @@ class ScreenplayFormatterNode:
         elif override_mode == "text" and script_override_text and script_override_text.strip():
             active_script = script_override_text.strip()
             script_source_name = "Wired External Input (script_override_text)"
+        elif override_mode == "story":
+            # Story Builder ignores the Raw Script box, even when it has text:
+            # the Story Builder fields drive a new screenplay every time.
+            if use_llm:
+                active_script, script_source_name = self._generate_random_screenplay(
+                    ollama_model, ollama_url, style_text, story_brief, target_minutes,
+                    char_dict, prop_dict, loc_dict, source="Story Builder",
+                )
+                generated_by_llm = True
+            else:
+                print("⚠️ [ScreenplayFormatter] script_override_mode is story, but "
+                      "no AI backend is available, so no screenplay can be invented; returning blank outputs.")
+                active_script = ""
+                script_source_name = "Story Builder (no AI backend)"
         else:
             if override_mode == "text":
                 print("⚠️ [ScreenplayFormatter] script_override_mode is text but script_override_text is empty; using raw_script.")
@@ -3932,7 +4310,7 @@ class ScreenplayFormatterNode:
                 if use_llm:
                     active_script, script_source_name = self._generate_random_screenplay(
                         ollama_model, ollama_url, style_text, story_brief, target_minutes,
-                        char_dict, prop_dict, loc_dict,
+                        char_dict, prop_dict, loc_dict, source="blank raw_script",
                     )
                     generated_by_llm = True
                 else:
@@ -3948,6 +4326,14 @@ class ScreenplayFormatterNode:
         print(f"├─ Active Character Profiles: {len(char_dict)}")
         print(f"├─ Active Prop Profiles: {len(prop_dict)}")
         print(f"└─ Active Location Profiles: {len(loc_dict)}")
+
+        # A screenplay that is already laid out keeps that layout in the
+        # returned script: the preview must not condense it or lose its blank
+        # lines. Unformatted text still goes through the block formatter.
+        source_screenplay = _formatted_source_screenplay(active_script)
+        if source_screenplay:
+            print(f"├─ Source Formatting: kept as written "
+                  f"({len(source_screenplay.splitlines())} lines)")
 
         if not active_script:
             print("\n⚠️ [ScreenplayFormatter] Active script is empty. Returning blank outputs.")
@@ -4030,7 +4416,7 @@ class ScreenplayFormatterNode:
             blocks.append(('ACTION', line))
             i += 1
 
-        plain_text = self._to_plain_text(blocks)
+        plain_text = source_screenplay or self._to_plain_text(blocks)
         fountain_text = self._to_fountain(blocks)
         html_markup = self._to_html(blocks)
         print(f"  └─ Complete! Identified and aligned {len(blocks)} screenplay elements.")
@@ -4072,8 +4458,24 @@ class ScreenplayFormatterNode:
         )
         print(f"  └─ Complete! Generated location prompt entries for {len(location_entries)} location(s).")
 
+        # Name-based filters match substrings, and later sections (shot list,
+        # storyboards, blocking, clips) copy the asset names. Resolve the
+        # collisions here, before those sections are built, and carry the new
+        # names into the asset lists the project saves.
+        renames = registry.resolve_collisions()
+        _apply_asset_renames(
+            character_entries, prop_entries, location_entries, renames,
+        )
+        for _old_name, old_display, _new_name, new_display, _kind in renames:
+            print(f"  ├─ [Registry] renamed '{old_display}' to '{new_display}' "
+                  "so no asset name is shared or contained in another.")
         for a, b in registry.collisions():
-            print(f"  ⚠️ [Registry] '{a}' is contained inside '{b}'. Name-based reference filters may attach both; consider renaming.")
+            if a == b:
+                print(f"  ⚠️ [Registry] '{a}' names more than one asset. "
+                      "Name-based reference filters may attach both.")
+            else:
+                print(f"  ⚠️ [Registry] '{a}' is contained inside '{b}'. "
+                      "Name-based reference filters may attach both.")
 
         # -------------------------------------------------------------
         # STEP 5: COLOR PALETTE (base T2VA format; image reference attached to every shot)
@@ -4104,7 +4506,7 @@ class ScreenplayFormatterNode:
         elif output_format == "Fountain Syntax":
             selected_script = fountain_text
         elif output_format == "Print-Ready (US Letter)":
-            selected_script = self._to_print_html(blocks)
+            selected_script = self._to_print_html(blocks, source_screenplay)
 
         # Asset names in generation order: characters -> props -> locations
         asset_list = ", ".join(registry.names())
@@ -4133,12 +4535,13 @@ class ScreenplayFormatterNode:
     # ------------------------------------------------------------------
     def _generate_random_screenplay(self, model, url, style_text="", brief=None,
                                     target_minutes=0, characters=None, props=None,
-                                    locations=None):
-        """Ask the model for an original screenplay when the writer field is blank."""
+                                    locations=None, source="blank raw_script"):
+        """Ask the model for an original screenplay for Writer or Story Builder mode."""
         prompt, info = _random_screenplay_prompt(
             style_text, brief, target_minutes, characters, props, locations,
         )
-        print(f"  ├─ [Random Screenplay] Blank raw_script with override off: asking {model} for an original "
+        label = str(source or "blank raw_script").strip()
+        print(f"  ├─ [Random Screenplay] {label}: asking {model} for an original "
               f"{info['genre']} screenplay ({info['pages']} pages, {info['cast']} speaking characters, {info['shape']})"
               f"{' written to fit the selected style' if _collapse(style_text or '') else ' with no style applied'}...")
         text = self._call_ollama_api(prompt, model, url, timeout=900, num_predict=info["num_predict"])
@@ -4148,10 +4551,10 @@ class ScreenplayFormatterNode:
                                                            style_text=style_text)
         if not cleaned:
             print("  └─ ⚠️ [Random Screenplay] The model returned no screenplay; the script stays empty.")
-            return "", "Text Area (raw_script)"
+            return "", f"{label} (no screenplay)"
         print(f"  └─ [Random Screenplay] Generated an original screenplay: {len(cleaned.splitlines())} lines, "
               f"{len(cleaned)} chars.")
-        return cleaned, f"LLM Original (blank raw_script) - {info['genre']}, {info['pages']} pages"
+        return cleaned, f"LLM Original ({label}) - {info['genre']}, {info['pages']} pages"
 
     def _continue_screenplay_to_length(self, script, info, model, url, style_text=""):
         """Keep writing in parts, carrying the chosen brief and look into every part."""
@@ -4493,12 +4896,9 @@ class ScreenplayFormatterNode:
         if known_only and char_dict:
             # The authored Characters are a closed list for an LLM-written
             # screenplay: extraction must not add anyone the writer invented.
-            profiles = [(name, desc) for name, desc in char_dict.items()]
+            profiles = _merge_named_entries(KIND_CHARACTER, char_dict.items())
         else:
-            known = {_norm(n) for n, _ in profiles}
-            for name, desc in char_dict.items():
-                if _norm(name) not in known:
-                    profiles.append((name, desc))
+            profiles = _merge_named_entries(KIND_CHARACTER, profiles, char_dict.items())
         if not profiles:
             return []
 
@@ -4526,10 +4926,12 @@ class ScreenplayFormatterNode:
             }
 
         entries = []
+        seen = set()
         for name, desc in profiles:
             asset = registry.add(KIND_CHARACTER, name, desc, display=name)
-            if asset is None:
+            if asset is None or _akey(asset) in seen:
                 continue
+            seen.add(_akey(asset))
             body = _clean_block(bodies.get(asset["name"], ""))
             if not body:
                 if use_llm and stage1_text:
@@ -4553,7 +4955,7 @@ class ScreenplayFormatterNode:
         if known_only and known_props:
             # Authored Props are a closed list: skip extraction so the LLM
             # cannot add a prop that was not supplied.
-            raw = [(name, desc) for name, desc in known_props.items()]
+            raw = _merge_named_entries(KIND_PROP, known_props.items())
         elif use_llm:
             print("  ├─ [Prop Pipeline] Running Stage 1: Prop Master Object Extraction...")
             chars = ", ".join(registry.names({KIND_CHARACTER})) or "(none)"
@@ -4567,22 +4969,19 @@ class ScreenplayFormatterNode:
             print("  ├─ Props need LLM extraction; no prop prompts generated (AI stages disabled).")
             return []
 
-        existing = {_Registry._key(KIND_PROP, name) for name, _ in raw}
-        for name, desc in (known_props or {}).items():
-            key = _Registry._key(KIND_PROP, name)
-            if key not in existing:
-                raw.append((name, desc))
-                existing.add(key)
+        raw = _merge_named_entries(KIND_PROP, raw, (known_props or {}).items())
 
         entries = []
+        seen = set()
         for name, desc in raw:
             character = registry.lookup(name, {KIND_CHARACTER})
             if character and character["name"] == _norm(name):
                 print(f"  ├─ ⚠️ Prop '{name}' duplicates a character name; skipped.")
                 continue
             asset = registry.add(KIND_PROP, name, desc, display=self._display_name(name))
-            if asset is None:
+            if asset is None or _akey(asset) in seen:
                 continue
+            seen.add(_akey(asset))
             entries.append(
                 f"Object Name: {asset['display']}\n"
                 f"{_build_prop_entry(asset['display'], desc, tw, style_text)}"
@@ -4628,22 +5027,25 @@ class ScreenplayFormatterNode:
             profiles = _parse_header_entries(res, ["Location Name", "Location", "Scene Name"])
             if not profiles:
                 print("  ├─ ⚠️ Stage 1 returned no parsable locations. Falling back to supplied location definitions...")
+        known_entries = []
+        for name, data in loc_dict.items():
+            where = "interior" if str(data.get("int_ext", "INT")).upper().startswith("INT") else "exterior"
+            desc = f"{str(data.get('description', '')).strip().rstrip('.')} ({where}, {str(data.get('time_of_day', 'DAY')).lower()})"
+            known_entries.append((name, desc))
         # Authored Locations are a closed list for an LLM-written screenplay:
         # use exactly those, and no extracted location that was not supplied.
         if known_only and loc_dict:
-            profiles = []
-        have = {_Registry._key(KIND_LOCATION, n) for n, _ in profiles}
-        for name, data in loc_dict.items():
-            if _Registry._key(KIND_LOCATION, name) not in have:
-                where = "interior" if str(data.get("int_ext", "INT")).upper().startswith("INT") else "exterior"
-                desc = f"{str(data.get('description', '')).strip().rstrip('.')} ({where}, {str(data.get('time_of_day', 'DAY')).lower()})"
-                profiles.append((name, desc))
+            profiles = _merge_named_entries(KIND_LOCATION, known_entries)
+        else:
+            profiles = _merge_named_entries(KIND_LOCATION, profiles, known_entries)
 
         entries = []
+        seen = set()
         for name, desc in profiles:
             asset = registry.add(KIND_LOCATION, name, desc, display=name)
-            if asset is None:
+            if asset is None or _akey(asset) in seen:
                 continue
+            seen.add(_akey(asset))
             text = None
             if use_llm:
                 print(f"  ├─ [Location Pipeline] Running Stage 2 for {asset['name']}...")
@@ -4889,6 +5291,7 @@ class ScreenplayFormatterNode:
                   .replace("@@CHAR_DEFS@@", json.dumps(char_dict)).replace("@@LOC_DEFS@@", json.dumps(loc_dict)))
         shots = []
         current_location = None
+        current_heading = ""
         for page_no, (source_page, formatted_page_lines) in enumerate(pages, 1):
             _check_processing_interrupted()
             source_text = "\n".join(
@@ -4898,6 +5301,24 @@ class ScreenplayFormatterNode:
             page_words = sum(len(block["text"].split()) for block in source_page)
             target_seconds = max(MIN_SHOT_SECONDS,
                                  round(formatted_page_lines * SECONDS_PER_PAGE / SCREENPLAY_PAGE_LINES))
+            # A shot's scene heading is the last heading at or before its source
+            # line on this page. A page that opens mid-scene inherits the heading
+            # of the previous page instead of losing it at the page break.
+            headings_before = []
+            scene_heading = current_heading
+            for source_block in source_page:
+                if source_block["type"] == "SCENE_HEADING":
+                    scene_heading = source_block["text"].upper()
+                headings_before.append((source_block["start_line"], scene_heading))
+
+            def heading_for_source_line(line):
+                found = current_heading
+                for start, value in headings_before:
+                    if start > line:
+                        break
+                    found = value
+                return found
+
             request = (f"{prompt}\n\nSCREENPLAY PAGE {page_no}/{len(pages)}; approximate pacing target {target_seconds}s. "
                        "Use short action paragraphs as likely visual beats; split a paragraph only when it contains distinct sequential visual changes. "
                        "Do not make camera cuts just because there is a new dialogue line; keep a short exchange together when it plays in one setup. Make every shot differ from the shot before it in shot size or camera angle; never repeat both. "
@@ -4937,6 +5358,8 @@ class ScreenplayFormatterNode:
                 page_shots.append({
                     "source_line": min(block["start_line"] for block in content_blocks),
                     "source_text": source_content,
+                    "heading": heading_for_source_line(
+                        min(block["start_line"] for block in content_blocks)),
                     "characters": assets("characters", KIND_CHARACTER), "props": assets("props", KIND_PROP),
                     "locations": locations, "camera": str(obj.get("camera", "")).strip(),
                     "duration": obj.get("duration_seconds"),
@@ -4965,6 +5388,7 @@ class ScreenplayFormatterNode:
                     continue
                 page_shots.append({
                     "source_line": block["start_line"], "source_text": block["text"],
+                    "heading": heading_for_source_line(block["start_line"]),
                     "characters": [], "props": [], "locations": [current_location] if current_location else [],
                     "camera": _continuation_camera(page_shots[-1].get("camera") if page_shots else ""),
                     "duration": MIN_SHOT_SECONDS,
@@ -4972,6 +5396,10 @@ class ScreenplayFormatterNode:
                     "continuity": "FIXED: preserve the current scene state. VARIABLE: show this action beat or dialogue exchange.",
                     "_from_llm": False,
                 })
+
+            for source_block in source_page:
+                if source_block["type"] == "SCENE_HEADING":
+                    current_heading = source_block["text"].upper()
 
             page_shots.sort(key=lambda shot: shot["source_line"])
             raw_durations = [max(MIN_H3_SHOT_SECONDS, self._shot_duration(shot)) for shot in page_shots]
@@ -5030,7 +5458,7 @@ class ScreenplayFormatterNode:
 
     def _shots_from_blocks(self, blocks, aspect, registry):
         shots = []
-        state = {"loc": None, "chars": set(), "desc": [], "dialogue": [], "curr_char": ""}
+        state = {"loc": None, "heading": "", "chars": set(), "desc": [], "dialogue": [], "curr_char": ""}
         char_assets = registry.ordered({KIND_CHARACTER})
         prop_assets = registry.ordered({KIND_PROP})
         loc_assets = registry.ordered({KIND_LOCATION})
@@ -5049,6 +5477,7 @@ class ScreenplayFormatterNode:
                 action = f"{desc} {dialogue}".strip()
             shots.append({
                 "shot": len(shots) + 1, "characters": chars, "props": props, "locations": locs,
+                "heading": state["heading"],
                 "camera": self._camera_sentence(desc),
                 "duration": None, "action": action, "desc": desc, "dialogue": dialogue, "continuity": "", "_from_llm": False,
             })
@@ -5058,6 +5487,7 @@ class ScreenplayFormatterNode:
             if btype == 'SCENE_HEADING':
                 finalize()
                 heading = text.upper()
+                state["heading"] = heading
                 state["loc"] = None
                 for a in loc_assets:
                     if a["key"] in heading or a["name"] in heading:
@@ -5386,9 +5816,16 @@ class ScreenplayFormatterNode:
 
         return "\n".join(formatted_lines)
 
-    def _to_print_html(self, blocks):
-        """Render a paginated US Letter screenplay preview with screenplay typography."""
-        lines = self._to_plain_text(blocks).splitlines()
+    def _to_print_html(self, blocks, source_text=""):
+        """Render a paginated US Letter screenplay preview with screenplay typography.
+
+        When ``source_text`` is given it is a screenplay that is already laid
+        out, so its own lines and blank-line spacing are paginated unchanged.
+        """
+        if source_text:
+            lines = source_text.split("\n")
+        else:
+            lines = self._to_plain_text(blocks).splitlines()
         pages = []
         start = 0
         while start < len(lines):
