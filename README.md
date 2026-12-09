@@ -47,6 +47,9 @@ bottom of that file.
 2. Press **Launch Studio** in the node to open the studio, then open **Screenwriter**, paste or
    write a script, pick genre, structure, flow, style and length, then press
    **Write/Process Screenplay**. Leaving the script empty lets the AI write an original one.
+   A style preset styles the screenplay and the character cards in full. The shared shot prompt
+   gets only its look, and the cast wording goes only on shots that name a character, so the style
+   itself does not add people to an empty shot.
 3. Open **Assets** and press **Generate References**: every character, prop and location gets
    its own image, with a ↻ on each thumbnail to re-roll one. A 📁 on any card or placeholder loads an
    image you already have instead.
@@ -272,6 +275,8 @@ What it can do:
 - **References** — character sheets are four-panel turnarounds (front, side, back, close-up). A
   character is always shown alone with empty hands, so no prop ends up baked into a face or
   wardrobe reference. Locations are shown as an empty set first, then as a ten-second orbit clip.
+  The 243 rendered frames are filtered to every third frame, so the saved location reference is
+  81 frames (3.375 seconds at 24 fps).
   Each character can carry a voice reference: a local audio file, or an AI voice generated and
   locked for that character. The selector sits in the character's own card, under its thumbnail
   and name; its **Load local voice file...** option opens a file browser and copies the chosen
