@@ -4023,7 +4023,9 @@ def _build_prop_entry(display, desc, trigger_words, style_text=""):
             bits.append(s)
     if not f:
         bits = [f"The object is {display}: {str(desc).strip().rstrip('.')}."]
-        look = _style_look(style_text)
+    # A field-style description takes the branch above, so the look is read
+    # outside it: both branches need the style prefix.
+    look = _style_look(style_text)
     style = (f"{look} " if look else "") + (
         f"The full frame shows only this single object in isolation on {PLATE_BACKDROP}, exactly as "
         f"described, with no other items, objects, or people."
