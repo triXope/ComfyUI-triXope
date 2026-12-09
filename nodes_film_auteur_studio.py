@@ -18,8 +18,8 @@ upscaled to 4928x2112, then through DLSS5 1.5x to 7392x3168 and the face
 detailer; Color FX runs only when it is enabled.
 Locations are generated as transient stills using only the character/prop
 references cited by their description, then as ten-second videos using that still
-as the first and last frame with no reference injection; only the filtered
-sixth-frame location reference video is written to disk.
+as the first and last frame with no reference injection; only the location
+reference video, filtered to every third frame, is written to disk.
 Storyboard keyframes are rendered by the same still path, then cut into panels
 polished upscale -> DLSS5 -> face detail with no Color FX. The References and
 Storyboards buttons force a fresh set, while a normal queue generates missing
@@ -137,12 +137,12 @@ MOTION_MODES = ("auto",)
 #: Reference inputs the editor draws as cards, in panel order. The backend
 #: publishes one entry per slot on every queue so the panel is stable.
 #: Fixed location-reference shape: a transient generated still, then 10 seconds
-#: of H3 video using that still as its first and last frame; only the filtered
-#: every-Nth-frame video is stored as the shot reference. Both passes run at the
+#: of H3 video using that still as its first and last frame; only the video
+#: filtered to every third frame is stored as the shot reference. Both passes run at the
 #: render's own aspect_ratio and megapixels, so a location reference matches the
 #: shots it feeds.
 LOCATION_REFERENCE_SECONDS = 10
-LOCATION_REFERENCE_SELECT_EVERY_NTH = 6
+LOCATION_REFERENCE_SELECT_EVERY_NTH = 3
 LOCATION_REFERENCE_SKIP_FIRST_IMAGES = 0
 LOCATION_PIPELINE = "transient-still-filtered-video"
 REFERENCE_IMAGE_ASPECT = "21:9 (Ultrawide)"
@@ -4841,7 +4841,7 @@ def _decode_video_latent(vae, latent):
 
 
 def _filter_location_frames(frames):
-    """Image Batch Selector semantics, fixed by the node: skip 0, keep every 6th."""
+    """Image Batch Selector semantics, fixed by the node: skip 0, keep every 3rd."""
     return frames[
         LOCATION_REFERENCE_SKIP_FIRST_IMAGES::LOCATION_REFERENCE_SELECT_EVERY_NTH
     ]
@@ -8893,7 +8893,7 @@ def _load_video_frames(asset, width=None, height=None, *, last=None, end_seconds
     without decoding the hidden opening. ``first`` stops at the opening frames,
     which turns a location clip into one establishing picture. ``index`` keeps
     one frame of the clip, so a keyframe can take its own viewpoint from a
-    location's orbit. ``sample`` applies the location reference's every-sixth
+    location's orbit. ``sample`` applies the location reference's every-third
     frame filter; pass False for a clip that is being spliced, where every
     original frame has to survive.
     """
