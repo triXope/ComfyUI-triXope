@@ -1001,6 +1001,14 @@ const CSS = `
 .h3t-edit-input:focus{outline:none;border-color:#54749c}
 .h3t-edit-card .h3t-edit-hint{color:#7f8b9d;font-size:10.5px}
 .h3t-edit-status{min-height:14px;color:#e0b36a;font-size:10.5px;line-height:1.35}
+.h3t-error{position:absolute;inset:0;z-index:94;display:none;align-items:center;justify-content:center;background:rgba(6,8,11,.82);padding:18px;box-sizing:border-box}
+.h3t-error[data-open="1"]{display:flex}
+.h3t-error-card{width:min(460px,100%);display:flex;flex-direction:column;gap:9px;background:#171c23;border:1px solid #7a3b3b;border-radius:8px;box-shadow:0 16px 48px rgba(0,0,0,.55);padding:14px 16px}
+.h3t-error-card b{color:#f0b6b6;font-size:13px}
+.h3t-error-card p{margin:0;color:#aab6c8;font-size:11.5px;line-height:1.5}
+.h3t-error-brief{color:#e8eef8;background:#11151b;border:1px solid #2e3644;border-radius:5px;padding:7px 8px;font:11.5px/1.45 ui-monospace,monospace;max-height:150px;overflow:auto;user-select:text}
+.h3t-error-card .h3t-error-type{color:#8d99ab;font-size:10.5px;user-select:text}
+.h3t-error-card .h3t-error-hint{color:#e0b36a;font-size:11px}
 .h3t-dir-dialog{position:absolute;inset:0;z-index:80;display:none;align-items:center;justify-content:center;background:rgba(6,8,11,.82);padding:18px;box-sizing:border-box}
 .h3t-dir-dialog[data-open="1"]{display:flex}
 .h3t-dir-card{width:min(620px,100%);max-height:100%;display:flex;flex-direction:column;background:#171c23;border:1px solid #3a4759;border-radius:8px;box-shadow:0 16px 48px rgba(0,0,0,.55);overflow:hidden}
@@ -11177,6 +11185,7 @@ function bindStudioProgress(node) {
   if (!state || state.progressHandlers) return;
   const handlers = {
     execution_start() {
+      closeStudioError(node);
       setStudioProgress(node, 0);
       setAssetProgress(node, null);
     },
@@ -11218,9 +11227,15 @@ function bindStudioProgress(node) {
       finishStudioProgress(node);
       setAssetProgress(node, null);
     },
-    execution_error() {
+    execution_error(event) {
       hideStudioProgress(node);
       setAssetProgress(node, null);
+      const detail = event?.detail || {};
+      // Another canvas node's failure is not this studio's to report.
+      const ids = Array.isArray(detail.node_id) ? detail.node_id : [detail.node_id];
+      const known = ids.filter((id) => id !== undefined && id !== null && id !== "");
+      if (known.length && !known.some((id) => String(id) === String(node.id))) return;
+      showStudioError(node, detail);
     },
     execution_interrupted() {
       hideStudioProgress(node);
@@ -12110,6 +12125,39 @@ function closeConfirm(node) {
   }
 }
 
+// A failed run keeps the full traceback in ComfyUI's console; the studio shows
+// only a short brief and says where to read the rest.
+const STUDIO_ERROR_BRIEF_LIMIT = 320;
+
+function studioErrorBrief(detail) {
+  const message = String(detail?.exception_message || "").replace(/\s+/g, " ").trim();
+  const type = String(detail?.exception_type || "").replace(/\s+/g, " ").trim();
+  let brief = message || "The run stopped without a message.";
+  if (brief.length > STUDIO_ERROR_BRIEF_LIMIT) {
+    brief = brief.slice(0, STUDIO_ERROR_BRIEF_LIMIT).replace(/[\s,;:.]+$/, "") + "…";
+  }
+  return { brief, type };
+}
+
+function showStudioError(node, detail) {
+  const state = node?._h3t;
+  if (!state?.errorDialog) return;
+  const info = studioErrorBrief(detail);
+  if (state.errorBrief) state.errorBrief.textContent = info.brief;
+  if (state.errorType) {
+    state.errorType.textContent = info.type ? `Error type: ${info.type}` : "";
+    state.errorType.hidden = !info.type;
+  }
+  state.errorDialog.dataset.open = "1";
+  state.errorClose?.focus?.();
+}
+
+function closeStudioError(node) {
+  const state = node?._h3t;
+  if (!state?.errorDialog) return;
+  state.errorDialog.dataset.open = "0";
+}
+
 function requestDeleteProject(node, project) {
   const name = project?.name || "this project";
   openConfirm(node, {
@@ -12652,6 +12700,10 @@ function buildUI(node) {
     editInput: null,
     editStatus: null,
     editTarget: null,
+    errorDialog: null,
+    errorBrief: null,
+    errorType: null,
+    errorClose: null,
     cancelButton: null,
     exportButton: null,
     exportLink: null,
@@ -12884,6 +12936,17 @@ function buildUI(node) {
         </div>
       </div>
     </div>
+    <div class="h3t-error" data-open="0">
+      <div class="h3t-error-card" role="alertdialog" aria-modal="true" aria-label="Run failed">
+        <b class="h3t-error-title">The run failed</b>
+        <p class="h3t-error-type" hidden></p>
+        <div class="h3t-error-brief"></div>
+        <p class="h3t-error-hint">Check the console for more information and the full traceback.</p>
+        <div class="h3t-confirm-actions">
+          <button data-act="error-close" type="button">Close</button>
+        </div>
+      </div>
+    </div>
     <div class="h3t-dir-dialog" data-open="0">
       <div class="h3t-dir-card">
         <div class="h3t-dir-head">
@@ -13061,6 +13124,10 @@ function buildUI(node) {
   state.editTitle = state.editDialog?.querySelector(".h3t-edit-title");
   state.editInput = state.editDialog?.querySelector(".h3t-edit-input");
   state.editStatus = state.editDialog?.querySelector(".h3t-edit-status");
+  state.errorDialog = root.querySelector(".h3t-error");
+  state.errorBrief = state.errorDialog?.querySelector(".h3t-error-brief");
+  state.errorType = state.errorDialog?.querySelector(".h3t-error-type");
+  state.errorClose = state.errorDialog?.querySelector('[data-act="error-close"]');
   state.transitionMenu = root.querySelector(".h3t-transition-menu");
   state.transitionTitle = state.transitionMenu?.querySelector('[data-role="transition-title"]');
   state.contextCut = null;
@@ -13254,6 +13321,17 @@ function buildUI(node) {
     if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
     event.preventDefault();
     void applyAssetEdit(node);
+  });
+  state.errorClose?.addEventListener("click", () => closeStudioError(node));
+  state.errorDialog?.addEventListener("pointerdown", (event) => event.stopPropagation());
+  state.errorDialog?.addEventListener("click", (event) => {
+    if (event.target === state.errorDialog) closeStudioError(node);
+  });
+  state.errorDialog?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeStudioError(node);
+    }
   });
 
   root.querySelector('[data-act="dir-close"]').addEventListener("click", () => closeDirectoryPicker(node));
@@ -13941,6 +14019,9 @@ export {
   scheduleModelSettingsSave,
   scheduleProjectFileSave,
   setManagerError,
+  closeStudioError,
+  showStudioError,
+  studioErrorBrief,
   setPlayhead,
   SCREENPLAY_SETTINGS,
   screenplaySettingsCard,
