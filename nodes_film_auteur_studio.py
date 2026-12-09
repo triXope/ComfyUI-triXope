@@ -178,6 +178,10 @@ H3_IMAGE_SCHEDULER = "simple"
 H3_IMAGE_DENOISE = 1.0
 H3_IMAGE_SEED = 77
 H3_IMAGE_SAMPLER = "LCM"
+#: The sampler of one instruction edit. The shipped H3 image-edit template
+#: samples with euler on the same 6-step simple schedule, and an edit must
+#: follow its caption instead of averaging the card, so it asks for that one.
+H3_IMAGE_EDIT_SAMPLER = "euler"
 H3_IMAGE_S_NOISE = 1.10
 H3_IMAGE_S_NOISE_END = 0.90
 H3_IMAGE_NOISE_CLIP_STD = 0.00
@@ -1860,7 +1864,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     project_root=project.get("project_path") or "",
                     prompt_links=True,
                 )
-            print("[FilmAuteurStudio] asset revert finished; shot render skipped")
+            print("[FilmAuteurStudio] asset undo finished; shot render skipped")
             return io.NodeOutput(json.dumps([]), None)
         if node_id and action in ("asset", "regenerate_asset"):
             try:
@@ -5510,13 +5514,16 @@ def _h3_image_reference_weight(settings):
 
 def _run_h3_image_pass(*, model, clip, vae, prompt, refs=None, seed=H3_IMAGE_SEED,
                        settings=None, aspect_ratio=H3_IMAGE_ASPECT,
-                       reference_weight=None, size=None, dlss=True):
+                       reference_weight=None, size=None, dlss=True,
+                       sampler_name=""):
     """Render one still with MiniMax H3 Image, following the image graph.
 
     Resolution Fix -> MiniMax H3 Image Conditioning -> BasicScheduler (simple,
     6 steps) -> SamplerCustomAdvanced (BasicGuider + RandomNoise + SamplerLCM)
     -> image VAE decode -> Resize And Pad Image -> DLSS5 Enhance Images at 1x
-    (DLAA / native). The H3 upscaler, tile diffusion and face detailer are not
+    (DLAA / native). A caller can name the sampler instead: the shipped H3
+    image-edit template samples with euler on the same schedule, so an edit
+    asks for that sampler and leaves the still pass on its LCM one. The H3 upscaler, tile diffusion and face detailer are not
     part of this path. The reference pictures, when given, are the conditioning
     node's <Picture n> slots in order. ``reference_weight`` is passed to that
     node only when the installed build declares such an input, and is otherwise
@@ -5573,9 +5580,14 @@ def _run_h3_image_pass(*, model, clip, vae, prompt, refs=None, seed=H3_IMAGE_SEE
         model, H3_IMAGE_SCHEDULER, H3_IMAGE_STEPS, H3_IMAGE_DENOISE,
     ).args[0]
     noise = RandomNoise.execute(int(seed) % (1 << 64)).args[0]
-    sampler = SamplerLCM.execute(
-        H3_IMAGE_S_NOISE, H3_IMAGE_S_NOISE_END, H3_IMAGE_NOISE_CLIP_STD,
-    ).args[0]
+    if sampler_name:
+        from comfy.samplers import sampler_object
+
+        sampler = sampler_object(str(sampler_name))
+    else:
+        sampler = SamplerLCM.execute(
+            H3_IMAGE_S_NOISE, H3_IMAGE_S_NOISE_END, H3_IMAGE_NOISE_CLIP_STD,
+        ).args[0]
     sampled = SamplerCustomAdvanced.execute(
         noise, guider, sampler, sigmas, latent,
     ).args[0]
@@ -5586,9 +5598,10 @@ def _run_h3_image_pass(*, model, clip, vae, prompt, refs=None, seed=H3_IMAGE_SEE
     )
     print(
         "[FilmAuteurStudio] H3 image: %s %dx%d -> %dx%d "
-        "(%d step %s, seed %d)"
+        "(%d step %s %s, seed %d)"
         % (aspect_ratio, width, height, final_width, final_height,
-           H3_IMAGE_STEPS, H3_IMAGE_SCHEDULER, int(seed))
+           H3_IMAGE_STEPS, H3_IMAGE_SCHEDULER,
+           str(sampler_name or H3_IMAGE_SAMPLER), int(seed))
     )
     if not dlss:
         # A panel gets its own 1.5x pass afterwards, so the still leaves
@@ -15190,14 +15203,10 @@ def _regenerate_character_voice(*, node_id, project, values, assets, target,
     return asset
 
 
-#: How far one instruction edit may move a generated still by default. A
-#: low value keeps the subject and the framing; the edit needs enough room to
-#: change what the instruction names. The pencil's Strength control can set
-#: any value in the range for one edit, so a weak or strong result can be
-#: corrected from the card.
-ASSET_EDIT_STRENGTH = 0.5
-ASSET_EDIT_MIN_STRENGTH = 0.05
-ASSET_EDIT_MAX_STRENGTH = 1.0
+#: How far one instruction edit may move a generated still. The edit always
+#: runs at full strength, because a lower value does not change the picture.
+#: So there is no control for it and no per-card value to keep.
+ASSET_EDIT_STRENGTH = 1.0
 ASSET_EDIT_MAX_INSTRUCTION = 300
 
 
@@ -15230,54 +15239,108 @@ def _asset_edit_request(target):
             "keep the edit instruction under %d characters"
             % ASSET_EDIT_MAX_INSTRUCTION
         )
-    strength = data.get("strength", ASSET_EDIT_STRENGTH)
-    if isinstance(strength, bool) or not isinstance(strength, (int, float)):
-        raise ValueError(
-            "the edit strength must be a number from %.2f to %.2f"
-            % (ASSET_EDIT_MIN_STRENGTH, ASSET_EDIT_MAX_STRENGTH)
-        )
-    try:
-        strength = float(strength)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError(
-            "the edit strength must be a number from %.2f to %.2f"
-            % (ASSET_EDIT_MIN_STRENGTH, ASSET_EDIT_MAX_STRENGTH)
-        )
-    if (not math.isfinite(strength)
-            or not ASSET_EDIT_MIN_STRENGTH <= strength <= ASSET_EDIT_MAX_STRENGTH):
-        raise ValueError(
-            "the edit strength must be a number from %.2f to %.2f"
-            % (ASSET_EDIT_MIN_STRENGTH, ASSET_EDIT_MAX_STRENGTH)
-        )
-    return {
-        "key": key, "name": name, "instruction": instruction,
-        "strength": strength,
-    }
+    # A strength field from an older client is ignored: the edit is always
+    # full, because a lower strength does not change the picture.
+    return {"key": key, "name": name, "instruction": instruction}
 
 
-def _asset_edit_prompt(instruction):
-    """The prompt of one instruction edit: keep the picture, change one thing."""
-    text = str(instruction or "").strip().rstrip(".!? ")
+#: The words an edit keeps, per card kind. H3 Image reads a reference-aware
+#: description of the finished picture, not a bare command: its docs say to
+#: name each thing with <Subject N>, state what stays, then describe only the
+#: change. A bare "Edit <Picture 1>: ..." leaves the card loosely cited and
+#: the full render drifts away from the instruction.
+ASSET_EDIT_CHARACTER_KEEPS = (
+    "identity, face, hair, skin tone, body shape, costume and colours"
+)
+ASSET_EDIT_PROP_KEEPS = (
+    "shape, proportions, material, colours, wear and markings"
+)
+
+
+def _asset_edit_layout_phrase(character):
+    """The card layout an edit keeps: a character card is a four-panel sheet."""
+    if not character:
+        return ""
     return (
-        "Edit this reference picture. %s. Keep the same subject, identity, "
-        "pose, framing, background and light. Change only what the instruction "
-        "asks for; do not add anything else." % text
+        "The picture is a four-panel character reference sheet divided by "
+        "three vertical bars. Keep the four panels, their left-to-right "
+        "order, the plain backdrop and the full-body framing, and show the "
+        "change in every panel where it is visible."
     )
 
 
-def _asset_edit_reference_weight(strength):
-    """The H3 Image reference weight for one edit strength.
+def _asset_edit_description(entry, limit=320):
+    """The visible facts a card's own list entry states about its subject.
 
-    A higher reference weight binds the still more to the card, so the
-    instruction changes less. Edit strength is the opposite, so it lowers the
-    weight; a small hold stays at the top of the range so the model always
-    starts from the card.
+    The reference-only sentences describe the sheet, the backdrop and the
+    camera, not the subject, so they are dropped; the edit prompt adds its own
+    layout clause instead. The rest is kept short, because it only has to
+    single the subject out next to <Picture 1>.
     """
-    return round(max(0.05, 1.0 - float(strength)), 2)
+    text = str((entry or {}).get("prompt") or "")
+    text = text.split("overall_soundscape:")[0]
+    text = text.split("non_diegetic_music:")[0]
+    text = re.sub(r"^\s*[A-Za-z_]+:\s*", "", text)
+    # The writer's shot marker and its one-word coverage are framing, not a
+    # fact about the subject.
+    text = re.sub(r"\[\s*Shot\s+\d+\s*\]", " ", text)
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    kept = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if len(sentence.split()) < 3:
+            continue
+        if _STORYBOARD_REFERENCE_ONLY_RE.search(sentence):
+            continue
+        kept.append(sentence)
+        if len(" ".join(kept)) >= limit:
+            break
+    summary = " ".join(kept).strip()
+    if len(summary) > limit:
+        summary = summary[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+    return summary
+
+
+def _asset_edit_prompt(instruction, description="", character=False):
+    """The prompt of one instruction edit, in the shape H3 Image reads best.
+
+    The edit template's prompt expander writes a reference-aware description
+    of the finished target: each subject defined from its <Picture N>, the
+    target stated, then what is preserved and what changes. This build has no
+    expander model, so the same shape is written here by hand; the docs say a
+    short instruction alone is enough only while the expander is on.
+    """
+    text = " ".join(str(instruction or "").split()).rstrip(".!? ")
+    detail = " ".join(str(description or "").split()).rstrip(" .")
+    kind = "character" if character else "prop"
+    definition = "The %s in <Picture 1> is <Subject 1>" % kind
+    if detail:
+        definition = "%s: %s" % (definition, detail)
+    keeps = ASSET_EDIT_CHARACTER_KEEPS if character else ASSET_EDIT_PROP_KEEPS
+    parts = [
+        definition + ".",
+        "The target image is the same picture as <Picture 1>, with one "
+        "change: %s." % text,
+        "<Subject 1> is partially preserved; its %s stay as they are, while "
+        "the change above is made." % keeps,
+    ]
+    layout = _asset_edit_layout_phrase(character)
+    if layout:
+        parts.append(layout)
+    # The installed MiniMax H3 Image node has no reference weight, and a
+    # weaker wording does not change the picture, so the caption always asks
+    # for a full change.
+    parts.append(
+        "Make the change strong and clearly visible. <Subject 1> may "
+        "change pose, expression, lighting and background to show it, "
+        "and keeps the same identity."
+    )
+    return " ".join(parts)
 
 
 def _asset_card_for_edit(values, assets, key, name):
-    """The saved character or prop card a name points at, and its 1-based index."""
+    """The saved card a name points at, its 1-based index and its list entry."""
     entries = _list_entries(values.get(key))
     matches = [
         entry for entry in entries
@@ -15295,7 +15358,7 @@ def _asset_card_for_edit(values, assets, key, name):
     )
     if asset is None or not _asset_exists(asset):
         raise ValueError("%s has no generated image to edit" % name)
-    return asset, entries.index(matches[0]) + 1
+    return asset, entries.index(matches[0]) + 1, matches[0]
 
 
 def _asset_revert_request(target):
@@ -15455,19 +15518,8 @@ def _restore_previous_edit(asset):
     for field in ("url", "file", "width", "height", "thumb", "thumb_file"):
         if field in previous:
             asset[field] = previous[field]
-    # The restored picture carries the strength that made it, so reopening
-    # the pencil shows that value instead of the default.
-    strength = previous.get("strength")
-    if strength is None:
-        asset.pop("edit_strength", None)
-    else:
-        try:
-            asset["edit_strength"] = min(
-                ASSET_EDIT_MAX_STRENGTH,
-                max(ASSET_EDIT_MIN_STRENGTH, float(strength)),
-            )
-        except (TypeError, ValueError):
-            asset.pop("edit_strength", None)
+    # Older projects stored a per-edit strength; the edit is now always full.
+    asset.pop("edit_strength", None)
     instruction = " ".join(str(previous.get("instruction") or "").split())
     if instruction:
         asset["edit_instruction"] = instruction
@@ -15488,18 +15540,20 @@ def _edit_asset(*, node_id, project, values, assets, target, model,
                 image_model=None, clip, vae=None, image_vae=None, settings=None):
     """Redraw one generated character or prop still from itself and a sentence.
 
-    The card's own picture is a reference picture in the same H3 Image pass
-    that draws a still, so the model starts from the card and changes what the
-    instruction names. Strength sets that pass's reference weight; there is no
-    pixel blend and no upscale pass. The saved file becomes the card's picture
-    and the old file is kept for Revert, while the card's cache key, seed and
-    prompt fields stay as they were, so a later Generate pass keeps the edit
-    instead of rebuilding the asset from its list entry.
+    The card's own picture is <Picture 1> in the same H3 Image pass that draws
+    a still, so the model starts from the card and changes what the instruction
+    names. The edit always runs at full strength, because a lower value does
+    not change the picture; there is no pixel blend and no upscale pass. The edit
+    renders at the card's own size, so it comes back the same shape with no
+    pad, and samples with the edit template's euler sampler. The saved file
+    becomes the card's picture and the old file is kept for Revert, while the
+    card's cache key, seed and prompt fields stay as they were, so a later
+    Generate pass keeps the edit instead of rebuilding the asset from its list
+    entry.
     """
     request = _asset_edit_request(target)
     key, name = request["key"], request["name"]
-    strength = request["strength"]
-    asset, index = _asset_card_for_edit(values, assets, key, name)
+    asset, index, entry = _asset_card_for_edit(values, assets, key, name)
     image_model = model if image_model is None else image_model
     image_vae = vae if image_vae is None else image_vae
     missing = [
@@ -15514,25 +15568,34 @@ def _edit_asset(*, node_id, project, values, assets, target, model,
             + " connected to the node"
         )
     source = _load_asset_tensor(asset)
-    prompt = _asset_edit_prompt(request["instruction"])
-    edit_settings = dict(settings if isinstance(settings, dict) else {})
-    reference_weight = _asset_edit_reference_weight(strength)
-    print(
-        "[FilmAuteurStudio] editing %s %s at strength %.2f: %s"
-        % ("character" if key == "character_list" else "prop", name,
-           strength, request["instruction"])
+    # A custom uploaded card can be any picture, so it is not promised to be a
+    # four-panel sheet and gets no layout clause.
+    character = key == "character_list" and not asset.get("custom")
+    prompt = _asset_edit_prompt(
+        request["instruction"],
+        description=_asset_edit_description(entry), character=character,
     )
+    edit_settings = dict(settings if isinstance(settings, dict) else {})
+    height, width = int(source.shape[1]), int(source.shape[2])
+    print(
+        "[FilmAuteurStudio] editing %s %s: %s"
+        % ("character" if key == "character_list" else "prop", name,
+           request["instruction"])
+    )
+    print("[FilmAuteurStudio] H3 edit prompt: %s" % prompt)
     # Use the same H3 Image path as a character or prop still: the card is
-    # the reference picture, the instruction is the prompt, and the model
-    # builds a new still with the card as its base. The strength is the
-    # pass's reference weight, not a blend of two finished pictures, and no
-    # upscale pass is used.
+    # <Picture 1>, the caption says what stays and what changes, and the
+    # model builds a new still with the card as its base, and the caption asks
+    # for a full change. There is no reference weight and no blend of two
+    # finished pictures. The card's own size keeps the picture's shape, and
+    # euler is the sampler the shipped image-edit template uses.
     edited = _run_h3_image_pass(
         model=image_model, clip=clip, vae=image_vae,
         prompt=prompt, refs=source, seed=secrets.randbits(63),
         settings=edit_settings,
         aspect_ratio=REFERENCE_IMAGE_ASPECT,
-        reference_weight=reference_weight,
+        size=(width, height),
+        sampler_name=H3_IMAGE_EDIT_SAMPLER,
         dlss=False,
     )
     # The new picture is written beside the card's current one, never over
@@ -15550,8 +15613,6 @@ def _edit_asset(*, node_id, project, values, assets, target, model,
     # The instruction that made this picture travels with it, so a revert can
     # put both the picture and its own name back before another edit runs.
     previous["instruction"] = str(asset.get("edit_instruction") or "")
-    if "edit_strength" in asset:
-        previous["strength"] = asset["edit_strength"]
     history.append(previous)
     # Keep the first picture (the generated original) and the recent edits,
     # so a long chain cannot grow the project file without a bound.
@@ -15584,7 +15645,8 @@ def _edit_asset(*, node_id, project, values, assets, target, model,
                 % removed
             )
     asset["edit_instruction"] = request["instruction"]
-    asset["edit_strength"] = strength
+    # Older projects stored a per-edit strength; the edit is now always full.
+    asset.pop("edit_strength", None)
     asset["edit_count"] = serial
     # Dependent storyboards and shots keep their cache keys otherwise, and
     # would stay on the picture this edit replaced.
@@ -15601,7 +15663,7 @@ def _edit_asset(*, node_id, project, values, assets, target, model,
 def _revert_asset(*, project, values, assets, target):
     """Put one edited character or prop card back on its previous picture."""
     request = _asset_revert_request(target)
-    asset, _index = _asset_card_for_edit(
+    asset, _index, _entry = _asset_card_for_edit(
         values, assets, request["key"], request["name"],
     )
     # The picture the revert replaces is not kept as a redo state, so remove
@@ -15628,7 +15690,7 @@ def _revert_asset(*, project, values, assets, target):
         )
     project["assets"] = assets
     print(
-        "[FilmAuteurStudio] %s reverted to its previous picture: %s"
+        "[FilmAuteurStudio] %s restored to its previous picture: %s"
         % (request["name"], asset.get("file") or "")
     )
     return asset
