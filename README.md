@@ -146,7 +146,7 @@ instructions control of its own:
   set. The card keeps its prompt and cache key, so a later Generate pass keeps the edit.
   A prop card's **Blocking** picker chooses the stand-in the Blocking tab draws for that prop, once:
   **Auto** reads the description first and then the name, any other choice always wins, and the pick
-  is saved with the project, so plans, Resets and Generate Blocking keep it.
+  is saved with the project, so plans, Resets and Generate Camera Setups keep it.
   A 📁 on any thumbnail or placeholder loads a stored
   image for that asset: the server copies it into the project folder, and that card keeps the copy until
   its ↻ or **Reset** replaces or removes it, so generating the rest of the set leaves it alone. On a place
@@ -207,22 +207,22 @@ instructions control of its own:
   prop called "Amber Fungus Shelf" and described as a cluster of fungi stages as a fungus cluster,
   not as furniture. The description is found even when a label drops the asset's leading "The".
   A prop card's **Blocking** picker sets that stand-in once and saves it with the project: a
-  picked shape always wins over the description and the name, and every plan, Reset and Generate Blocking
+  picked shape always wins over the description and the name, and every plan, Reset and Generate Camera Setups
   keeps it. **Auto** stays on the description-first guess. The Blocking page shows the same pick on
   the staged prop itself, with a **Stand-in** row: choosing another shape there redraws the object at
   once and saves the same value, so either place can fix a shape that came out wrong.
   A shot that says the prop is not there, such as "no Amber Fungus Shelf", stages nothing for it. The scene is saved on the shot
-  (`blocking`), so opening the tab never restages it. The Blocking tab's **Generate Blocking** button
+  (`blocking`), so opening the tab never restages it. The Blocking tab's **Generate Camera Setups** button
   builds every setup. **Queue all** with **Enable ControlNet** on builds only the shots that have
   no setup yet, before it renders. Write/Process Screenplay, a Queue all with ControlNet off,
   Re-plan and every other run render and storyboard the saved setups and leave them alone.
-  Re-plan does not rebuild a scene, and a shot with no scene renders without the ControlNet pass. **Generate Blocking** sits at the top of
+  Re-plan does not rebuild a scene, and a shot with no scene renders without the ControlNet pass. **Generate Camera Setups** sits at the top of
   the tab; it asks first, resets every shot's setup and builds each one again from its own shot
   text. The **Blocking LLM** switch (off by default) makes that build use the Models tab's own
   text model, the same Local: encoder or Ollama: model the Write tab uses; the reply goes through
   the   same normalizer, and any error falls back to the offline builder. It applies to
-  Generate Blocking and to a Queue all that builds a missing setup. While a film builds, the console prints `currently generating
-  camera setup for shot N of M...` before each shot, so a long build shows where it is. Generate Blocking has no browser timeout: the tab waits for the last shot and then saves every new setup. A rebuild and a generation never run together: whichever starts
+  Generate Camera Setups and to a Queue all that builds a missing setup. While a film builds, the console prints `currently generating
+  camera setup for shot N of M...` before each shot, so a long build shows where it is. Generate Camera Setups has no browser timeout: the tab waits for the last shot and then saves every new setup. A rebuild and a generation never run together: whichever starts
   second waits for the first to finish, so the models are never asked for two jobs at once.
   Upgrading an older generated setup once
   never discards edits: a scene still matching its generated fingerprint is rebuilt, a camera-only

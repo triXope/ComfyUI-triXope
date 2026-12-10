@@ -1262,7 +1262,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     "blocking_llm", options=["off", "on"], default="off",
                     tooltip=(
                         "Optional parse for the Blocking tab. A Queue all that builds "
-                        "a missing setup and the tab's Generate Blocking button run "
+                        "a missing setup and the tab's Generate Camera Setups button run "
                         "the Models "
                         "tab's own text model (a Local: encoder or an Ollama: "
                         "model) when this is on. Off uses the offline builder; any "
@@ -2411,13 +2411,13 @@ def _publish_asset_progress(node_id, asset):
 
 
 #: One studio job at a time. ComfyUI runs its prompts one at a time, but the
-#: Blocking tab's Generate Blocking asks the server directly, so it can start while a
+#: Blocking tab's Generate Camera Setups asks the server directly, so it can start while a
 #: queued generation is running. Both drive the same models, and a model asked
 #: for two jobs at once can crash the server. Every job takes this lock, so a
 #: job that starts during another one waits for it to finish.
 _JOB_LOCK = threading.Lock()
 
-#: The Blocking tab's Generate Blocking is one job outside ComfyUI's prompt queue, so
+#: The Blocking tab's Generate Camera Setups is one job outside ComfyUI's prompt queue, so
 #: ComfyUI's own stop cannot reach it between shots. The tab's Cancel button
 #: sets this flag and the rebuild checks it before each shot.
 _BLOCKING_CANCEL = threading.Event()
@@ -12346,7 +12346,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     if not shots:
         return "[]"
     # A render reads the scenes the Blocking tab and the queue saved. It never
-    # restages a shot: the Blocking tab's Generate Blocking button builds every setup,
+    # restages a shot: the Blocking tab's Generate Camera Setups button builds every setup,
     # and Queue all with Enable ControlNet on builds only the shots that have
     # none, before this pass starts. Re-plan and every other run render the
     # setups this film already has. A shot with no scene renders without the
@@ -20119,7 +20119,7 @@ def _blocking_prop_stand_ins(assets):
     """Each prop's chosen Blocking stand-in, by folded name and alias.
 
     The Assets tab stores one label per prop on the project, so a plan, a Reset
-    or Generate Blocking draws the shape the director picked instead of guessing it
+    or Generate Camera Setups draws the shape the director picked instead of guessing it
     again from the name and the description. A label the builder does not know
     is ignored, so an older or hand-edited project still stages the prop.
     """
@@ -20396,7 +20396,7 @@ def _blocking_route_context(body):
     }
     if isinstance(lists.get("prop_stand_ins"), dict):
         # The Assets tab's picker travels with the request: a Reset or a
-        # Generate Blocking must draw the chosen stand-in, not guess it again.
+        # Generate Camera Setups must draw the chosen stand-in, not guess it again.
         assets["prop_stand_ins"] = dict(lists["prop_stand_ins"])
     return assets, _normalise_subject_labels(body.get("subject_labels"))
 
@@ -20464,7 +20464,7 @@ def _blocking_regenerate_payload(shots, assets=None, stored=None, llm=None,
                                  story_beats="", cancelled=None):
     """Reset every shot's blocking setup, then build it again.
 
-    The Blocking tab's Generate Blocking button sends the whole shot list in story
+    The Blocking tab's Generate Camera Setups button sends the whole shot list in story
     order. Each record loses the setup it had, so a staging the director
     edited is replaced by a fresh one built from that shot's own text. The
     ``llm`` settings decide the builder: when they are on, the Models tab's
