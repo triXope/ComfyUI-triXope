@@ -1267,6 +1267,18 @@ class FilmAuteurStudio(io.ComfyNode):
                         "error falls back to it, and Reset stays offline."
                     ),
                 ),
+                # Appended last like every later input, so no saved workflow's
+                # widget values shift. The ControlNet tab draws it first, above
+                # the rows it switches off.
+                io.Boolean.Input(
+                    "enable_controlnet", default=True,
+                    tooltip=(
+                        "On applies every shot's Blocking depth pass through the "
+                        "Fun ControlNet patch. Off skips the pass and the patch "
+                        "for every shot, even when a patch is chosen; the "
+                        "ControlNet tab's other values are kept."
+                    ),
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo, io.Hidden.unique_id],
             outputs=[
@@ -1341,6 +1353,7 @@ class FilmAuteurStudio(io.ComfyNode):
             with_controlnet=(
                 action not in ("references", "storyboards")
                 and not str(action).startswith("voice:")
+                and _controlnet_settings(kwargs)["enable_controlnet"]
             ),
         ) if needs_media else {}
         model = models.get("model")
@@ -9046,6 +9059,7 @@ _RENDER_SETTING_KEYS = (
     "depth_far",
     "canny_low_threshold", "canny_high_threshold", "strength",
     "start_percent", "end_percent", "controlnet_file",
+    "enable_controlnet",
 ) + _POLISH_SETTING_KEYS + _COLOR_SETTING_KEYS
 
 
@@ -19693,7 +19707,7 @@ def _apply_shot_controlnet(model, model_patch, vae, control_video, settings=None
     if model_patch is None or control_video is None:
         return model
     values = _controlnet_settings(settings)
-    if values["strength"] <= 0.0:
+    if not values["enable_controlnet"] or values["strength"] <= 0.0:
         return model
     node_class = None
     try:
@@ -20658,6 +20672,7 @@ def _h3_frame_count(seconds):
 #: declared widgets so a project saved before the tab existed still renders
 #: with the same values the tab shows.
 _CONTROLNET_DEFAULTS = {
+    "enable_controlnet": True,
     "pose_translation_scale": 1.0,
     "track_targets": "all_foreground",
     "track_points_per_actor": "head_torso",
@@ -20702,6 +20717,7 @@ def _controlnet_settings(settings):
         return bool(value)
 
     return {
+        "enable_controlnet": flag("enable_controlnet"),
         "pose_translation_scale": number("pose_translation_scale", 0.0, 4.0),
         "track_targets": choice("track_targets", ("all_foreground", "primary")),
         "track_points_per_actor": choice(
@@ -20750,8 +20766,9 @@ def _shot_control_frames(shot, settings, out_width=None, out_height=None,
         length = 0.0
     frame_count = _h3_frame_count(max(0.5, length))
     options = _controlnet_settings(settings)
-    # Strength and the apply window belong to the apply node, not the renderer.
-    for name in ("strength", "start_percent", "end_percent"):
+    # The switch, strength and the apply window belong to the caller and the
+    # apply node, not the renderer.
+    for name in ("enable_controlnet", "strength", "start_percent", "end_percent"):
         options.pop(name, None)
     return depth_tensor(
         blocking["scene"], width, height, frame_count,

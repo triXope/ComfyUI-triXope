@@ -209,8 +209,8 @@ instructions control of its own:
   side): select and drag actors or the amber camera rig shown in Top/Side, or use the selected
   item's colour-coded move axes and pitch/yaw rings for constrained drags. Edit an actor's name,
   kind, scale, yaw and colour, and control the camera's position, yaw, pitch and FOV (or drag its
-  rig). Actors and key props come from the shot list, so the editor stages them rather than adding
-  them. Keyframe the camera and every actor across the shot, drag a key to retime it (dragging
+  rig). Actors and key props come from the shot list; **+ Add item** stages another one in front
+  of the camera, and **Del** removes the selected one, down to an empty set. Keyframe the camera and every actor across the shot, drag a key to retime it (dragging
   an end key inward leaves a hold at that end, so the move can start late or end early),
   play/scrub, undo/redo, and
   import/export the scene as JSON. **↺ Reset** rebuilds the whole setup with the same offline
@@ -220,9 +220,11 @@ instructions control of its own:
   length. The scene renders as a grey depth pass at the film's aspect ratio, ~1280 wide; each
   shot's render feeds those frames to **Apply MiniMax H3 Fun ControlNet**, patched with the Models
   tab's **ControlNet (model_patches)** file. The Settings gear's **ControlNet** tab shapes that
-  pass: actor translation and the track targets/points, background lock tracks, frame-0 composition
-  guides, the mask target and grow, the depth near/far planes, opt-in Canny edge detail with its
-  low/high thresholds, and the apply node's strength and start/end percentages. Blocking resolves the shot's `<Subject N>` citations
+  pass: **Enable ControlNet** (on by default) turns the whole pass and patch off for every shot
+  when it is off, then actor translation and the track targets/points, background lock tracks,
+  frame-0 composition guides, the mask target and grow, the depth near/far planes, opt-in
+  Canny edge detail with its low/high thresholds, and the apply node's strength and start/end
+  percentages. Blocking resolves the shot's `<Subject N>` citations
   from its own `subject_definitions`, the writer's `<Subject N>` map stored with the project, and
   the project's character, prop and location lists for the names those leave out, so a labelled
   character stages by name and a labelled location shapes the set instead of becoming a prop. A name that appears only inside quoted speech is talked about, not on screen: Blocking does not stage it. The shot's own story beats time the actors and the camera: a beat at 3 s of a 6 s shot puts its pose and its camera move at half the scene, and each actor plays the beats that name it. A shot with no timed beats keeps the path and camera slices read from its text. A pose verb sets the body: sit, kneel, crouch and lie fold or lower the stand-in, while walk, run, jump, climb and dance keep the standing body and move it. A seated actor goes onto the couch, chair or bench its clause names, and a character the shot shows on a television or screen is drawn small on the screen instead of standing in the room. Blocking reads the previous shot's end state as a second source behind the shot's own text, so a character left on a screen stays there when the new line only says he continues. A line that puts him somewhere new, such as "stands in the doorway", keeps the shot's own staging and drops the old screen. The same end state also carries a seated or walking body: when the next line does not restate the pose, a seated actor stays on the seat and a walking actor keeps walking the same way. A turn or look in the new line still changes the walking body's facing, and a pose or movement word in the new line always wins. A cut to a different scene heading starts a new set, so the old screen or seat does not follow the actor. A camera size word such as "two-shot" sets the framing, not the cast count. Frame 0 is attached last to that shot's storyboard as
