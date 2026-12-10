@@ -1714,7 +1714,7 @@ export async function createBlockingEditor({
           return;
         }
         // Auto clears the pick. The guessed shape comes back on the next
-        // Reset or Regenerate, because this scene's objects are already built.
+        // Reset or Generate Blocking, because this scene's objects are already built.
         setStatus(`${object.prop} is back on Auto; press ↺ Reset to restage it from the text.`);
         refreshInspector();
       });
