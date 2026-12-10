@@ -1468,14 +1468,29 @@ def _character_picture_numbers(prompt):
     return {int(number) for number in _CHARACTER_DEFINITION_RE.findall(str(prompt or ""))}
 
 
+#: The palette's own definition line, which stays in a shot prompt even when
+#: the optional swatch chart was never generated.
+_PALETTE_DEFINITION_LINE_RE = re.compile(
+    r"(?i)^\s*<Subject\s+\d+>[^\n]*\bcolou?r\s+palette\s+reference\b",
+)
+
+
 def _warn_dangling_references(prompt, image_count, video_count):
     """Report prompt citations that have no matching reference attached."""
-    pictures = [int(n) for n in re.findall(r"<Picture\s+(\d+)>", str(prompt or ""))]
+    # The writer always defines the color palette, but its picture is optional:
+    # a film without the generated chart grades with the words alone. Do not
+    # report that definition as a missing attachment.
+    text = "\n".join(
+        line for line in str(prompt or "").splitlines()
+        if not (_PALETTE_DEFINITION_LINE_RE.match(line)
+                and re.search(r"<Picture\s+\d+>", line, re.IGNORECASE))
+    )
+    pictures = [int(n) for n in re.findall(r"<Picture\s+(\d+)>", text)]
     if pictures and max(pictures) > image_count:
         print(f"[H3Conditioner] \u26a0\ufe0f prompt cites <Picture {max(pictures)}> but only "
               f"{image_count} reference image(s) are attached; connect them in registry order, "
               "or switch the prompt to text mode.")
-    videos = [int(n) for n in re.findall(r"<Video\s+(\d+)>", str(prompt or ""))]
+    videos = [int(n) for n in re.findall(r"<Video\s+(\d+)>", text)]
     if videos and max(videos) > video_count:
         print(f"[H3Conditioner] \u26a0\ufe0f prompt cites <Video {max(videos)}> but only "
               f"{video_count} reference video(s) are attached.")
