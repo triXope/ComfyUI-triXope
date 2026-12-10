@@ -2191,16 +2191,20 @@ async function migrateLoadedAssetNames(node) {
   const hasOrderNames = Object.values(names).some((item) => item.order.length);
   if (!hasExactNames && !hasOrderNames) return;
   state.assetNamesMigrating = true;
+  // The answer renames the assets of the film this request names. A publish
+  // can replace the project while the route runs, so hold the film's own
+  // object and write the answer back only to it.
+  const project = state.project;
   try {
     const response = await api.fetchApi("/film_auteur_studio/migrate_asset_names", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project: state.project, names }),
+      body: JSON.stringify({ project, names }),
     });
-    if (!response.ok || node._h3t !== state) return;
+    if (!response.ok || node._h3t !== state || state.project !== project) return;
     const migrated = await response.json();
-    if (!migrated?.assets || node._h3t !== state) return;
-    state.project.assets = migrated.assets;
+    if (!migrated?.assets || node._h3t !== state || state.project !== project) return;
+    project.assets = migrated.assets;
     state.assetNamesMigrated = true;
     writeProject(node);
     renderAll(node);
@@ -3047,6 +3051,12 @@ function applyPublishedProjectState(node, project) {
   // example a project processed from an existing screenplay). A changed write
   // record still says this publish is a new film, not a render update.
   const screenplayChanged = regenerated || !editorOwnsPlan;
+  if (screenplayChanged) {
+    // The open setup belongs to the film this publish replaced. Close it now,
+    // so its next save cannot restage the new plan's shot that reuses the id.
+    destroyBlockingEditor(state);
+    state.blockingOpen = "";
+  }
   if (regenerated) {
     shots = (Array.isArray(project.shots) ? project.shots : [])
       .map((shot) => ({ ...shot }));
@@ -3504,6 +3514,10 @@ async function requestPlannedPrompts(node, { force = false, always = false } = {
   if (!always && !shotsNeedPlannedPrompts(shots)) return false;
   const signature = plannedPromptSignature(shots);
   if (!force && state.promptPreviewAsked === signature) return false;
+  // A publish can replace the film while the node builds these prompts. The
+  // answer describes the ask, so adopt it only while the plan is the same; a
+  // replaced film reuses the shot ids.
+  const write = JSON.stringify(canonicalValue(state.project?.write ?? null));
   state.promptPreviewPending = true;
   try {
     const response = await api.fetchApi("/film_auteur_studio/projects/prompts", {
@@ -3516,6 +3530,10 @@ async function requestPlannedPrompts(node, { force = false, always = false } = {
     });
     const payload = await readJson(response);
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    if (write !== JSON.stringify(canonicalValue(state.project?.write ?? null))
+        || signature !== plannedPromptSignature(state.project?.shots || [])) {
+      return false;
+    }
     if (!mergePlannedPrompts(state.project, payload.shots)) return false;
     state.promptPreviewAsked = signature;
     // writeProject schedules the project-file save, so the planned text is on
@@ -9627,6 +9645,25 @@ function buildPropStandIn(node, name) {
   return row;
 }
 
+// What says a rebuilt setup still belongs to a shot: the text it was staged
+// from. A screenplay write can reuse the same shot ids for a new film, so an
+// answer that arrives after the film was replaced must not land on it.
+function blockingShotText(shot) {
+  return ["heading", "description", "action", "start_state", "end_state", "camera"]
+    .map((key) => String(shot?.[key] || ""))
+    .join("\u0000");
+}
+
+// The row an async Blocking job still belongs to. A publish can replace the
+// project while a request waits; the id alone cannot prove the row is the same
+// shot, because a new film reuses the ids.
+function currentBlockingShot(state, id, text) {
+  const shots = Array.isArray(state?.project?.shots) ? state.project.shots : [];
+  const shot = shots.find((entry) =>
+    String(entry?.id || "") === String(id || ""));
+  return shot && blockingShotText(shot) === text ? shot : null;
+}
+
 // A rebuilt setup reads the shot's own length and timed beat line too, so a
 // Reset keeps each actor's pose at its beat's time instead of falling back to
 // one path for the whole action. The beat line was stored with the setup the
@@ -9760,6 +9797,13 @@ async function regenerateBlocking(node, button) {
   state.blockingJob = "waiting";
   scheduleQueueNext(node);
   setStatus(`Rebuilding ${total} blocking setup${total === 1 ? "" : "s"}… If another run is going, this waits for it.`);
+  const requestShots = shots.map((shot) => ({
+    ...blockingShotRequest(node, shot),
+    id: String(shot?.id || ""),
+  }));
+  const requestedText = new Map(
+    requestShots.map((shot) => [shot.id, blockingShotText(shot)]),
+  );
   try {
     const response = await api.fetchApi("/film_auteur_studio/blocking_regenerate", {
       method: "POST",
@@ -9769,10 +9813,7 @@ async function regenerateBlocking(node, button) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         node_id: String(node.id || ""),
-        shots: shots.map((shot) => ({
-          ...blockingShotRequest(node, shot),
-          id: String(shot?.id || ""),
-        })),
+        shots: requestShots,
         subject_labels: projectSubjectLabels(node),
         assets: projectBlockingAssets(node),
         story_beats: String(state.project?.story_beats || ""),
@@ -9795,9 +9836,19 @@ async function regenerateBlocking(node, button) {
         .map((entry) => [String(entry?.id || ""), entry?.blocking]),
     );
     let count = 0;
-    for (const shot of shots) {
-      const blocking = rebuilt.get(String(shot?.id || ""));
+    // The rebuild can wait behind a running prompt, and that prompt publishes
+    // new project snapshots while it waits. A publish replaces state.project
+    // and its shot objects, so read the shots again here: writing to the list
+    // captured above would leave the setups on objects the editor no longer
+    // shows, and the save would store the new shots without them. A replaced
+    // film reuses the ids, so the shot text must match too.
+    const currentShots = Array.isArray(state.project?.shots)
+      ? state.project.shots : [];
+    for (const shot of currentShots) {
+      const id = String(shot?.id || "");
+      const blocking = rebuilt.get(id);
       if (!blocking || typeof blocking !== "object") continue;
+      if (requestedText.get(id) !== blockingShotText(shot)) continue;
       shot.blocking = blocking;
       count += 1;
     }
@@ -9846,8 +9897,17 @@ async function upgradeBlockingScenes(node, shots) {
   for (const shot of pending) {
     // The tab may have moved on while the first scenes rebuilt.
     if (state.paneBlocking?.isConnected === false) break;
+    const text = blockingShotText(shot);
     try {
-      shot.blocking = await blockingMigrate(node, shot);
+      const blocking = await blockingMigrate(node, shot);
+      // A publish can replace the project and its shot objects while the
+      // node upgrades this setup. Put the answer on the row that is on screen
+      // now, and only while it is still the same shot; a replaced film reuses
+      // the shot ids.
+      const current = (state.project?.shots || []).find((entry) =>
+        String(entry?.id || "") === String(shot.id || ""));
+      if (!current || blockingShotText(current) !== text) continue;
+      current.blocking = blocking;
       changed = true;
     } catch (error) {
       console.warn("[FilmAuteurStudio] blocking setup upgrade failed", error);
@@ -9889,12 +9949,16 @@ function blockingModule(node) {
 
 function destroyBlockingEditor(state) {
   if (!state?.blockingEditor) {
-    if (state) state.blockingShotId = "";
+    if (state) {
+      state.blockingShotId = "";
+      state.blockingEditingText = "";
+    }
     return;
   }
   state.blockingEditor.destroy();
   state.blockingEditor = null;
   state.blockingShotId = "";
+  state.blockingEditingText = "";
 }
 
 async function renderBlocking(node) {
@@ -10034,8 +10098,10 @@ async function fillBlockingPreviews(node, cards) {
 async function renderBlockingDetail(node, shot) {
   const state = node._h3t;
   const host = state.paneBlocking;
-  const signature = `${shot.id}|${Number(shot.duration) || 0}`;
+  const shotText = blockingShotText(shot);
+  let signature = `${shot.id}|${Number(shot.duration) || 0}`;
   if (state.blockingShotId === signature
+      && state.blockingEditingText === shotText
       && (state.blockingEditor || state.blockingCreating)) return;
   let module;
   try {
@@ -10047,6 +10113,15 @@ async function renderBlockingDetail(node, shot) {
       `The Blocking viewport could not load: ${error?.message || error}`));
     return;
   }
+  // The film can be replaced while three.js loads. Continue only for the row
+  // that is on screen now and still has the text the editor was opened for.
+  const current = currentBlockingShot(state, shot.id, shotText);
+  if (!current) {
+    state.blockingOpen = "";
+    return;
+  }
+  shot = current;
+  signature = `${shot.id}|${Number(shot.duration) || 0}`;
   // The picker may have moved, or the view rebuilt while three.js loaded.
   if (state.blockingOpen !== shot.id || state.paneBlocking !== host) return;
   destroyBlockingEditor(state);
@@ -10081,6 +10156,17 @@ async function renderBlockingDetail(node, shot) {
     // here instead of a neutral default with no framing and no motion.
     try {
       const data = await blockingInitialData(node, shot);
+      // A publish can replace the row while the setup generates. Write the
+      // answer only onto the current row that still has this shot's text.
+      const latest = currentBlockingShot(state, shot.id, shotText);
+      if (!latest) {
+        state.blockingOpen = "";
+        return;
+      }
+      shot = latest;
+      if (!shot.blocking || typeof shot.blocking !== "object") {
+        shot.blocking = { prompt: blockingShotPrompt(shot), built: "studio" };
+      }
       shot.blocking.scene = data.scene;
       shot.blocking.prompt = data.prompt || blockingShotPrompt(shot);
       shot.blocking.built = "heuristic";
@@ -10089,6 +10175,15 @@ async function renderBlockingDetail(node, shot) {
       if (data.fingerprints) Object.assign(shot.blocking, data.fingerprints);
       delete shot.blocking.edited;
     } catch (error) {
+      const latest = currentBlockingShot(state, shot.id, shotText);
+      if (!latest) {
+        state.blockingOpen = "";
+        return;
+      }
+      shot = latest;
+      if (!shot.blocking || typeof shot.blocking !== "object") {
+        shot.blocking = { prompt: blockingShotPrompt(shot), built: "studio" };
+      }
       shot.blocking.scene = module.defaultBlockingScene();
       shot.blocking.built = shot.blocking.built || "studio";
       console.warn("[FilmAuteurStudio] blocking setup could not be generated", error);
@@ -10098,8 +10193,10 @@ async function renderBlockingDetail(node, shot) {
   }
   state.blockingShotId = signature;
   state.blockingCreating = true;
+  state.blockingEditingText = shotText;
   // The editor saves into the shot it was opened for. A late debounced write
-  // after the bin changed must not restage another shot.
+  // after the bin changed must not restage another shot. The text says the row
+  // is the same shot: a replaced film reuses the shot ids.
   const editingId = shot.id;
   let editor;
   try {
@@ -10117,27 +10214,27 @@ async function renderBlockingDetail(node, shot) {
         setPropStandIn(node, name, label);
       },
       async onReset() {
-        const current = (state.project?.shots || [])
-          .find((entry) => entry.id === editingId);
-        const data = await blockingInitialData(node, current || shot);
-        if (current) {
-          current.blocking = {
-            ...(current.blocking || {}),
-            scene: data.scene,
-            prompt: data.prompt || blockingShotPrompt(current),
-            built: "heuristic",
-            version: 4,
-            ...(data.beats ? { beats: data.beats } : {}),
-            ...(data.fingerprints || {}),
-          };
-          delete current.blocking.edited;
-          scheduleWrite(node);
-        }
+        const current = currentBlockingShot(state, editingId, shotText);
+        if (!current) return null;
+        const data = await blockingInitialData(node, current);
+        // The film can be replaced while the route rebuilds the setup.
+        const latest = currentBlockingShot(state, editingId, shotText);
+        if (!latest) return null;
+        latest.blocking = {
+          ...(latest.blocking || {}),
+          scene: data.scene,
+          prompt: data.prompt || blockingShotPrompt(latest),
+          built: "heuristic",
+          version: 4,
+          ...(data.beats ? { beats: data.beats } : {}),
+          ...(data.fingerprints || {}),
+        };
+        delete latest.blocking.edited;
+        scheduleWrite(node);
         return data.scene;
       },
       onChange(scene) {
-        const current = (state.project?.shots || [])
-          .find((entry) => entry.id === editingId);
+        const current = currentBlockingShot(state, editingId, shotText);
         if (!current) return;
         current.blocking = {
           ...(current.blocking || {}),
@@ -10161,19 +10258,22 @@ async function renderBlockingDetail(node, shot) {
   } catch (error) {
     state.blockingCreating = false;
     state.blockingShotId = "";
+    state.blockingEditingText = "";
     host.textContent = "";
     host.appendChild(el("div", "h3t-blocking-empty",
       `The Blocking viewport could not start: ${error?.message || error}`));
     return;
   }
   state.blockingCreating = false;
-  // Back to the bins while three.js was starting: the stage is detached and
-  // the editor must not install itself into it.
-  if (state.blockingOpen !== editingId || state.paneBlocking !== host
+  const latest = currentBlockingShot(state, editingId, shotText);
+  // Back to the bins while three.js was starting, or the film was replaced:
+  // the stage is detached and the editor must not install itself into it.
+  if (!latest || state.blockingOpen !== editingId || state.paneBlocking !== host
       || stage.isConnected === false) {
     editor.destroy();
     return;
   }
+  shot = latest;
   state.blockingEditor = editor;
   if (state.blockingStatus) {
     state.blockingStatus.textContent = `Editing ${blockingShotLabel(shot)} · saved as you go`;
@@ -12521,6 +12621,9 @@ function adoptProject(node, payload, options = {}) {
   // A plan armed for the project being replaced must not fire into this one.
   clearTimeout(state.planTimer);
   closeLightbox(node);
+  // The open blocking setup belongs to the project being replaced too.
+  destroyBlockingEditor(state);
+  state.blockingOpen = "";
   state.loaded = true;
   state.fileError = "";
   setManagerError(node, "");
@@ -14394,8 +14497,13 @@ export {
   changeTrackCount,
   cancelQueue,
   queueNodeAction,
+  migrateLoadedAssetNames,
+  requestPlannedPrompts,
+  renderBlockingDetail,
   requestReplan,
   requestResetGenerated,
+  regenerateBlocking,
+  upgradeBlockingScenes,
   queuedPromptIdsForNode,
   historySignature,
   audioLane,
