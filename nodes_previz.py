@@ -267,6 +267,12 @@ def normalize_scene(scene):
             label = derived if derived != entry["name"] else ""
         if label:
             entry["label"] = label
+        # The project prop this object stands for, when the shot names one.
+        # Both renderers ignore it; the Blocking tab reads it back to show the
+        # prop's picked stand-in and to change it from the object itself.
+        prop_name = " ".join(str(item.get("prop") or "").split())[:60]
+        if prop_name:
+            entry["prop"] = prop_name
         if item.get("hidden"):
             # A set piece the shot does not name and that stands between the
             # lens and the subject stays out of this shot's frame.
@@ -402,6 +408,8 @@ _PROP_LEXICON = (
     (r"\b(thrones?)\b", "Throne", "box", [1.0, 1.3, 0.8], "#d97706"),
     (r"\b(beds?)\b", "Bed", "box", [1.5, 0.6, 2.0], "#a78bfa"),
     (r"\b(trees?|pines?|oaks?|palms?|bush|bushes)\b", "Tree", "tree", [1.6, 3.6, 1.6], "#22c55e"),
+    (r"\b(fungus|fungi|funguses|mushrooms?|toadstools?|lichen)\b",
+     "Fungus", "dodeca", [1.3, 1.0, 1.3], "#f59e0b"),
     (r"\b(streetlamps?|lamps?|lanterns?|pillars?|columns?|lighthouses?|towers?)\b",
      "Pillar_Lamp", "cylinder", [0.45, 3.8, 0.45], "#fde047"),
     (r"\b(bottles?|vases?|perfumes?)\b", "Vessel", "cylinder", [0.3, 0.5, 0.3], "#06b6d4"),
@@ -428,6 +436,33 @@ _PROP_LEXICON = (
     (r"\b(suitcases?|bags?|backpacks?|luggage)\b",
      "Bag", "box", [0.45, 0.65, 0.3], "#7c3aed"),
 )
+
+def prop_stand_in_labels():
+    """Every prop stand-in the Assets tab can pick, in lexicon order.
+
+    The editor offers this list and the builder reads a chosen label back, so
+    both sides name the same shapes.
+    """
+    labels = []
+    for _pattern, label, _kind, _scale, _color in _PROP_LEXICON:
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def prop_stand_in_shape(label):
+    """The shape one chosen stand-in label draws, or None for an unknown label."""
+    label = str(label or "").strip()
+    if not label:
+        return None
+    for _pattern, name, kind, scale, color in _PROP_LEXICON:
+        if name == label:
+            return {
+                "label": name, "kind": kind, "scale": list(scale),
+                "color": color,
+            }
+    return None
+
 
 #: How many of a noun a phrase asks for. A plural with no number is two, and
 #: the cap keeps a crowd line from filling the stage with stand-ins.
@@ -469,7 +504,8 @@ def _plural_noun(token):
     if token in _PLURAL_NOUNS:
         return True
     # "actress"/"glass" end in s but are singular; their plurals end in "es".
-    if token.endswith("ss"):
+    # So do "fungus" and "cactus": the s is the Latin ending, not a plural.
+    if token.endswith("ss") or token.endswith("us"):
         return False
     return token.endswith("s")
 
@@ -623,8 +659,32 @@ def _character_groups(text, cast=None):
     return groups
 
 
-def _prop_groups(text):
-    """Props in the order the shot mentions them, with their counts."""
+def _prop_match(phrase):
+    """The first prop a phrase names, in reading order, or None."""
+    low = str(phrase or "").lower()
+    best = None
+    for pattern, label, kind, scale, color in _PROP_LEXICON:
+        match = re.search(pattern, low)
+        if match is None:
+            continue
+        if best is None or match.start() < best["start"]:
+            best = {
+                "start": match.start(), "label": label, "kind": kind,
+                "scale": list(scale), "color": color,
+            }
+    return best
+
+
+def _prop_groups(text, cast=None):
+    """Props in the order the shot mentions them, with their counts.
+
+    A stand-in picked in the Assets tab wins over both the name and the
+    description. Otherwise a project prop whose written description says what
+    it is wins over the noun in its name: an "Amber Fungus Shelf" described as
+    a cluster of fungi stages as that growth, not as household furniture. The
+    name's own guess gives way only where the name stands in the shot, and a
+    name the shot says is absent stages nothing at all.
+    """
     groups = []
     for pattern, label, kind, scale, color in _PROP_LEXICON:
         matches = [
@@ -639,6 +699,80 @@ def _prop_groups(text):
             "count": _mention_total(text, matches),
         })
     groups.sort(key=lambda item: item["start"])
+    for entry in cast or []:
+        if not isinstance(entry, dict) or str(entry.get("kind") or "") != "prop":
+            continue
+        name = " ".join(str(entry.get("name") or "").split())
+        description = " ".join(str(entry.get("description") or "").split())
+        if not name:
+            continue
+        mentions = list(re.finditer(
+            r"(?<!\w)%s(?!\w)" % re.escape(name.lower()), text,
+        ))
+        if not mentions:
+            continue
+        absent = [
+            mention for mention in mentions
+            if _mention_is_negated(text, mention)
+        ]
+        if absent:
+            # A shot that says the prop is absent names it to leave it out:
+            # "no Amber Fungus Shelf" stages nothing, and the furniture word
+            # inside the name goes with the name it belongs to.
+            groups = [
+                group for group in groups
+                if not any(
+                    mention.start() <= group["start"] < mention.end()
+                    for mention in absent
+                )
+            ]
+        present = [mention for mention in mentions if mention not in absent]
+        if not present:
+            continue
+        mention = present[0]
+        start, end = mention.start(), mention.end()
+        # A stand-in picked in the Assets tab wins over both the description
+        # and the name: the director chose what this prop looks like, and a
+        # plan, a Reset or a Regenerate must draw that shape again.
+        chosen = prop_stand_in_shape(entry.get("stand_in"))
+        if chosen is not None:
+            described = {**chosen, "start": start}
+        elif description:
+            described = _prop_match(description)
+        else:
+            described = None
+        if described is None:
+            # No shape overrides the name's own noun. The object still carries
+            # the prop it stands for, so the Blocking tab can show and change
+            # that prop's stand-in on the object itself.
+            groups = [
+                {**group, "prop": name} if start <= group["start"] < end else group
+                for group in groups
+            ]
+            continue
+        kept = []
+        replaced = False
+        for group in groups:
+            if start <= group["start"] < end:
+                if group["label"] == described["label"]:
+                    kept.append({**group, "prop": name})
+                    replaced = True
+                continue
+            kept.append(group)
+        if not replaced:
+            kept.append({**described, "count": 1, "prop": name})
+        groups = kept
+    groups.sort(key=lambda item: item["start"])
+    # "A shelf of amber fungus" and "Amber Fungus Shelf" name one growth:
+    # keep the fungus and drop the furniture word it hangs from.
+    growth = [group for group in groups if group["label"] == "Fungus"]
+    if growth:
+        groups = [
+            group for group in groups
+            if group["label"] != "Shelf"
+            or not any(abs(group["start"] - other["start"]) <= 48
+                       for other in growth)
+        ]
     return groups
 
 
@@ -3459,6 +3593,7 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     """
     text = str(prompt or "").strip()
     cast = [entry for entry in (cast or []) if isinstance(entry, dict)]
+    resolved_cast = list(cast)
     location_names = [
         str(entry.get("name") or "").strip()
         for entry in cast
@@ -3598,7 +3733,7 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     placed = []
     background_index = 0
     prop_index = 0
-    prop_groups = _prop_groups(low)
+    prop_groups = _prop_groups(low, cast=resolved_cast)
     prop_groups = ([group for group in prop_groups if group["label"] in _PROP_BACKGROUND]
                    + [group for group in prop_groups if group["label"] not in _PROP_BACKGROUND])
     carried_count = {}
@@ -3611,6 +3746,10 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                 "color": group["color"], "label": group["label"],
                 "_start": group["start"],
             }
+            if group.get("prop"):
+                # The project prop this stand-in belongs to, so the Blocking
+                # tab can show and change that prop's own pick on the object.
+                entry["prop"] = group["prop"]
             # One scene, one set: a prop the earlier shots staged keeps its
             # mark, unless this shot's own words move it to a new place.
             seen = carried_count.get(group["label"], 0)
@@ -4534,6 +4673,17 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand"):
             np.array([0.12, 0.16, 0.22], dtype=np.float32))
         box([0.0, sy * 0.18, 0.0], [sx * 0.18, sy * 0.36, sz * 0.18], dark)
         box([0.0, sy * 0.04, 0.0], [sx * 0.55, sy * 0.08, sz * 0.70], dark)
+    elif label == "Fungus":
+        # A cluster of rounded caps on short stems, matching the editor: a
+        # fungus shelf reads as growth, not as the furniture its name also
+        # mentions.
+        for x, z, top, radius in (
+                (-0.30, 0.16, 0.34, 0.30), (0.26, -0.08, 0.48, 0.24),
+                (0.02, 0.28, 0.62, 0.19)):
+            cylinder([x * sx, 0.0, z * sz],
+                     radius * sx * 0.16, radius * sx * 0.12,
+                     sy * top, 8, dark)
+            sphere([x * sx, sy * top, z * sz], radius * sx, 6, 10, main)
     elif label == "Shelf":
         for side in (-1.0, 1.0):
             box([side * sx * 0.46, sy * 0.50, 0.0], [sx * 0.08, sy, sz], dark)

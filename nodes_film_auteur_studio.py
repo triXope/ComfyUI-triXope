@@ -1261,10 +1261,12 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.Combo.Input(
                     "blocking_llm", options=["off", "on"], default="off",
                     tooltip=(
-                        "Optional parse when a shot first gets its Blocking setup. "
-                        "It runs the Models tab's own text model (a Local: encoder "
-                        "or an Ollama: model). Off uses the offline builder; any "
-                        "error falls back to it, and Reset stays offline."
+                        "Optional parse for the Blocking tab. Write/Process "
+                        "Screenplay and the tab's Regenerate button run the Models "
+                        "tab's own text model (a Local: encoder or an Ollama: "
+                        "model) when this is on. Off uses the offline builder; any "
+                        "error falls back to it, and a shot's own Reset stays "
+                        "offline."
                     ),
                 ),
                 # Appended last like every later input, so no saved workflow's
@@ -1292,6 +1294,46 @@ class FilmAuteurStudio(io.ComfyNode):
     @classmethod
     @_unwrapped_inputs
     def execute(
+        cls,
+        script_override: str = "",
+        audio_override=None,
+        ref_image_batch_override=None,
+        ref_video_batch_override=None,
+        keyframe_batch_override=None,
+        fps: str = "24",
+        project_json: str = "",
+        ui_action: str = "inspect",
+        audio_drive: bool = False,
+        length_seconds: int = 5,
+        **kwargs,
+    ) -> io.NodeOutput:
+        """Run one studio job after the job before it finishes.
+
+        ComfyUI queues its own prompts one at a time, but the Blocking tab's
+        Regenerate asks the server directly, so it can start while a queued
+        generation is still running. ``_JOB_LOCK`` holds the two apart: a
+        generation that starts during a rebuild waits for it, and a rebuild that
+        starts during a generation waits too. Only one job uses the models at a
+        time, which is what keeps the server alive.
+        """
+        with _JOB_LOCK:
+            return cls._execute_job(
+                script_override=script_override,
+                audio_override=audio_override,
+                ref_image_batch_override=ref_image_batch_override,
+                ref_video_batch_override=ref_video_batch_override,
+                keyframe_batch_override=keyframe_batch_override,
+                fps=fps,
+                project_json=project_json,
+                ui_action=ui_action,
+                audio_drive=audio_drive,
+                length_seconds=length_seconds,
+                **kwargs,
+            )
+
+    @classmethod
+    @_unwrapped_inputs
+    def _execute_job(
         cls,
         script_override: str = "",
         audio_override=None,
@@ -1577,15 +1619,24 @@ class FilmAuteurStudio(io.ComfyNode):
             "audio_drive": bool(audio_drive),
             "drive_audio": drive_audio,
         }, _recorded_reference_lists(project))
-        # The shot list is the blocking's source: a shot gets its scene the
-        # moment it is planned, before any render or a visit to the tab. This
+        # A write is the only pass that plans blocking. A shot gets its scene
+        # the moment its screenplay is written, before any render or a visit
+        # to the tab, and every other run leaves the saved setups alone. This
         # runs after ``values`` is built, because that is where the writer's
         # character, prop and location lists live for a new film.
-        _ensure_shot_blocking(
-            project.get("shots") or [], values, stored_labels,
-            _blocking_llm_settings(kwargs),
-            story_beats=values.get("story_beats"),
-        )
+        if write_result is not None:
+            # The props the writer kept carry their picked stand-in into the
+            # new plan, so a rewrite never re-guesses a shape the director
+            # already chose in the Assets tab.
+            values["prop_stand_ins"] = (
+                dict(project.get("prop_stand_ins"))
+                if isinstance(project.get("prop_stand_ins"), dict) else {}
+            )
+            _ensure_shot_blocking(
+                project.get("shots") or [], values, stored_labels,
+                _blocking_llm_settings(kwargs),
+                story_beats=values.get("story_beats"),
+            )
         # Supplied batches become project assets before anything is generated,
         # so the missing-asset checks already see them and those entries are
         # never rendered.
@@ -2308,6 +2359,29 @@ def _publish_export(node_id, asset):
         print("[FilmAuteurStudio] could not publish the export: %s" % error)
 
 
+def _publish_blocking_job(state, node_id=""):
+    """Name the blocking rebuild's place in the job order for the corner pill.
+
+    ``waiting`` means a prompt holds the job lock and the rebuild is next;
+    ``running`` means the rebuild holds the lock and a queued prompt waits
+    behind it; ``idle`` means no rebuild is in the job.
+    """
+    try:
+        from server import PromptServer
+    except Exception:
+        return
+    instance = getattr(PromptServer, "instance", None)
+    if instance is None:
+        return
+    try:
+        instance.send_sync(
+            "film_auteur_studio.blocking_job",
+            {"node_id": str(node_id or ""), "state": str(state or "idle")},
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] could not publish the blocking job: %s" % error)
+
+
 def _publish_asset_progress(node_id, asset):
     """Name the one asset a generation run is building right now.
 
@@ -2328,6 +2402,18 @@ def _publish_asset_progress(node_id, asset):
     except Exception as error:
         print("[FilmAuteurStudio] could not publish asset progress: %s" % error)
 
+
+#: One studio job at a time. ComfyUI runs its prompts one at a time, but the
+#: Blocking tab's Regenerate asks the server directly, so it can start while a
+#: queued generation is running. Both drive the same models, and a model asked
+#: for two jobs at once can crash the server. Every job takes this lock, so a
+#: job that starts during another one waits for it to finish.
+_JOB_LOCK = threading.Lock()
+
+#: The Blocking tab's Regenerate is one job outside ComfyUI's prompt queue, so
+#: ComfyUI's own stop cannot reach it between shots. The tab's Cancel button
+#: sets this flag and the rebuild checks it before each shot.
+_BLOCKING_CANCEL = threading.Event()
 
 #: Records for stopping this node's runs. ComfyUI's interrupt is one flag that is
 #: cleared at the start of every prompt and only reaches the call it landed in,
@@ -12252,13 +12338,11 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     shots = project.get("shots") or []
     if not shots:
         return "[]"
-    # Every shot gets a blocking scene before it is rendered or storyboarded,
-    # so the ControlNet always has a pass to control and the storyboard always
-    # has a reference frame. A scene that already exists is left alone.
-    _ensure_shot_blocking(
-        shots, assets, _project_subject_labels(project),
-        story_beats=project.get("story_beats"),
-    )
+    # A render reads the scenes the Blocking tab and the write pass saved. It
+    # never restages a shot: only Write/Process Screenplay and the Blocking
+    # tab's Regenerate button build blocking, so Queue all, Re-plan and every
+    # other run render the setups this film already has. A shot with no scene
+    # renders without the ControlNet pass.
     # The shot list strips dialogue into the beats, so a rendered shot prompt
     # cannot show that a later repeat was written on purpose. Read the locked
     # screenplay instead and let the speech guard know which lines it repeats.
@@ -15838,12 +15922,10 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
     location_ref_alpha = _safe_reference_alpha(settings.get("ref_alpha"))
     still_reference_weight = _h3_image_reference_weight(settings)
 
-    # A run that is only about to draw storyboards still needs every shot's
-    # blocking scene: frame 0 is attached to the storyboard it belongs to.
-    _ensure_shot_blocking(
-        project.get("shots") or [], assets, _project_subject_labels(project),
-        story_beats=project.get("story_beats"),
-    )
+    # A storyboard reads the scene the Blocking tab and the write pass saved:
+    # frame 0 of that scene is attached to the storyboard it belongs to. This
+    # pass never restages a shot, so drawing storyboards cannot replace a
+    # setup the director edited.
     asset_keys = ("character_list", "prop_list", "location_list", "storyboards")
     old_lists = {
         key: list(assets.get(key) or [])
@@ -19555,6 +19637,83 @@ def _register_routes():
                 payload, headers={"Cache-Control": "no-store"},
             )
 
+    if "/film_auteur_studio/blocking_cancel" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/blocking_cancel")
+        async def blocking_cancel(request: web.Request) -> web.Response:
+            # A rebuild is not a prompt, so /interrupt cannot end it. This flag
+            # is the rebuild's own stop: the job checks it before every shot.
+            _BLOCKING_CANCEL.set()
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            node_id = str(body.get("node_id") or "") if isinstance(body, dict) else ""
+            # The job may wait behind a running prompt. Its own "idle" event
+            # then comes only when the lock frees, so drop the tab's "Next in
+            # queue" pill now.
+            _publish_blocking_job("idle", node_id)
+            return web.json_response(
+                {"cancelled": True}, headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/blocking_regenerate" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/blocking_regenerate")
+        async def blocking_regenerate(request: web.Request) -> web.Response:
+            import asyncio
+
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response(
+                    {"error": "blocking request must be JSON"}, status=400,
+                )
+            shots = body.get("shots") if isinstance(body, dict) else None
+            if not isinstance(shots, list) or not shots:
+                return web.json_response(
+                    {"error": "shots are required"}, status=400,
+                )
+            assets, stored = _blocking_route_context(body)
+            # The switch and the text model travel with the request: the
+            # editor holds both widgets, and this route runs outside a prompt.
+            llm = _blocking_llm_settings({
+                "blocking_llm": body.get("blocking_llm"),
+                "text_clip": body.get("text_clip"),
+            })
+            # A cancel from an older rebuild belongs to that rebuild, not
+            # this one: start this job with a clear stop.
+            _BLOCKING_CANCEL.clear()
+            node_id = str(body.get("node_id") or "")
+            # The job may have to wait for a prompt that holds the lock. Say
+            # so now, so the tab names the rebuild as the next process.
+            _publish_blocking_job("waiting", node_id)
+            try:
+                # A text model over every shot is slow: keep the event loop
+                # free so the queue and every other route stay live.
+                payload = await asyncio.get_running_loop().run_in_executor(
+                    None, _blocking_regenerate_job,
+                    shots, assets, stored, llm,
+                    str(body.get("story_beats") or ""),
+                    node_id,
+                )
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            except BaseException as error:
+                # Current ComfyUI makes its cancel a BaseException, so a Cancel
+                # press during the rebuild reaches here unmasked. Answer the
+                # tab with a clean stop: no setup was sent back, so every shot
+                # keeps the one it had.
+                if _is_interrupt(error):
+                    return web.json_response(
+                        {"cancelled": True, "shots": []},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if isinstance(error, Exception):
+                    return web.json_response({"error": str(error)}, status=500)
+                raise
+            return web.json_response(
+                payload, headers={"Cache-Control": "no-store"},
+            )
+
     if "/film_auteur_studio/file" not in existing:
         @PromptServer.instance.routes.get("/film_auteur_studio/file")
         async def serve_project_file(request: web.Request) -> web.StreamResponse:
@@ -19911,6 +20070,70 @@ def _blocking_asset_cast(assets, text=""):
     return cast
 
 
+#: A name's lookup key drops a leading article. A subject definition loses
+#: the "The" an asset list keeps, so "Amber Fungus Shelf" and "The Amber
+#: Fungus Shelf" must still meet on the same prop.
+_BLOCKING_NAME_ARTICLE_RE = re.compile(r"^(?:the|a|an)\s+", re.IGNORECASE)
+
+
+def _blocking_name_key(name):
+    """The folded key that matches a cast name to a project asset name."""
+    key = " ".join(str(name or "").split()).casefold()
+    return _BLOCKING_NAME_ARTICLE_RE.sub("", key)
+
+
+def _blocking_prop_descriptions(assets):
+    """Each project prop's written description, by folded name and alias.
+
+    The Blocking builder reads words, and a prop's name is not always what it
+    looks like: a shelf of fungus shares its name with furniture. The asset's
+    description travels with the cast so the builder can read it first. Names
+    match with a leading article removed, so a label that drops the asset's
+    "The" still finds the description.
+    """
+    if not isinstance(assets, dict):
+        return {}
+    found = {}
+    for entry in assets.get("prop_list") or []:
+        if not isinstance(entry, dict):
+            continue
+        description = " ".join(str(entry.get("description") or "").split())
+        if not description:
+            continue
+        for name in [entry.get("name")] + list(entry.get("aliases") or []):
+            key = _blocking_name_key(name)
+            if key:
+                found[key] = description
+    return found
+
+
+def _blocking_prop_stand_ins(assets):
+    """Each prop's chosen Blocking stand-in, by folded name and alias.
+
+    The Assets tab stores one label per prop on the project, so a plan, a Reset
+    or a Regenerate draws the shape the director picked instead of guessing it
+    again from the name and the description. A label the builder does not know
+    is ignored, so an older or hand-edited project still stages the prop.
+    """
+    if not isinstance(assets, dict):
+        return {}
+    chosen = assets.get("prop_stand_ins")
+    if not isinstance(chosen, dict):
+        return {}
+    try:
+        from .nodes_previz import prop_stand_in_labels
+        known = set(prop_stand_in_labels())
+    except Exception:
+        return {}
+    found = {}
+    for name, label in chosen.items():
+        key = _blocking_name_key(name)
+        label = str(label or "").strip()
+        if key and label in known:
+            found[key] = label
+    return found
+
+
 def _blocking_cast(shot, assets=None, stored=None):
     """Characters, places and props the Blocking builder must know by name.
 
@@ -19934,6 +20157,18 @@ def _blocking_cast(shot, assets=None, stored=None):
             continue
         known.add(entry["name"].casefold())
         cast.append(entry)
+    descriptions = _blocking_prop_descriptions(assets)
+    stand_ins = _blocking_prop_stand_ins(assets)
+    for entry in cast:
+        if str(entry.get("kind") or "") != "prop":
+            continue
+        key = _blocking_name_key(entry["name"])
+        description = descriptions.get(key)
+        if description:
+            entry["description"] = description
+        stand_in = stand_ins.get(key)
+        if stand_in:
+            entry["stand_in"] = stand_in
     return cast
 
 
@@ -20050,7 +20285,8 @@ def _shot_beat_line(shot, story_beats=None, shot_count=None):
     return ""
 
 
-def _generated_blocking_scene(shot, assets=None, stored=None, llm=None):
+def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
+                              progress=None):
     """The setup the shot list generates for one shot.
 
     The shot's own camera phrase and its first/last-frame arrangement are
@@ -20062,7 +20298,18 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None):
     ``llm`` is the opt-in parser settings. When it is on, the model builds the
     scene and the builder's normalizer clamps it; any error falls back to the
     offline builder, so a missing server never leaves a shot without a setup.
+
+    ``progress`` is ``(position, total)`` when a whole film is building: the
+    console names the shot before its parse starts, so a slow text model shows
+    where the build is.
     """
+    if progress:
+        position, total = progress
+        print(
+            "[FilmAuteurStudio] currently generating camera setup for shot "
+            "%s of %s..." % (position, total),
+            flush=True,
+        )
     try:
         from .nodes_previz import scene_from_prompt
     except Exception as error:
@@ -20090,6 +20337,10 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None):
                 layout=shot.get("scene_layout"),
             )
         except Exception as error:
+            if _is_interrupt(error):
+                # A stop is not a parse failure: the caller must end the job,
+                # not quietly fall back for every remaining shot.
+                raise
             print(
                 "[FilmAuteurStudio] blocking parse failed (%s); "
                 "using the offline builder." % error
@@ -20135,6 +20386,10 @@ def _blocking_route_context(body):
         key: lists.get(key) if isinstance(lists.get(key), list) else []
         for key in ("character_list", "prop_list", "location_list")
     }
+    if isinstance(lists.get("prop_stand_ins"), dict):
+        # The Assets tab's picker travels with the request: a Reset or a
+        # Regenerate must draw the chosen stand-in, not guess it again.
+        assets["prop_stand_ins"] = dict(lists["prop_stand_ins"])
     return assets, _normalise_subject_labels(body.get("subject_labels"))
 
 
@@ -20169,6 +20424,94 @@ def _blocking_migrate_payload(shot, blocking, assets=None, stored=None):
     record["blocking"] = blocking
     _ensure_shot_blocking([record], assets, stored)
     return {"blocking": record.get("blocking") or blocking}
+
+
+def _blocking_regenerate_job(shots, assets=None, stored=None, llm=None,
+                             story_beats="", node_id=""):
+    """Rebuild blocking as one job, after the job already running.
+
+    The Blocking tab asks the server directly, outside ComfyUI's prompt queue,
+    so a queued generation could otherwise use the models at the same time.
+    This waits for the running job and holds the next one back until it ends.
+    ``node_id`` lets the tab's corner pill name the rebuild as the next
+    process while it waits, and as the running one once it holds the lock.
+    """
+    with _JOB_LOCK:
+        if _BLOCKING_CANCEL.is_set():
+            # The tab stopped this rebuild while it waited for the running
+            # job; no shot was built, so no setup may go back.
+            _publish_blocking_job("idle", node_id)
+            return {"cancelled": True, "shots": []}
+        _publish_blocking_job("running", node_id)
+        try:
+            return _blocking_regenerate_payload(
+                shots, assets, stored, llm, story_beats,
+                cancelled=_BLOCKING_CANCEL.is_set,
+            )
+        finally:
+            _publish_blocking_job("idle", node_id)
+
+
+def _blocking_regenerate_payload(shots, assets=None, stored=None, llm=None,
+                                 story_beats="", cancelled=None):
+    """Reset every shot's blocking setup, then build it again.
+
+    The Blocking tab's Regenerate button sends the whole shot list in story
+    order. Each record loses the setup it had, so a staging the director
+    edited is replaced by a fresh one built from that shot's own text. The
+    ``llm`` settings decide the builder: when they are on, the Models tab's
+    text model parses the shot, and any failure falls back to the offline
+    builder.
+
+    Returns ``{"shots": [{"id": ..., "blocking": {...}}, ...]}`` in the same
+    order, so the editor can put each rebuilt setup back on its own shot. A
+    cancelled build returns ``{"cancelled": True, "shots": []}`` instead, so
+    the tab keeps every setup it had.
+    """
+    records = []
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        if not str(shot.get("id") or "").strip():
+            continue
+        record = dict(shot)
+        # Reset means reset: the old scene, its fingerprints and its
+        # ``edited`` mark all go, so the rebuild is the generated setup and
+        # the next upgrade checks read it as untouched.
+        record.pop("blocking", None)
+        records.append(record)
+    if not records:
+        raise ValueError("shots with ids are required")
+    if cancelled and cancelled():
+        return {"cancelled": True, "shots": []}
+    _ensure_shot_blocking(
+        records, assets, stored, llm,
+        story_beats=str(story_beats or "").strip() or None,
+        cancelled=cancelled,
+    )
+    if cancelled and cancelled():
+        # The stop landed mid-build. No setup goes back, so every shot keeps
+        # the one it had rather than taking a half-rebuilt set.
+        return {"cancelled": True, "shots": []}
+    built = sum(
+        1 for record in records
+        if isinstance(record.get("blocking"), dict)
+        and isinstance(record["blocking"].get("scene"), dict)
+    )
+    print(
+        "[FilmAuteurStudio] blocking rebuild finished: built %d of %d "
+        "shot setups." % (built, len(records)),
+        flush=True,
+    )
+    return {
+        "shots": [
+            {
+                "id": str(record.get("id") or ""),
+                "blocking": record.get("blocking") or {},
+            }
+            for record in records
+        ],
+    }
 
 
 def _shift_action_path(path, obj):
@@ -20252,7 +20595,8 @@ def _blocking_scene_edits(scene, fingerprints=None):
     }
 
 
-def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None):
+def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None,
+                            progress=None):
     """Bring one older generated setup to the current builder without losing edits.
 
     The one-time upgrade must never replace work made in the Blocking tab:
@@ -20297,7 +20641,9 @@ def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None):
             # still matches the baseline it was generated from is rebuilt.
             return False
     before = json.dumps(blocking, sort_keys=True, default=str)
-    generated = _generated_blocking_scene(shot, assets, stored, llm)
+    generated = _generated_blocking_scene(
+        shot, assets, stored, llm, progress=progress,
+    )
     baseline = scene_fingerprints(generated)
     generated_text = json.dumps(generated, sort_keys=True, default=str)
     current_text = json.dumps(scene, sort_keys=True, default=str)
@@ -20484,13 +20830,15 @@ def _shot_blocking(shot, stored=None, recorded_prompt=False):
 
 
 def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
-                          story_beats=None):
+                          story_beats=None, cancelled=None):
     """Give every shot its own blocking scene, built from its text.
 
     ``assets`` is the project's reference lists, used when a shot's prompt has
     no subject definitions to resolve its labels. ``story_beats`` is the
     project's beat sheet: each shot's own block times its actors, and a shot
-    with no block keeps the builder's whole-action path.
+    with no block keeps the builder's whole-action path. ``cancelled`` is the
+    rebuild's own stop: it is checked before each shot, so a Cancel press ends
+    the job between two parses instead of after the whole film.
 
     A missing or empty scene is filled here. A scene the Blocking tab made is
     kept exactly; an older generated scene is upgraded once by
@@ -20505,6 +20853,7 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
         print("[FilmAuteurStudio] blocking previz is unavailable: %s" % error)
         return
     shots = list(shots or [])
+    total = len(shots)
     # Each shot reads the previous shot's end state as a second source behind
     # its own text. The list order is the story order, so a shot never reads
     # a later shot.
@@ -20525,10 +20874,12 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
         layouts[place] = merge_scene_layout(
             layouts.get(place), scene_layout(scene, text))
 
-    for shot in shots:
+    for position, shot in enumerate(shots, 1):
+        if cancelled and cancelled():
+            return
         if not isinstance(shot, dict):
             continue
-        beats = _shot_beat_line(shot, story_beats, len(shots))
+        beats = _shot_beat_line(shot, story_beats, total)
         build_shot = dict(shot)
         place = _shot_location(str(shot.get("heading") or ""))
         shot_text = _shot_blocking_prompt(build_shot, stored)
@@ -20569,8 +20920,13 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
             # a continuity note. An edited scene keeps its work; see
             # ``_upgrade_blocking_scene``.
             try:
-                _upgrade_blocking_scene(build_shot, blocking, assets, stored, llm)
+                _upgrade_blocking_scene(
+                    build_shot, blocking, assets, stored, llm,
+                    progress=(position, total),
+                )
             except Exception as error:
+                if _is_interrupt(error):
+                    raise
                 print("[FilmAuteurStudio] blocking upgrade failed: %s" % error)
             if isinstance(blocking.get("scene"), dict):
                 previous_scene = blocking["scene"]
@@ -20584,8 +20940,15 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
         record = dict(record) if isinstance(record, dict) else {}
         prompt = _shot_blocking_prompt(build_shot, stored)
         try:
-            scene = _generated_blocking_scene(build_shot, assets, stored, llm)
+            scene = _generated_blocking_scene(
+                build_shot, assets, stored, llm,
+                progress=(position, total),
+            )
         except Exception as error:
+            if _is_interrupt(error):
+                # A Cancel press is not a scene failure: end the job instead
+                # of rebuilding the rest of the film one fallback at a time.
+                raise
             print("[FilmAuteurStudio] blocking scene failed: %s" % error)
             continue
         record.update({
@@ -20614,6 +20977,8 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
     # all: add the ones this shot leaves out at their place mark. Only a scene
     # that still matches its baseline is touched, and its camera keys are
     # kept, so a close-up stays a close-up.
+    if cancelled and cancelled():
+        return
     for shot in shots:
         if not isinstance(shot, dict):
             continue

@@ -99,6 +99,10 @@ export function normalizeBlockingScene(scene) {
       // name ("Vehicle_2" -> "Vehicle").
       const label = String(item.label || "").trim().slice(0, 40);
       if (label) entry.label = label;
+      // The project prop this object stands for, when the shot names one. The
+      // Blocking page shows that prop's picked stand-in on the object.
+      const propName = String(item.prop || "").trim().slice(0, 60);
+      if (propName) entry.prop = propName;
       // A place piece this shot hides (it stood between the lens and the
       // actor) keeps its flag through the editor, so the camera view and the
       // bin preview show the actor and not the piece in front of them.
@@ -468,6 +472,22 @@ function buildObjectMesh(THREE, object, index) {
     box([0, 0.62, 0.55], [0.88, 0.64, 0.10], glass);
     box([0, 0.18, 0], [0.18, 0.36, 0.18], dark);
     box([0, 0.04, 0], [0.55, 0.08, 0.70], dark);
+  } else if (label === "Fungus") {
+    // A cluster of rounded caps on short stems: a fungus shelf reads as
+    // growth, not as the furniture its name also mentions. The parts mirror
+    // nodes_previz.py's depth pass.
+    for (const [x, z, top, radius] of [
+      [-0.30, 0.16, 0.34, 0.30],
+      [0.26, -0.08, 0.48, 0.24],
+      [0.02, 0.28, 0.62, 0.19],
+    ]) {
+      cylinder([x, top * 0.5, z], radius * 0.16, top, dark);
+      // The cap has to take the object's own width scale: the depth pass
+      // builds it at radius * sx, and a plain radius * 2 here reads smaller.
+      // sphere() takes a world diameter, so the group's scale is not applied
+      // to it a second time.
+      sphere([x, top, z], radius * 2 * sx, main);
+    }
   } else if (label === "Shelf") {
     for (const side of [-1, 1]) {
       box([side * 0.46, 0.50, 0], [0.08, 1, 1], dark);
@@ -710,10 +730,24 @@ export async function renderBlockingThumbnail(scene, width = 320, height = 180) 
 }
 
 export async function createBlockingEditor({
-  host, scene, duration, onChange, onStatus, onReset,
+  host, scene, duration, description, onChange, onStatus, onReset,
+  standIns = null, standInChoices = [], standInShapes = null, onStandIn = null,
 }) {
   const THREE = await loadThree();
   const initialScene = normalizeBlockingScene(scene);
+  const shotDescription = String(description || "").trim();
+  // The Assets tab's picks, keyed the way the project map is: folded and
+  // single-spaced, without a leading article.
+  const standInMap = standIns && typeof standIns === "object" ? standIns : {};
+  const standInKey = (name) => String(name || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+    .replace(/^(?:the|a|an)\s+/, "");
+  const standInShape = (label) => (
+    standInShapes && typeof standInShapes === "object"
+      ? standInShapes[label] || null : null
+  );
   const state = {
     scene: initialScene,
     t: 0,
@@ -1439,6 +1473,20 @@ export async function createBlockingEditor({
     inspector.textContent = "";
     const object = state.scene.objects[state.selected];
 
+    // The shot's text is reference only: it goes below every control so the
+    // camera and item fields stay first, and it cannot be edited here.
+    const appendShotDescription = () => {
+      if (!shotDescription) return;
+      const block = document.createElement("div");
+      block.className = "h3t-blocking-description";
+      const label = document.createElement("b");
+      label.textContent = "Shot description";
+      const body = document.createElement("p");
+      body.textContent = shotDescription;
+      block.append(label, body);
+      inspector.appendChild(block);
+    };
+
     const pose = cameraState();
     const camRow = document.createElement("div");
     camRow.className = "h3t-blocking-row";
@@ -1503,7 +1551,10 @@ export async function createBlockingEditor({
     addRow.appendChild(add);
     inspector.appendChild(addRow);
 
-    if (!object) return;
+    if (!object) {
+      appendShotDescription();
+      return;
+    }
     const row = document.createElement("div");
     row.className = "h3t-blocking-row";
 
@@ -1621,6 +1672,56 @@ export async function createBlockingEditor({
     row.append(name, kind, ...fields, yawWrap, color, del);
     inspector.appendChild(row);
 
+    // A project prop shows its picked stand-in here, on the object it staged.
+    // The pick is saved exactly like the Assets tab's picker, so either place
+    // changes the same value, and the object redraws at once when it changes.
+    if (object.prop && standInChoices.length) {
+      const pickRow = document.createElement("div");
+      pickRow.className = "h3t-blocking-row h3t-blocking-standin-row";
+      const pickLabel = document.createElement("b");
+      pickLabel.textContent = "Stand-in";
+      const propName = document.createElement("span");
+      propName.className = "h3t-blocking-prop";
+      propName.textContent = object.prop;
+      propName.title = "The project prop this object stands for";
+      const pick = document.createElement("select");
+      pick.title = `The Blocking shape for ${object.prop}; it saves with the project`;
+      const guessed = object.label ? String(object.label).replace(/_/g, " ") : "";
+      for (const [value, text] of [
+        ["", guessed ? `Auto (from the text: ${guessed})` : "Auto (from the text)"],
+        ...standInChoices.map((label) => [label, String(label).replace(/_/g, " ")]),
+      ]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        pick.appendChild(option);
+      }
+      pick.value = String(standInMap[standInKey(object.prop)] || "");
+      pick.addEventListener("change", () => {
+        const choice = pick.value;
+        if (onStandIn) onStandIn(object.prop, choice);
+        const shape = standInShape(choice);
+        if (choice && shape) {
+          snapshot();
+          object.label = choice;
+          object.kind = shape.kind;
+          object.scale = [...shape.scale];
+          object.color = shape.color;
+          rebuildObjects();
+          commit();
+          setStatus(`${object.prop} now stages as ${String(choice).replace(/_/g, " ")}.`);
+          refreshInspector();
+          return;
+        }
+        // Auto clears the pick. The guessed shape comes back on the next
+        // Reset or Regenerate, because this scene's objects are already built.
+        setStatus(`${object.prop} is back on Auto; press ↺ Reset to restage it from the text.`);
+        refreshInspector();
+      });
+      pickRow.append(pickLabel, propName, pick);
+      inspector.appendChild(pickRow);
+    }
+
     // The track selector still targets the camera or a staged item.
     const trackRow = document.createElement("div");
     trackRow.className = "h3t-blocking-row";
@@ -1653,6 +1754,7 @@ export async function createBlockingEditor({
     track.appendChild(trackSelect);
     trackRow.append(track);
     inspector.appendChild(trackRow);
+    appendShotDescription();
   }
 
   function viewportAt(event) {

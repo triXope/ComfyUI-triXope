@@ -1820,6 +1820,18 @@ def merge_project(state, shots, fps, name=""):
     if (len(dip_color) == 7 and dip_color.startswith("#")
             and all(char in "0123456789abcdefABCDEF" for char in dip_color[1:])):
         project["dip_color"] = dip_color
+    # The Blocking stand-in chosen for each prop belongs to the film: a merge
+    # from the editor keeps the Assets tab's picks, so a Reset or a Regenerate
+    # draws the shape the director chose instead of guessing it again.
+    stand_ins = state.get("prop_stand_ins")
+    if isinstance(stand_ins, dict):
+        picked = {
+            str(name).strip(): str(label).strip()
+            for name, label in stand_ins.items()
+            if str(name).strip() and str(label).strip()
+        }
+        if picked:
+            project["prop_stand_ins"] = picked
     # Effect transitions are attached to a pair of clips, not to the H3
     # transition mode. They are timeline edits, so a merge must carry them
     # exactly like clips, adjustments and the dip colour.

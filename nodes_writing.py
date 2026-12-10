@@ -803,6 +803,29 @@ def _is_processing_interrupted(error):
     return isinstance(interrupt_type, type) and isinstance(error, interrupt_type)
 
 
+def _prepare_prompt_server_for_text_generation():
+    """Give ComfyUI's progress hook the field it reads, when the build has none.
+
+    A Local: text model generates from a route, outside a prompt. ComfyUI's
+    progress hook sends each update through ``PromptServer`` and falls back to
+    ``last_prompt_id`` when an update carries none. Some builds only set that
+    field when a prompt starts, so the first generation after a restart failed
+    with ``'PromptServer' object has no attribute 'last_prompt_id'``. None is
+    the value ComfyUI itself uses outside a prompt.
+    """
+    try:
+        import server
+    except ImportError:
+        return
+    instance = getattr(getattr(server, "PromptServer", None), "instance", None)
+    if instance is None or hasattr(instance, "last_prompt_id"):
+        return
+    try:
+        instance.last_prompt_id = None
+    except Exception:
+        pass
+
+
 def _release_comfyui_cached_memory():
     """Clear unused allocator cache only; do not unload models owned by other nodes."""
     try:
@@ -1995,10 +2018,13 @@ OUTPUT EXECUTION: Output only the entries, no greetings, notes or summaries.
 PROP_STAGE1_PROMPT = """You are an expert Prop Master and Screenplay Analyst. Your task is to analyze screenplays or scripts provided by the user and extract complete, fully detailed descriptions for every crucial object, prop, or key item that plays a significant role in the narrative.
 
 PIPELINE CONTEXT:
-Props are the SECOND assets in the generation order (characters -> props -> locations). Each prop is generated as an isolated reference image and is then cited by exact name in shots. The name you choose is the only link between the prop image and every prompt that uses it. Costume pieces, set pieces, architectural elements and vegetation count as props when they are visually important and can be shown as an isolated object.
+Props are the SECOND assets in the generation order (characters -> props -> locations). Each prop is generated as an isolated reference image and is then cited by exact name in shots. The name you choose is the only link between the prop image and every prompt that uses it. Set pieces, architectural elements and vegetation count as props when they are visually important and can be shown as an isolated object. Clothing, footwear, jewelry, glasses, hats, belts and other accessories that a character wears are NOT props when they are part of the character's initial sheet wardrobe below: that sheet already renders them. A change of clothing later in the story, or a worn accessory or carried object that is not in that initial wardrobe, IS a prop and must be listed.
 
 CHARACTER NAMES (already assigned; never reuse them as prop names):
 @@CHARACTERS@@
+
+INITIAL CHARACTER WARDROBES (already rendered on each character sheet; never list these again):
+@@WARDROBES@@
 
 CORE RULES & REQUIREMENTS:
 1. Mandatory Standardized Name Header: EVERY prop entry MUST explicitly begin with `Object Name: [EXACT PROP NAME] - `.
@@ -2006,7 +2032,7 @@ CORE RULES & REQUIREMENTS:
 
 OUTPUT FORMAT FOR EACH ENTRY:
 Object Name: [EXACT PROP NAME] - [Full detailed visual description, material, colors, size, and physical condition.] |
-3. Comprehensive Extraction: Identify every crucial, recurring, or plot-driving object in the script and generate a full physical and functional profile for each.
+3. Comprehensive Extraction: Identify every crucial, recurring, or plot-driving object in the script and generate a full physical and functional profile for each. Do not list the initial character wardrobe shown above: those worn items are already on the character sheets. DO list a change of clothing later in the script (a new outfit, a disguise, a uniform, even for a single scene) and any worn accessory or carried object that is not part of the character's initial wardrobe. An object a character holds or carries is always a prop.
 4. Strict Object Isolation: Describe the item in complete isolation.
    - No Characters/Subjects: Do NOT mention or refer to any characters, people, hands, bodies, or owners (e.g., write "engraved with initials" instead of "held by Arthur" or "owned by the detective").
    - No Surrounding Context/Proximity: Do NOT mention any surrounding background, location, furniture, or adjacent objects (e.g., do not write "resting on a wooden table" or "placed next to a lamp").
@@ -2360,6 +2386,29 @@ def _identity_fields(text):
         if label and value and label not in out:
             out[label] = value
     return out
+
+
+def _initial_wardrobe_block(registry):
+    """The wardrobe already rendered on each character sheet, one line per character.
+
+    The prop extractor reads this so it skips those worn items but still lists a
+    later change of clothing or a new worn or carried accessory.
+    """
+    lines = []
+    for asset in registry.ordered({KIND_CHARACTER}):
+        fields = _identity_fields(asset.get("description", ""))
+        wardrobe = _collapse(
+            fields.get("wardrobe")
+            or fields.get("wardrobe / primary attire")
+            or ""
+        )
+        # A manual character may carry no labelled fields; its description is
+        # still the sheet the renderer used, so show that instead.
+        if not wardrobe:
+            wardrobe = _short_desc(asset.get("description", ""), 30)
+        if wardrobe:
+            lines.append(f"- {asset.get('display') or asset.get('name')}: {wardrobe}")
+    return "\n".join(lines) or "(none)"
 
 
 def _canonical_identity(asset, max_words=60):
@@ -4877,6 +4926,7 @@ class ScreenplayFormatterNode:
         uses, so it needs no server and no extra inference package.
         """
         _check_processing_interrupted()
+        _prepare_prompt_server_for_text_generation()
         max_length = int(num_predict) if num_predict else 4096
         # ComfyUI's CLIP.generate defaults seed=None and its sampler calls
         # torch.Generator.manual_seed(seed), which rejects None, so a seed has to be
@@ -4907,7 +4957,11 @@ class ScreenplayFormatterNode:
             if _is_processing_interrupted(error):
                 raise
             print("     [Local LLM] ❌ Generation failed: %s" % error)
-            print("     [Local LLM] Connect a text-generation CLIP (Gemma 3/4, Qwen 3.5), not a diffusion text encoder.")
+            if isinstance(error, AttributeError):
+                print("     [Local LLM] ComfyUI's own generate path stopped on a missing field, "
+                      "not on missing weights. Update ComfyUI, then restart it.")
+            else:
+                print("     [Local LLM] Connect a text-generation CLIP (Gemma 3/4, Qwen 3.5), not a diffusion text encoder.")
             return ""
 
     def _call_ollama_api(self, prompt, model, url, timeout=300, num_predict=None, think=None):
@@ -5177,7 +5231,9 @@ class ScreenplayFormatterNode:
         elif use_llm:
             print("  ├─ [Prop Pipeline] Running Stage 1: Prop Master Object Extraction...")
             chars = ", ".join(registry.names({KIND_CHARACTER})) or "(none)"
-            prompt = PROP_STAGE1_PROMPT.replace("@@CHARACTERS@@", chars)
+            prompt = PROP_STAGE1_PROMPT.replace("@@CHARACTERS@@", chars).replace(
+                "@@WARDROBES@@", _initial_wardrobe_block(registry),
+            )
             res = self._call_ollama_api(f"{prompt}\n\nSCREENPLAY:\n{script}", model, url)
             raw = _parse_header_entries(res, ["Object Name", "Prop Name", "Prop", "Object"])
             if not raw and not known_props:

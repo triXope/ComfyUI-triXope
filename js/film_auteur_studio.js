@@ -28,7 +28,7 @@ const NODE_TYPE = "triXope FilmAuteurStudio";
 // Says which build the browser actually loaded: a stale cache or a second copy
 // of the pack in custom_nodes shows up here as an older marker (or none), which
 // is a different problem from the editor itself misbehaving.
-const BUILD = "2026-12-08.blocking-migrate";
+const BUILD = "2026-12-10.regenerate-timeout";
 // Only the browser needs this line: node tooling imports the module to read
 // its exported helpers and expects a clean stdout, so it stays silent there.
 if (typeof process === "undefined") {
@@ -137,6 +137,8 @@ const LABELS = {
   story_beats_text: "story_beats",
   upscale_seed: "seed",
   upscale_control_after_generate: "control_after_generate",
+  // The switch parses blocking with a text model; its name is an acronym.
+  blocking_llm: "Blocking LLM",
   audio_drive: "audio_drive",
   write_story_genre: "Genre",
   write_story_structure: "Structure",
@@ -774,6 +776,7 @@ const TAB_HELP = {
       "The Audio Drive dropdown can stay Off, follow the audio loaded for Script Mode, or load its own audio file; each chosen file is copied into the project folder, and the track replaces every character's locked voice and drives the performance.",
       "The writer's character, prop and location lists are the source for these cards.",
       "📁 on a thumbnail or placeholder loads any stored image for that asset; the server copies it into the project folder, and that card keeps your image until you press its ↻ or Reset.",
+      "A prop's Blocking picker chooses the stand-in the Blocking tab stages for it. Auto reads the prop's description first, then its name; a picked shape always wins, and every plan, Reset and Regenerate keeps it. Press Regenerate on the Blocking tab to restage shots that already have a setup.",
       "A place used at more than one time of day fills every one of its plates when you load an image onto its untimed placeholder; a plate that shows an hour replaces only that hour.",
     ],
   },
@@ -794,10 +797,13 @@ const TAB_HELP = {
     points: [
       "Blocking opens as one bin per shot, like the Storyboards grid: a bin previews that shot's previz, and clicking it opens the setup where all the controls live.",
       "A generated setup is framed from the shot's camera phrase and starts with a camera move and an action path, so every shot previews with motion. Editing it replaces that starting motion.",
+      "Regenerate, at the top of the tab, resets every shot's blocking after asking and builds each setup again from that shot's text. With Blocking LLM on, the Models tab's text model parses each shot and falls back to the offline builder on any error; with it off, the offline builder stages every shot. A rebuild and a generation never run together: whichever starts second waits for the first to finish.",
+      "Only Write/Process Screenplay and Regenerate build blocking. Queue all, Re-plan and opening the tab keep the setups the film already has, so a render never restages a shot.",
       "← All shots returns to the bins; a bin with no scene yet opens the setup generated from that shot's text.",
       "Drag an actor in the Top or Side view to move it on the set; click an actor in any view to select it.",
       "A selected actor or the camera shows colour-coded move axes and pitch/yaw rings in Top/Side; drag a handle for a constrained move or rotation.",
       "The inspector sets the selected actor's name, primitive, size, yaw and colour. + Add item stages a new actor or prop at the playhead, in front of the camera; Del removes the selected one, and an empty set is allowed.",
+      "A staged prop also shows a Stand-in row with the shape it uses. Pick another shape to fix it here; the pick is the same one the Assets tab saves, and Auto returns the prop to the text guess on its next Reset.",
       "+ Key adds the camera's pose (or the selected actor's position) at the playhead; − Key removes it. Drag the track to scrub, drag a middle key to retime it, and click a key to jump to it.",
       "Dragging an end key inward leaves a hold at that end, so the scene still starts and ends with the shot; ↺ Reset restores the whole setup from the shot list (Undo brings your staging back).",
       "A shot's duration is the shot's own: the Blocking tab edits motion and keyframe placement, never its length.",
@@ -963,6 +969,7 @@ const TAB_HELP = {
     summary: "Safety and runtime controls for this render.",
     points: [
       "Shot Guard refuses to sample a shot whose H3 frame count exceeds Max Shot Frames or the current free-VRAM budget for the output size.",
+      "Blocking LLM is the Blocking tab's optional parse: when it is on, Write/Process Screenplay and Regenerate stage each shot with the Models tab's text model, and any error falls back to the offline builder. Off uses the offline builder alone.",
       "Flush Models, Flush Cache and Flush Vram unload models, free ComfyUI's cached memory and empty the CUDA allocator cache after each finished shot.",
     ],
   },
@@ -1178,6 +1185,9 @@ const CSS = `
 .h3t-progress-value{stroke:#6f8fd8;stroke-linecap:round;stroke-dasharray:100;stroke-dashoffset:100;transition:stroke-dashoffset .18s linear}
 .h3t-progress-pct{position:relative;z-index:1;font-variant-numeric:tabular-nums}
 .h3t-screen>.h3t-progress-ring{position:absolute;right:16px;bottom:16px;z-index:8}
+.h3t-queue-next{display:none;position:fixed;right:92px;bottom:18px;z-index:40;max-width:min(340px,calc(100vw - 150px));padding:5px 9px;background:rgba(12,14,18,.86);border:1px solid #2c3441;border-radius:5px;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#dbe3ee;font:600 11px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
+.h3t-queue-next[data-visible="1"]{display:block}
+.h3t-screen>.h3t-queue-next{position:absolute;right:90px;bottom:16px;z-index:8}
 .h3t-transport{display:flex;align-items:center;gap:10px;padding:5px 8px;border-top:1px solid #222833;flex-wrap:wrap}
 .h3t-transport-left,.h3t-transport-right{display:flex;align-items:center;gap:5px;min-width:0}
 .h3t-transport-right{margin-left:auto}
@@ -1299,8 +1309,9 @@ const CSS = `
 .h3t-pane{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px 18px;align-content:start}
 .h3t-pane[data-tab="blocking"]{display:flex;flex-direction:column;gap:8px;min-height:0;padding:0;box-sizing:border-box}
 .h3t-coming-soon{color:#8f9fb5;font:600 18px/1.2 system-ui,sans-serif;letter-spacing:.04em}
-.h3t-blocking-head{display:flex;align-items:center;gap:10px;flex:0 0 auto;padding:2px 2px 6px;border-bottom:1px solid #262d38;flex-wrap:wrap}
+.h3t-blocking-head{display:flex;align-items:center;gap:10px;flex:0 0 auto;background:#18202a;border:1px solid #2b3542;border-radius:6px;padding:7px 9px;flex-wrap:wrap}
 .h3t-blocking-host{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:6px}
+.h3t-blocking-regen{white-space:nowrap}
 .h3t-blocking{display:flex;flex-direction:column;gap:6px;flex:1 1 auto;min-height:0;width:100%}
 .h3t-blocking-stage{position:relative;flex:1 1 auto;min-height:300px;background:#0d1017;border:1px solid #2b3245;border-radius:6px;overflow:hidden}
 .h3t-blocking-stage canvas{display:block;width:100%;height:100%;outline:none}
@@ -1344,9 +1355,10 @@ const CSS = `
 .h3t-blocking-detail-hint{color:#64748b;font-size:9.5px;margin-left:auto}
 .h3t-blocking-detail{display:flex;flex:1 1 auto;min-height:0;width:100%}
 .h3t-blocking-detail .h3t-blocking-stage{min-height:180px;max-height:min(42vh,360px)}
-.h3t-blocking-detail .h3t-blocking-inspector{max-height:min(20vh,160px);overflow:auto;padding-right:2px}
+.h3t-blocking-detail .h3t-blocking-inspector{padding-right:2px}
 .h3t-blocking-inspector{display:flex;flex-direction:column;gap:5px;flex:0 0 auto}
 .h3t-blocking-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font:10.5px/1.3 system-ui,sans-serif;color:#94a3b8}
+.h3t-blocking-prop{color:#cbd5e1;font-size:10.5px;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .h3t-blocking-row>b{color:#dbe3ee;font-weight:600}
 .h3t-blocking-field{display:inline-flex;align-items:center;gap:3px;color:#94a3b8;flex:0 0 auto}
 .h3t-blocking-field input,.h3t-blocking-row input[type="number"],.h3t-blocking-row input[type="text"],.h3t-blocking-row select{background:#0b0e16;color:#f1f5f9;border:1px solid #334155;border-radius:3px;padding:2px 5px;font:10.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;box-sizing:border-box}
@@ -1357,6 +1369,9 @@ const CSS = `
 .h3t-blocking-add{background:#1e3a2f;color:#bbf7d0;border:1px solid #2f6b4d;border-radius:3px;padding:2px 8px;font:10.5px/1.3 system-ui,sans-serif;cursor:pointer}
 .h3t-blocking-add:hover:not(:disabled){background:#24523f;border-color:#3f8f67;color:#dcfce7}
 .h3t-blocking-note{color:#64748b;font:10px/1.3 system-ui,sans-serif}
+.h3t-blocking-description{display:flex;flex-direction:column;gap:2px;border-top:1px solid #262d38;padding-top:5px;margin-top:1px}
+.h3t-blocking-description>b{color:#94a3b8;font:600 9.5px/1.3 system-ui,sans-serif;text-transform:uppercase;letter-spacing:.05em}
+.h3t-blocking-description>p{margin:0;color:#c3cddd;font:11px/1.45 system-ui,sans-serif;white-space:pre-wrap}
 .h3t-blocking-empty{color:#8f9fb5;font:11.5px/1.4 system-ui,sans-serif;padding:14px}
 .h3t-row{display:flex;flex-direction:column;gap:3px;min-width:0;flex:0 0 auto}
 .h3t-row.wide{grid-column:1/-1}
@@ -1397,6 +1412,9 @@ const CSS = `
 .h3t-source-upload:hover{background:#2a3a55;border-color:#5877a8;color:#fff}
 .h3t-source-upload:disabled{opacity:.4;cursor:default}
 .h3t-voice{display:flex;flex-direction:column;gap:4px;padding:6px 0 7px;background:#171c23;border-top:1px solid #28313d;cursor:default}
+.h3t-prop-standin{display:flex;align-items:center;gap:6px;padding:0 8px 7px;background:#171c23;cursor:default}
+.h3t-prop-standin-label{flex:0 0 auto;color:#8f9fb5;font-size:9.5px;text-transform:uppercase;letter-spacing:.05em}
+.h3t-prop-standin select{flex:1 1 auto;min-width:0;background:#1b2028;border:1px solid #2e3644;border-radius:4px;color:#e4e9f1;padding:3px 5px;font:10.5px/1.2 system-ui,sans-serif}
 /* No horizontal padding: the selector's 100% is the thumbnail's width. */
 .h3t-voice select{background:#1b2028;border:1px solid #2e3644;border-radius:4px;color:#e4e9f1;padding:3px 5px;font:10.5px/1.2 system-ui,sans-serif;min-width:0;width:100%;box-sizing:border-box}
 .h3t-voice-status{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:22px;padding:0 8px}
@@ -4896,6 +4914,16 @@ async function queueNodeAction(node, action, target = "") {
     : renderAll ? "all shots"
     : action === "find_cuts" && target === "all" ? "all clips"
     : target || action;
+  // What the tab says once this run reaches the front of the queue. The
+  // running text is built now, while the label and status element are known.
+  const runningText = resetting ? `Wiping ${label}...`
+    : renderAll ? "Rendering all shots..."
+    : action === "export" ? "Exporting film..."
+      : action === "split" ? `Cutting ${label} at the playhead...`
+        : action === "find_cuts" ? `Scanning ${label} for hard cuts...`
+          : action === "asset_edit" ? `Editing ${label}...`
+          : action === "asset_revert" ? `Undoing ${label}...`
+          : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
   const queuedAction = resetting
     ? `reset:${resetScope}`
     : action === "voice"
@@ -4915,6 +4943,11 @@ async function queueNodeAction(node, action, target = "") {
           : action === "asset_edit" ? `Editing ${label}...`
           : action === "asset_revert" ? `Undoing ${label}...`
           : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
+  // Track the run before the queue call: the prompt can start before the
+  // call answers, and the start event then has to find this record.
+  const run = { action: queuedAction, status, running: runningText, started: false };
+  state.queuedRuns = Array.isArray(state.queuedRuns) ? state.queuedRuns : [];
+  state.queuedRuns.push(run);
   const actionWidget = widget(node, "ui_action");
   node._h3tQueuedAction = queuedAction;
   if (actionWidget) actionWidget.value = "inspect";
@@ -4933,7 +4966,10 @@ async function queueNodeAction(node, action, target = "") {
       const nodeError = errors && Object.values(errors).flatMap((item) => item.errors || [item])[0];
       throw new Error(nodeError?.message || "ComfyUI rejected the generation prompt.");
     }
-    if (status) status.textContent = resetting ? `Queued a ${label} reset.`
+    // The queued prompt changes what runs next, so the overlay follows it.
+    scheduleQueueNext(node);
+    // A run that already started must keep its running text.
+    if (status && !run.started) status.textContent = resetting ? `Queued a ${label} reset.`
       : renderAll ? "Queued all shots."
       : action === "export" ? "Queued export."
         : action === "asset_edit" ? `Queued the edit of ${label}.`
@@ -4944,6 +4980,8 @@ async function queueNodeAction(node, action, target = "") {
   } catch (error) {
     // A queue that never started its cut has nothing to undo.
     state.pendingSplitUndo = null;
+    const index = (state.queuedRuns || []).indexOf(run);
+    if (index >= 0) state.queuedRuns.splice(index, 1);
     console.error("[FilmAuteurStudio] generation action failed", error);
     if (status) status.textContent = String(error?.message || error);
   } finally {
@@ -4997,6 +5035,14 @@ async function queuedPromptIdsForNode(node) {
 
 async function cancelQueue(node) {
   const state = node?._h3t;
+  // A blocking rebuild may wait behind a render, so its own "idle" event is
+  // too late for the next pill. Clear it on the click itself.
+  const stoppingBlocking = Boolean(state && (state.blockingRebuilding
+    || state.blockingJob === "waiting" || state.blockingJob === "running"));
+  if (stoppingBlocking) {
+    state.blockingJob = "idle";
+    setQueueNext(node, "");
+  }
   try {
     // A queued prompt starts as soon as the running one stops. Delete this
     // node's pending prompts first, so one Cancel click does not simply
@@ -5015,11 +5061,31 @@ async function cancelQueue(node) {
         console.warn("[FilmAuteurStudio] could not clear queued runs:", error);
       }
     }
+    // A Blocking rebuild runs outside the prompt queue, so the interrupt below
+    // cannot end it. Stop that job at its next shot boundary first.
+    if (stoppingBlocking) {
+      scheduleQueueNext(node);
+      try {
+        await api.fetchApi("/film_auteur_studio/blocking_cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ node_id: String(node?.id || "") }),
+        });
+      } catch (error) {
+        console.warn("[FilmAuteurStudio] could not stop the blocking rebuild:", error);
+      }
+    }
     // The node carries the stop to the rest of the prompt itself; this ends
     // the pass that is sampling right now.
     if (typeof api.interrupt === "function") await api.interrupt();
     else if (typeof api.fetchApi === "function") await api.fetchApi("/interrupt", { method: "POST" });
     else throw new Error("Cancelling is unavailable in this frontend.");
+    // A global interrupt with no running prompt sends no execution event, so
+    // the ring would keep its last value. Cancel always ends this node's view
+    // of the run, including a blocking rebuild's token progress.
+    hideStudioProgress(node);
+    setAssetProgress(node, null);
+    scheduleQueueNext(node);
     if (state?.renderStatus) {
       state.renderStatus.textContent = pending.length
         ? `Cancel requested; cleared ${pending.length} queued run${pending.length === 1 ? "" : "s"}.`
@@ -5037,7 +5103,22 @@ function buildPane(node, tabId) {
   pane.dataset.tab = tabId;
   if (tabId === "blocking") {
     const state = node._h3t;
+    // The bar matches the Assets and Storyboards tabs: one boxed row that
+    // starts with its action button, then the view name and the count, all
+    // read from the left.
     const head = el("div", "h3t-blocking-head");
+    const regen = el("button", "h3t-gen-btn h3t-blocking-regen", "Regenerate");
+    regen.type = "button";
+    regen.title = (
+      "Reset every shot's blocking setup and build it again from the shot text; "
+      + "with Blocking LLM on, the Models tab's text model stages each shot"
+    );
+    regen.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      requestBlockingRegenerate(node, regen);
+    });
+    head.appendChild(regen);
     head.appendChild(el("span", "h3t-shots-title", "Blocking"));
     const status = el("span", "h3t-gen-status", "");
     head.appendChild(status);
@@ -9418,16 +9499,132 @@ function projectSubjectLabels(node) {
 // which names are people and which are not.
 function projectBlockingAssets(node) {
   const assets = node?._h3t?.project?.assets;
-  if (!assets || typeof assets !== "object") return {};
+  const source = assets && typeof assets === "object" ? assets : {};
   const picked = {};
   for (const key of ["character_list", "prop_list", "location_list"]) {
-    const entries = Array.isArray(assets[key]) ? assets[key] : [];
+    const entries = Array.isArray(source[key]) ? source[key] : [];
     picked[key] = entries.map((entry) => ({
       name: String(entry?.name || entry?.legacy_name || ""),
       aliases: Array.isArray(entry?.aliases) ? entry.aliases : [],
+      // A prop's written description decides its stand-in before its name
+      // does, so it travels with the cast: "Amber Fungus Shelf" is a fungus
+      // cluster, not furniture.
+      description: String(entry?.description || ""),
     }));
   }
+  // The Assets tab's picker travels too: a Reset or a Regenerate draws the
+  // shape the director chose instead of guessing it from the words again.
+  const standIns = node?._h3t?.project?.prop_stand_ins;
+  if (standIns && typeof standIns === "object") {
+    picked.prop_stand_ins = { ...standIns };
+  }
   return picked;
+}
+
+// Every stand-in the Assets tab offers for a prop, with the shape the Python
+// prop lexicon stages for it. The Blocking page applies these primitives,
+// sizes and colours when a pick changes, so the object redraws without a
+// rebuild. A test compares this table with nodes_previz.py, so the two sides
+// always name and draw the same shapes.
+const PROP_STAND_IN_SHAPES = {
+  Vehicle: { kind: "box", scale: [1.9, 1.5, 4.4], color: "#ef4444" },
+  Bike: { kind: "box", scale: [0.6, 1.05, 1.8], color: "#f97316" },
+  Table: { kind: "box", scale: [1.6, 0.75, 0.9], color: "#b45309" },
+  Counter: { kind: "box", scale: [2.4, 0.95, 0.7], color: "#b45309" },
+  Bench: { kind: "box", scale: [1.7, 0.45, 0.55], color: "#b45309" },
+  Altar: { kind: "box", scale: [1.8, 0.95, 0.8], color: "#b45309" },
+  Chair: { kind: "box", scale: [0.55, 0.9, 0.55], color: "#d97706" },
+  Stool: { kind: "box", scale: [0.45, 0.65, 0.45], color: "#d97706" },
+  Sofa: { kind: "box", scale: [2.0, 0.85, 0.9], color: "#d97706" },
+  Throne: { kind: "box", scale: [1.0, 1.3, 0.8], color: "#d97706" },
+  Bed: { kind: "box", scale: [1.5, 0.6, 2.0], color: "#a78bfa" },
+  Tree: { kind: "tree", scale: [1.6, 3.6, 1.6], color: "#22c55e" },
+  Fungus: { kind: "dodeca", scale: [1.3, 1.0, 1.3], color: "#f59e0b" },
+  Pillar_Lamp: { kind: "cylinder", scale: [0.45, 3.8, 0.45], color: "#fde047" },
+  Vessel: { kind: "cylinder", scale: [0.3, 0.5, 0.3], color: "#06b6d4" },
+  Cup: { kind: "cylinder", scale: [0.12, 0.14, 0.12], color: "#06b6d4" },
+  Structure: { kind: "box", scale: [5.0, 4.0, 2.5], color: "#64748b" },
+  Wall: { kind: "box", scale: [4.5, 2.8, 0.4], color: "#64748b" },
+  Stone: { kind: "dodeca", scale: [1.2, 0.9, 1.2], color: "#94a3b8" },
+  AerialProp: { kind: "cone", scale: [0.8, 0.4, 1.0], color: "#f8fafc" },
+  Crate: { kind: "box", scale: [0.8, 0.8, 0.8], color: "#a16207" },
+  Shelf: { kind: "box", scale: [1.2, 1.8, 0.35], color: "#92400e" },
+  Screen: { kind: "box", scale: [1.2, 0.75, 0.1], color: "#334155" },
+  Laptop: { kind: "box", scale: [0.35, 0.22, 0.25], color: "#475569" },
+  Book: { kind: "box", scale: [0.22, 0.05, 0.30], color: "#b91c1c" },
+  Plate: { kind: "cylinder", scale: [0.28, 0.03, 0.28], color: "#e2e8f0" },
+  Bin: { kind: "cylinder", scale: [0.5, 0.9, 0.5], color: "#64748b" },
+  Bag: { kind: "box", scale: [0.45, 0.65, 0.3], color: "#7c3aed" },
+};
+const PROP_STAND_IN_CHOICES = Object.keys(PROP_STAND_IN_SHAPES);
+
+// A prop's blocking stand-in is picked once and saved on the project. The key
+// matches the server's `_blocking_name_key`: folded, single-spaced and without
+// a leading article, so "The Amber Fungus Shelf" and a label that drops the
+// "The" name the same prop.
+function propStandInKey(name) {
+  return String(name || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+    .replace(/^(?:the|a|an)\s+/, "");
+}
+
+function propStandInMap(node) {
+  const map = node?._h3t?.project?.prop_stand_ins;
+  return map && typeof map === "object" ? map : {};
+}
+
+function propStandInFor(node, name) {
+  return String(propStandInMap(node)[propStandInKey(name)] || "");
+}
+
+function setPropStandIn(node, name, label) {
+  const project = node?._h3t?.project;
+  const key = propStandInKey(name);
+  if (!project || !key) return;
+  const map = { ...propStandInMap(node) };
+  const choice = String(label || "").trim();
+  if (choice) map[key] = choice;
+  else delete map[key];
+  project.prop_stand_ins = map;
+  // The pick belongs to the film, so it saves with the project file and
+  // reaches the next plan, Reset or Regenerate.
+  writeProject(node);
+  scheduleDraw(node);
+}
+
+// The picker under a prop's card. Auto keeps the description-first guess; any
+// other value is the shape Blocking draws for that prop from now on.
+function buildPropStandIn(node, name) {
+  const key = propStandInKey(name);
+  if (!key) return null;
+  const row = el("div", "h3t-prop-standin");
+  const select = el("select", "h3t-prop-standin-select");
+  for (const [value, text] of [
+    ["", "Auto (from the description)"],
+    ...PROP_STAND_IN_CHOICES.map((label) => [label, label.replace(/_/g, " ")]),
+  ]) {
+    const option = el("option", "", text);
+    option.value = value;
+    select.appendChild(option);
+  }
+  select.value = propStandInFor(node, name);
+  select.title = (
+    `The shape ${name} uses in Blocking. Auto reads the prop's description first, `
+    + "then its name. Press Regenerate on the Blocking tab to restage saved shots."
+  );
+  select.setAttribute("aria-label", `Blocking stand-in for ${name}`);
+  select.addEventListener("pointerdown", (event) => event.stopPropagation());
+  select.addEventListener("click", (event) => event.stopPropagation());
+  select.addEventListener("change", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setPropStandIn(node, name, select.value);
+  });
+  row.appendChild(el("span", "h3t-prop-standin-label", "Blocking"));
+  row.appendChild(select);
+  return row;
 }
 
 // A rebuilt setup reads the shot's own length and timed beat line too, so a
@@ -9511,6 +9708,121 @@ async function blockingMigrate(node, shot) {
     throw new Error("the server returned no migrated setup");
   }
   return data.blocking;
+}
+
+// Regenerate is the one other button that builds blocking: Write/Process
+// Screenplay builds it from the new shot list, and this button rebuilds every
+// saved shot. The switch decides how: on sends each shot through the Models
+// tab's text model, off uses the offline builder, and the shot text is the
+// source either way. It asks first, because it replaces the setups the
+// director edited.
+function requestBlockingRegenerate(node, button) {
+  const state = node?._h3t;
+  const shots = Array.isArray(state?.project?.shots) ? state.project.shots : [];
+  if (!shots.length) {
+    if (state?.blockingStatus) {
+      state.blockingStatus.textContent = "No shots to regenerate yet.";
+    }
+    return;
+  }
+  const llm = String(widget(node, "blocking_llm")?.value ?? "off").trim().toLowerCase() === "on";
+  openConfirm(node, {
+    title: "Regenerate every blocking setup?",
+    body: (
+      `This resets all ${shots.length} shot${shots.length === 1 ? "'s" : "s'"} `
+      + "blocking and builds each one again from its own shot text. "
+      + "Stagings you edited in the Blocking tab are replaced, and this cannot be undone. "
+      + (llm
+        ? "Blocking LLM is on, so the Models tab's text model parses each shot, with the offline builder as the fallback."
+        : "Blocking LLM is off, so the offline builder stages each shot.")
+    ),
+    confirmLabel: "Regenerate",
+    onConfirm: () => {
+      // The Blocking tab's own button shows the progress, so the dialog closes
+      // as soon as the rebuild starts instead of covering the page.
+      closeConfirm(node);
+      void regenerateBlocking(node, button);
+    },
+  });
+}
+
+async function regenerateBlocking(node, button) {
+  const state = node?._h3t;
+  const shots = Array.isArray(state?.project?.shots) ? state.project.shots : [];
+  if (!state || !shots.length) return;
+  const setStatus = (text) => {
+    if (state.blockingStatus) state.blockingStatus.textContent = String(text || "");
+  };
+  const total = shots.length;
+  if (button) button.disabled = true;
+  // This job is not a prompt, so no execution event will clear the ring
+  // when it ends.
+  state.blockingRebuilding = true;
+  state.blockingJob = "waiting";
+  scheduleQueueNext(node);
+  setStatus(`Rebuilding ${total} blocking setup${total === 1 ? "" : "s"}… If another run is going, this waits for it.`);
+  try {
+    const response = await api.fetchApi("/film_auteur_studio/blocking_regenerate", {
+      method: "POST",
+      // A text model over every shot runs longer than the frontend's 60-second
+      // request timeout. The build is one job, so let it answer when it ends.
+      timeoutMs: null,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: String(node.id || ""),
+        shots: shots.map((shot) => ({
+          ...blockingShotRequest(node, shot),
+          id: String(shot?.id || ""),
+        })),
+        subject_labels: projectSubjectLabels(node),
+        assets: projectBlockingAssets(node),
+        story_beats: String(state.project?.story_beats || ""),
+        blocking_llm: String(widget(node, "blocking_llm")?.value ?? "off"),
+        text_clip: String(widget(node, "text_clip")?.value ?? ""),
+      }),
+    });
+    const data = await readJson(response);
+    if (!response.ok) {
+      throw new Error(data?.error || `HTTP ${response.status}`);
+    }
+    if (data?.cancelled) {
+      // Cancel stopped the rebuild before the server sent any setup back, so
+      // every shot keeps the setup it had.
+      setStatus("Regenerate stopped; no blocking setup changed.");
+      return;
+    }
+    const rebuilt = new Map(
+      (Array.isArray(data?.shots) ? data.shots : [])
+        .map((entry) => [String(entry?.id || ""), entry?.blocking]),
+    );
+    let count = 0;
+    for (const shot of shots) {
+      const blocking = rebuilt.get(String(shot?.id || ""));
+      if (!blocking || typeof blocking !== "object") continue;
+      shot.blocking = blocking;
+      count += 1;
+    }
+    // Every editor holds the scene the reset replaced: drop it and go back to
+    // the bins, which then draw the new setups.
+    destroyBlockingEditor(state);
+    state.blockingOpen = "";
+    if (state.paneBlocking?.dataset) delete state.paneBlocking.dataset.blockingGrid;
+    scheduleWrite(node);
+    await renderBlocking(node);
+    setStatus(`Rebuilt ${count} blocking setup${count === 1 ? "" : "s"}.`);
+  } catch (error) {
+    console.error("[FilmAuteurStudio] blocking regenerate failed", error);
+    setStatus(`Blocking regenerate failed: ${error?.message || error}`);
+  } finally {
+    state.blockingRebuilding = false;
+    state.blockingJob = "idle";
+    // The rebuild runs outside a prompt, so no execution event clears the
+    // ring: without this it sits at the text model's last token percentage.
+    hideStudioProgress(node);
+    setAssetProgress(node, null);
+    scheduleQueueNext(node);
+    if (button) button.disabled = false;
+  }
 }
 
 // Version 4 rebuilds generated scenes with the current cast/prop reader: a
@@ -9796,6 +10108,15 @@ async function renderBlockingDetail(node, shot) {
       host: stage,
       scene: shot.blocking.scene,
       duration: Number(shot.duration) || 5,
+      description: shotDescription(shot),
+      // The prop stand-in picker on the object: the same value the Assets tab
+      // saves, so either place can fix a shape that came out wrong.
+      standIns: propStandInMap(node),
+      standInChoices: PROP_STAND_IN_CHOICES,
+      standInShapes: PROP_STAND_IN_SHAPES,
+      onStandIn(name, label) {
+        setPropStandIn(node, name, label);
+      },
       async onReset() {
         const current = (state.project?.shots || [])
           .find((entry) => entry.id === editingId);
@@ -10878,6 +11199,12 @@ function buildReferenceCard(node, item, pair, voiceContext, locationContext = nu
     const voice = buildCharacterVoice(node, asset, voiceContext);
     if (voice) card.appendChild(voice);
   }
+  if (item.key === "prop_list") {
+    // Every prop row gets the pick, with or without a generated picture: the
+    // choice is saved with the project, not with the image.
+    const standIn = buildPropStandIn(node, baseName);
+    if (standIn) card.appendChild(standIn);
+  }
   return card;
 }
 
@@ -11148,6 +11475,7 @@ function updateStudioProgressView(node) {
   const visible = Boolean(state.progress?.active)
     && (Boolean(state.studioHost) || fullscreen);
   ring.dataset.visible = visible ? "1" : "0";
+  updateQueueNextView(node);
 }
 
 function setStudioProgress(node, ratio) {
@@ -11186,14 +11514,182 @@ function hideStudioProgress(node) {
   updateStudioProgressView(node);
 }
 
+// A queued prompt's ui_action, shown as the short name this node uses on its
+// tabs. The overlay names the process that runs after the current one.
+function queueActionLabel(action) {
+  const text = String(action || "").trim();
+  if (!text) return "";
+  const [word, ...parts] = text.split(":");
+  const target = parts.join(":");
+  const decode = (value) => {
+    try {
+      return decodeURIComponent(value);
+    } catch (error) {
+      return value;
+    }
+  };
+  switch (word.toLowerCase()) {
+    case "references": return "Assets";
+    case "storyboards": return "Storyboards";
+    case "write": return "Screenplay";
+    case "inspect":
+    case "render": return "Shots";
+    case "export": return "Export";
+    case "reset":
+      return target === "storyboards" ? "Storyboards reset" : "Assets reset";
+    case "asset": {
+      const name = decode(target.split(":").slice(1).join(":"));
+      return name || "Asset";
+    }
+    case "asset_edit": return "Asset edit";
+    case "asset_revert": return "Asset undo";
+    case "voice": {
+      const name = decode(target);
+      return name ? `${name} voice` : "Voice";
+    }
+    case "shot": return "Shot render";
+    case "regenerate": return "Shot regenerate";
+    case "upscale": return "Upscale";
+    case "dlss": return "DLSS";
+    case "split": return "Cut shot";
+    case "find_cuts": return "Find cuts";
+    default: return word.replace(/_/g, " ");
+  }
+}
+
+// This node's prompts in ComfyUI's queue, in the order they will run.
+function queuedPromptsForNode(node, queue) {
+  const workflow = workflowId(node);
+  if (!workflow) return { running: [], pending: [] };
+  const mine = (item) => {
+    const entry = item?.[2]?.[String(node?.id)];
+    if (entry?.class_type !== NODE_TYPE) return false;
+    return queuedPromptWorkflowId(item) === workflow;
+  };
+  return {
+    running: (Array.isArray(queue?.queue_running) ? queue.queue_running : []).filter(mine),
+    pending: (Array.isArray(queue?.queue_pending) ? queue.queue_pending : []).filter(mine),
+  };
+}
+
+function queuedPromptAction(node, item) {
+  return String(item?.[2]?.[String(node?.id)]?.inputs?.ui_action || "");
+}
+
+// A tracked run reaches the front of the queue: swap its tab text from
+// "Queued..." to the running text. The queue read names the prompt that just
+// started, so another node's prompt cannot update this tab.
+async function markQueuedRunRunning(node, promptId = "") {
+  const state = node?._h3t;
+  const runs = state?.queuedRuns;
+  if (!Array.isArray(runs) || !runs.length) return;
+  try {
+    const response = await api.fetchApi("/queue");
+    if (!response.ok) return;
+    const data = await response.json();
+    if (!node._h3t) return;
+    const { running } = queuedPromptsForNode(node, data);
+    const wanted = String(promptId || "");
+    const entry = (wanted
+      ? running.find((item) => String(item?.[1] || "") === wanted)
+      : null) || running[0] || null;
+    const action = entry ? queuedPromptAction(node, entry) : "";
+    if (!action) return;
+    const index = runs.findIndex((run) => run?.action === action);
+    if (index < 0) return;
+    const run = runs.splice(index, 1)[0];
+    run.started = true;
+    if (run.status) run.status.textContent = run.running;
+  } catch (error) {
+    // A queue read that fails leaves "Queued..." in place. The run is still
+    // tracked, so its next start can update the tab.
+  }
+}
+
+function setQueueNext(node, label) {
+  const state = node?._h3t;
+  if (!state?.queueNext) return;
+  state.queueNextLabel = String(label || "").trim();
+  if (state.queueNextText) {
+    state.queueNextText.textContent = state.queueNextLabel
+      ? `Next in queue: ${state.queueNextLabel}`
+      : "";
+  }
+  updateQueueNextView(node);
+}
+
+function updateQueueNextView(node) {
+  const state = node?._h3t;
+  const box = state?.queueNext;
+  if (!box) return;
+  const fullscreen = Boolean(state.screen && document.fullscreenElement === state.screen);
+  const host = fullscreen ? state.screen : state.root;
+  if (host && box.parentNode !== host) host.appendChild(box);
+  box.dataset.visible = state.queueNextLabel && (state.studioHost || fullscreen) ? "1" : "0";
+}
+
+// The process that runs after the current one. A blocking rebuild is outside
+// the queue: while it waits for the job lock it is next, and while it holds
+// the lock the first queued prompt is next.
+function nextQueueLabel({ running = [], pending = [], job = "idle", actionLabel = () => "" } = {}) {
+  if (job === "waiting") {
+    return running.length || pending.length ? "Blocking" : "";
+  }
+  let item = null;
+  if (job === "running") {
+    item = running[0] || pending[0] || null;
+  } else if (pending.length && running.length + pending.length > 1) {
+    item = pending[0];
+  }
+  return item ? actionLabel(item) : "";
+}
+
+async function refreshQueueNext(node) {
+  const state = node?._h3t;
+  if (!state || typeof api.fetchApi !== "function") return;
+  // A queue read may answer after a newer one; only the last one may paint.
+  const token = (state.queueNextToken || 0) + 1;
+  state.queueNextToken = token;
+  try {
+    const response = await api.fetchApi("/queue");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    if (token !== state.queueNextToken || !node._h3t) return;
+    const { running, pending } = queuedPromptsForNode(node, data);
+    setQueueNext(node, nextQueueLabel({
+      running,
+      pending,
+      job: state.blockingJob || "idle",
+      actionLabel: (item) => queueActionLabel(queuedPromptAction(node, item)),
+    }));
+  } catch (error) {
+    if (token === state.queueNextToken) setQueueNext(node, "");
+  }
+}
+
+function scheduleQueueNext(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  clearTimeout(state.queueNextTimer);
+  state.queueNextTimer = setTimeout(() => {
+    state.queueNextTimer = 0;
+    void refreshQueueNext(node);
+  }, 120);
+}
+
 function bindStudioProgress(node) {
   const state = node?._h3t;
   if (!state || state.progressHandlers) return;
   const handlers = {
-    execution_start() {
+    status() {
+      scheduleQueueNext(node);
+    },
+    execution_start(event) {
       closeStudioError(node);
       setStudioProgress(node, 0);
       setAssetProgress(node, null);
+      scheduleQueueNext(node);
+      void markQueuedRunRunning(node, event?.detail?.prompt_id);
     },
     progress(event) {
       const detail = event?.detail || {};
@@ -11227,15 +11723,19 @@ function bindStudioProgress(node) {
       if (total > 0 && Number.isFinite(value)) setStudioProgress(node, value / total);
     },
     executing(event) {
-      if (event?.detail == null) finishStudioProgress(node);
+      if (event?.detail != null) return;
+      finishStudioProgress(node);
+      scheduleQueueNext(node);
     },
     execution_success() {
       finishStudioProgress(node);
       setAssetProgress(node, null);
+      scheduleQueueNext(node);
     },
     execution_error(event) {
       hideStudioProgress(node);
       setAssetProgress(node, null);
+      scheduleQueueNext(node);
       const detail = event?.detail || {};
       // Another canvas node's failure is not this studio's to report.
       const ids = Array.isArray(detail.node_id) ? detail.node_id : [detail.node_id];
@@ -11246,14 +11746,19 @@ function bindStudioProgress(node) {
     execution_interrupted() {
       hideStudioProgress(node);
       setAssetProgress(node, null);
+      scheduleQueueNext(node);
     },
   };
   for (const [type, handler] of Object.entries(handlers)) {
     api.addEventListener(type, handler);
   }
   state.progressHandlers = handlers;
-  state.fullscreenKey = () => updateStudioProgressView(node);
+  state.fullscreenKey = () => {
+    updateStudioProgressView(node);
+    updateQueueNextView(node);
+  };
   document.addEventListener("fullscreenchange", state.fullscreenKey);
+  scheduleQueueNext(node);
 }
 
 function unbindStudioProgress(node) {
@@ -11269,6 +11774,8 @@ function unbindStudioProgress(node) {
   }
   if (state.progress?.hideTimer) clearTimeout(state.progress.hideTimer);
   if (state.progress) state.progress.hideTimer = 0;
+  clearTimeout(state.queueNextTimer);
+  state.queueNextTimer = 0;
 }
 
 function zoomBy(node, factor) {
@@ -12694,10 +13201,18 @@ function buildUI(node) {
     progressLabel: null,
     progressValue: null,
     progressHandlers: null,
+    queueNext: null,
+    queueNextText: null,
+    queueNextLabel: "",
+    queueNextToken: 0,
+    queueNextTimer: 0,
     assetProgress: null,
     assetProgressBar: null,
     assetProgressFill: null,
     assetProgressLabel: null,
+    blockingRebuilding: false,
+    blockingJob: "idle",
+    queuedRuns: [],
     fullscreenKey: null,
     confirmDialog: null,
     confirmGoButton: null,
@@ -13026,6 +13541,9 @@ function buildUI(node) {
       </svg>
       <span class="h3t-progress-pct">0%</span>
     </div>
+    <div class="h3t-queue-next" data-visible="0" role="status" aria-live="polite">
+      <span class="h3t-queue-next-text"></span>
+    </div>
   `;
   state.root = root;
   state.expandButton = root.querySelector('[data-act="expand"]');
@@ -13034,6 +13552,8 @@ function buildUI(node) {
   state.progressRing = root.querySelector(".h3t-progress-ring");
   state.progressLabel = root.querySelector(".h3t-progress-pct");
   state.progressValue = root.querySelector(".h3t-progress-value");
+  state.queueNext = root.querySelector(".h3t-queue-next");
+  state.queueNextText = root.querySelector(".h3t-queue-next-text");
   state.canvas = root.querySelector(".h3t-canvas");
   state.meta = root.querySelector(".h3t-meta");
   state.fileState = root.querySelector(".h3t-file-state");
@@ -13813,6 +14333,14 @@ api.addEventListener("film_auteur_studio.references", (event) => {
   renderReferences(node);
 });
 
+api.addEventListener("film_auteur_studio.blocking_job", (event) => {
+  const payload = event.detail || {};
+  const node = nodeById(payload.node_id);
+  if (!isTimelineNode(node) || !node._h3t) return;
+  node._h3t.blockingJob = String(payload.state || "idle");
+  scheduleQueueNext(node);
+});
+
 api.addEventListener("film_auteur_studio.asset_progress", (event) => {
   const payload = event.detail || {};
   const node = nodeById(payload.node_id);
@@ -13906,6 +14434,7 @@ export {
   assetRevertAction,
   assetRevertMessage,
   assetRevertTarget,
+  buildPropStandIn,
   closeLightbox,
   collectModelSettings,
   collectProjectSettings,
@@ -13953,6 +14482,12 @@ export {
   findSelectedShotCuts,
   PAD,
   planShots,
+  PROP_STAND_IN_CHOICES,
+  PROP_STAND_IN_SHAPES,
+  projectBlockingAssets,
+  propStandInFor,
+  propStandInKey,
+  setPropStandIn,
   collapseScenePlan,
   mergeScenePrompt,
   planSceneGroups,
@@ -13999,6 +14534,9 @@ export {
   STUDIO_LAUNCH_SIZE,
   setAssetProgress,
   setStudioProgress,
+  queueActionLabel,
+  nextQueueLabel,
+  markQueuedRunRunning,
   undoTimeline,
   videoLaneAtY,
   videoLaneTop,

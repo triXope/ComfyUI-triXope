@@ -144,6 +144,9 @@ instructions control of its own:
   that card asks first, names the picture that comes back, then puts it back and removes the edited picture.
   A trimmed history removes the old edit pictures it drops, and Reset removes every edit picture in the
   set. The card keeps its prompt and cache key, so a later Generate pass keeps the edit.
+  A prop card's **Blocking** picker chooses the stand-in the Blocking tab draws for that prop, once:
+  **Auto** reads the description first and then the name, any other choice always wins, and the pick
+  is saved with the project, so plans, Resets and Regenerates keep it.
   A 📁 on any thumbnail or placeholder loads a stored
   image for that asset: the server copies it into the project folder, and that card keeps the copy until
   its ↻ or **Reset** replaces or removes it, so generating the rest of the set leaves it alone. On a place
@@ -196,12 +199,28 @@ instructions control of its own:
   widens the framing only as far as needed when the staged set would otherwise spill out of the
   named shot. Every stand-in is built from detailed primitives (legs, torso, arms and a head on a
   person; a cabin and wheels on a car; a top and legs on a table) in both the editor and the depth
-  pass, and the **Key track** dropdown lists the camera and every actor and prop in the scene;
-  the scene is saved on the shot
-  (`blocking`), so opening the tab never restages it. The **Blocking LLM** switch (off by
-  default) can parse a new shot's setup with the Models tab's own text model, the same Local:
-  encoder or Ollama: model the Write tab uses; the reply goes through the same normalizer, and any
-  error falls back to the offline builder. Upgrading an older generated setup once
+  pass, and the **Key track** dropdown lists the camera and every actor and prop in the scene.
+  Each Blocking page also has **+ Add item** for a new actor or prop and **Del** to remove the
+  selected one, down to an empty set that stages the camera alone, and the shot's own description
+  shows read-only below every other field for reference. A prop's stand-in is chosen from its
+  asset description where that description names a known object, then from the shot's words: a
+  prop called "Amber Fungus Shelf" and described as a cluster of fungi stages as a fungus cluster,
+  not as furniture. The description is found even when a label drops the asset's leading "The".
+  A prop card's **Blocking** picker sets that stand-in once and saves it with the project: a
+  picked shape always wins over the description and the name, and every plan, Reset and Regenerate
+  keeps it. **Auto** stays on the description-first guess. The Blocking page shows the same pick on
+  the staged prop itself, with a **Stand-in** row: choosing another shape there redraws the object at
+  once and saves the same value, so either place can fix a shape that came out wrong.
+  A shot that says the prop is not there, such as "no Amber Fungus Shelf", stages nothing for it. The scene is saved on the shot
+  (`blocking`), so opening the tab never restages it. Only **Write/Process Screenplay** and the
+  Blocking tab's **Regenerate** button build blocking: Queue all, Re-plan and every other run
+  render and storyboard the saved setups and leave them alone. Re-plan does not rebuild a scene,
+  and a shot with no scene renders without the ControlNet pass. **Regenerate** sits at the top of
+  the tab; it asks first, resets every shot's setup and builds each one again from its own shot
+  text. The **Blocking LLM** switch (off by default) makes that build use the Models tab's own
+  text model, the same Local: encoder or Ollama: model the Write tab uses; the reply goes through
+  the same normalizer, and any error falls back to the offline builder. It applies to both the
+  writing pass and Regenerate. Upgrading an older generated setup once
   never discards edits: a scene still matching its generated fingerprint is rebuilt, a camera-only
   edit keeps its keys and takes the new staging, any other edit is preserved, and a legacy scene
   with no fingerprint is merged additively (every object, placement and camera key stays; untouched
