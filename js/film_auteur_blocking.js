@@ -564,6 +564,38 @@ function addBlockingMeshes(THREE, world, scene, meshes, t = 0) {
 // Every item in the scene can own keys: the camera plus every actor and prop,
 // not just whichever one is selected. The Key track dropdown is built from
 // this list, so a shot with five stand-ins lists all six tracks.
+// A free name for a hand-added item: Actor_1, Actor_2, ... skips any name the
+// scene already uses, so two additions never collide.
+export function nextBlockingName(objects, base = "Actor") {
+  const used = new Set(
+    (Array.isArray(objects) ? objects : []).map((item) => String(item?.name || "")),
+  );
+  const stem = String(base || "Actor").replace(/_\d+$/, "") || "Actor";
+  let index = 1;
+  while (used.has(`${stem}_${index}`)) index += 1;
+  return `${stem}_${index}`;
+}
+
+// Add one stand-in to a scene. The item is a plain character by default, on the
+// floor and facing the camera; the inspector changes its kind, size and colour.
+// A scene that already holds the maximum returns null and stays as it is.
+export function addBlockingObject(scene, { pos = [0, 0, 0], yaw = 0, kind = "character" } = {}) {
+  const objects = Array.isArray(scene?.objects) ? scene.objects : [];
+  if (objects.length >= MAX_BLOCKING_OBJECTS) return null;
+  const chosen = KIND_CHOICES.includes(kind) ? kind : "character";
+  const entry = {
+    name: nextBlockingName(objects),
+    kind: chosen,
+    pos: vec3(pos, [0, 0, 0]),
+    yaw: round3(yaw),
+    pitch: 0,
+    scale: [...KIND_DEFAULT_SCALE[chosen]],
+    color: DEFAULT_COLORS[chosen],
+  };
+  objects.push(entry);
+  return entry;
+}
+
 export function blockingTrackOptions(scene) {
   const objects = Array.isArray(scene?.objects) ? scene.objects : [];
   return [
@@ -1321,6 +1353,38 @@ export async function createBlockingEditor({
     commit();
   }
 
+  function addObject() {
+    if (state.scene.objects.length >= MAX_BLOCKING_OBJECTS) {
+      setStatus(`This shot already holds ${MAX_BLOCKING_OBJECTS} items.`);
+      return;
+    }
+    const pose = cameraState();
+    // Three metres ahead of the lens along the camera's own aim, on the floor,
+    // turned to face the camera. The inspector moves it from there.
+    snapshot();
+    const entry = addBlockingObject(state.scene, {
+      pos: [
+        pose.pos[0] - Math.sin(pose.yaw) * 3,
+        0,
+        pose.pos[2] - Math.cos(pose.yaw) * 3,
+      ],
+      yaw: pose.yaw + Math.PI,
+    });
+    if (!entry) {
+      state.undo.pop();
+      return;
+    }
+    state.selected = state.scene.objects.length - 1;
+    state.selectedItem = "object";
+    state.track = "object";
+    rebuildObjects();
+    refreshInspector();
+    drawKeys();
+    refreshGizmo();
+    commit();
+    setStatus(`Added ${entry.name}; change its kind in the inspector or drag it in Top/Side.`);
+  }
+
   async function resetSetup() {
     if (typeof onReset !== "function" || buttons.reset.disabled) return;
     buttons.reset.disabled = true;
@@ -1426,6 +1490,19 @@ export async function createBlockingEditor({
     camRow.appendChild(camHint);
     inspector.appendChild(camRow);
 
+    // Adding is always offered, even to an empty set: the shot list's own
+    // staging is a start, not a limit.
+    const addRow = document.createElement("div");
+    addRow.className = "h3t-blocking-row";
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "h3t-blocking-add";
+    add.textContent = "+ Add item";
+    add.title = "Add an actor or prop to this shot's blocking";
+    add.addEventListener("click", addObject);
+    addRow.appendChild(add);
+    inspector.appendChild(addRow);
+
     if (!object) return;
     const row = document.createElement("div");
     row.className = "h3t-blocking-row";
@@ -1517,23 +1594,34 @@ export async function createBlockingEditor({
     del.type = "button";
     del.className = "h3t-blocking-del";
     del.textContent = "🗑 Del";
+    del.title = "Remove this item from this shot's blocking";
     del.addEventListener("click", () => {
-      if (state.scene.objects.length <= 1) return;
+      if (!state.scene.objects[state.selected]) return;
       snapshot();
       state.scene.objects.splice(state.selected, 1);
-      state.selected = clamp(state.selected, 0, state.scene.objects.length - 1);
-      state.selectedItem = "object";
+      if (state.scene.objects.length) {
+        state.selected = clamp(state.selected, 0, state.scene.objects.length - 1);
+        state.selectedItem = "object";
+      } else {
+        // An empty set is valid: a shot can stage the camera alone.
+        state.selected = -1;
+        state.selectedItem = "camera";
+        state.track = "camera";
+      }
       rebuildObjects();
       refreshInspector();
       drawKeys();
+      refreshGizmo();
       commit();
+      setStatus(state.scene.objects.length
+        ? "Item removed."
+        : "Item removed; this shot now stages the camera only.");
     });
 
     row.append(name, kind, ...fields, yawWrap, color, del);
     inspector.appendChild(row);
 
-    // Actors and props are planned from the shot list, so the editor never
-    // adds one by hand; the track selector still targets the camera or an actor.
+    // The track selector still targets the camera or a staged item.
     const trackRow = document.createElement("div");
     trackRow.className = "h3t-blocking-row";
     const track = document.createElement("label");

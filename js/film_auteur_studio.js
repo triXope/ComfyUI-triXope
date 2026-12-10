@@ -718,7 +718,7 @@ assignTab("write", WRITE_SETTINGS.join(" "));
 assignTab("references", "audio_drive audio_drive_mode");
 assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha fps");
 assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity sliding_windows window_frames_mode window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
-assignTab("controlnet", "pose_translation_scale track_targets track_points_per_actor include_background_lock_tracks include_frame0_composition_guides include_canny_edges mask_target mask_grow_px depth_near depth_far canny_low_threshold canny_high_threshold strength start_percent end_percent");
+assignTab("controlnet", "enable_controlnet pose_translation_scale track_targets track_points_per_actor include_background_lock_tracks include_frame0_composition_guides include_canny_edges mask_target mask_grow_px depth_near depth_far canny_low_threshold canny_high_threshold strength start_percent end_percent");
 assignTab("upscale", "upscale_mode latent_upscale_model pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
 assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard");
 assignTab("dlss", "enable_dlss5 upscaling_mode nr_preset nr_style nr_intensity local_tone_strength local_structure_strength skin_structure_strength automatic_mask dlss_model_preset motion scene_change_threshold warmup_frames runtime_dir verify_neural_rendering");
@@ -797,7 +797,7 @@ const TAB_HELP = {
       "← All shots returns to the bins; a bin with no scene yet opens the setup generated from that shot's text.",
       "Drag an actor in the Top or Side view to move it on the set; click an actor in any view to select it.",
       "A selected actor or the camera shows colour-coded move axes and pitch/yaw rings in Top/Side; drag a handle for a constrained move or rotation.",
-      "The inspector sets the selected actor's name, primitive, size, yaw and colour, and deletes actors.",
+      "The inspector sets the selected actor's name, primitive, size, yaw and colour. + Add item stages a new actor or prop at the playhead, in front of the camera; Del removes the selected one, and an empty set is allowed.",
       "+ Key adds the camera's pose (or the selected actor's position) at the playhead; − Key removes it. Drag the track to scrub, drag a middle key to retime it, and click a key to jump to it.",
       "Dragging an end key inward leaves a hold at that end, so the scene still starts and ends with the shot; ↺ Reset restores the whole setup from the shot list (Undo brings your staging back).",
       "A shot's duration is the shot's own: the Blocking tab edits motion and keyframe placement, never its length.",
@@ -900,7 +900,8 @@ const TAB_HELP = {
     title: "ControlNet",
     summary: "Shape the Blocking control video and how the Fun ControlNet applies to it.",
     points: [
-      "These settings apply only when a ControlNet (model_patches) file is chosen on the Models tab; without a patch Blocking still renders, with no control pass.",
+      "These settings apply only when a ControlNet (model_patches) file is chosen on the Models tab and Enable ControlNet is on; without either, Blocking still renders, with no control pass.",
+      "Enable ControlNet is on by default. Turn it off to render every shot without the Blocking pass and the patch, while these values stay as you set them.",
       "Pose Translation Scale follows how far tracked actors travel along their Blocking action paths.",
       "Track Targets picks every actor or only the primary actor; Track Points per Actor keeps that move horizontal or also follows crouches and jumps.",
       "Background Lock Tracks keeps the camera's authored move; turn it off to scale the camera with the actors.",
@@ -1353,6 +1354,8 @@ const CSS = `
 .h3t-blocking-name{width:104px}
 .h3t-blocking-color{width:24px;height:21px;padding:0;border:1px solid #475569;border-radius:3px;background:transparent;cursor:pointer}
 .h3t-blocking-del{background:#991b1b;color:#fecaca;border:1px solid #b91c1c;border-radius:3px;padding:2px 6px;font:10.5px/1.3 system-ui,sans-serif;cursor:pointer}
+.h3t-blocking-add{background:#1e3a2f;color:#bbf7d0;border:1px solid #2f6b4d;border-radius:3px;padding:2px 8px;font:10.5px/1.3 system-ui,sans-serif;cursor:pointer}
+.h3t-blocking-add:hover:not(:disabled){background:#24523f;border-color:#3f8f67;color:#dcfce7}
 .h3t-blocking-note{color:#64748b;font:10px/1.3 system-ui,sans-serif}
 .h3t-blocking-empty{color:#8f9fb5;font:11.5px/1.4 system-ui,sans-serif;padding:14px}
 .h3t-row{display:flex;flex-direction:column;gap:3px;min-width:0;flex:0 0 auto}
@@ -5081,9 +5084,12 @@ function buildPane(node, tabId) {
     pane.appendChild(buildControl(node, widgetItem));
   }
   if (tabId === "controlnet") {
-    // Include Canny edges is appended last in the node schema so every earlier
-    // widget keeps its saved positional value; draw it above the thresholds
-    // that only matter once it is on.
+    // Enable ControlNet and Include Canny edges are appended last in the node
+    // schema so every earlier widget keeps its saved positional value. The
+    // first goes above the rows it switches off; the second goes above the
+    // thresholds that only matter once it is on.
+    const enableRow = pane.querySelector('[data-widget="enable_controlnet"]');
+    if (enableRow) pane.insertBefore(enableRow, pane.firstChild);
     const edgeRow = pane.querySelector('[data-widget="include_canny_edges"]');
     const thresholdRow = pane.querySelector('[data-widget="canny_low_threshold"]');
     if (edgeRow && thresholdRow) pane.insertBefore(edgeRow, thresholdRow);
