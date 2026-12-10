@@ -8891,7 +8891,6 @@ function hideMonitorMorph(node) {
 
 const MORPH_PREVIEW_CACHE_LIMIT = 8;
 const MORPH_PREVIEW_RETRY_MS = 30000;
-const MORPH_PREVIEW_TIMEOUT_MS = 20000;
 
 function cacheMonitorMorph(state, key, entry) {
   state.morphCache.delete(key);
@@ -8950,10 +8949,9 @@ async function requestMonitorMorph(node, cut, info, key) {
   if (loading.has(key)) return;
   if (state.morphCache.has(key)) return;
   loading.add(key);
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = controller
-    ? setTimeout(() => controller.abort(), MORPH_PREVIEW_TIMEOUT_MS)
-    : null;
+  // The route answers when its frames are ready. A timeout would abort the
+  // request while the server still writes the response, and Windows logs that
+  // as a connection reset; the server's own work is what takes the time.
   let entry;
   try {
     if (typeof api?.fetchApi !== "function") {
@@ -8963,7 +8961,6 @@ async function requestMonitorMorph(node, cut, info, key) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: monitorMorphPayload(cut, info, state.project, node),
-      signal: controller?.signal,
     });
     if (!response?.ok) {
       throw new Error(`morph preview failed (${response?.status || "unknown"})`);
@@ -8985,7 +8982,6 @@ async function requestMonitorMorph(node, cut, info, key) {
       status: "failed", reason: "preview unavailable", failedAt: Date.now(),
     };
   } finally {
-    if (timer) clearTimeout(timer);
     loading.delete(key);
   }
   if (node._h3t !== state) return;
@@ -11327,12 +11323,31 @@ function buildReferenceGroup(node, item) {
   return group;
 }
 
+function referenceTabSignature(node, tab, items) {
+  const notice = node?._h3t?.referenceNotice;
+  // Every card reads only these merged items, so an unchanged status publish
+  // keeps the elements and their video and image requests alive.
+  const shots = (node?._h3t?.project?.shots || []).map((shot) => [
+    shot?.id, shot?.label, shot?.heading,
+  ]);
+  return JSON.stringify({
+    notice: notice && notice.tab === tab ? notice : null,
+    items,
+    shots,
+  });
+}
+
 function renderReferenceTab(node, tab, host) {
   if (!host) return;
+  const items = referenceItemsForTab(node, tab);
+  const signature = referenceTabSignature(node, tab, items);
+  const hasCards = host.firstChild || (host.children && host.children.length);
+  if (host.dataset?.referenceTab === signature && hasCards) return;
   host.textContent = "";
+  if (host.dataset) host.dataset.referenceTab = signature;
   const notice = node._h3t?.referenceNotice;
   if (notice && notice.tab === tab) host.appendChild(buildReferenceNotice(node, notice));
-  for (const item of referenceItemsForTab(node, tab)) {
+  for (const item of items) {
     host.appendChild(buildReferenceGroup(node, item));
   }
 }
@@ -14664,6 +14679,7 @@ export {
   referenceEmptyText,
   referenceItemsForTab,
   referenceNames,
+  renderReferenceTab,
   refreshProjects,
   registerProjectPath,
   retryProjectFileSave,
