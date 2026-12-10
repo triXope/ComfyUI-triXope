@@ -776,7 +776,7 @@ const TAB_HELP = {
       "The Audio Drive dropdown can stay Off, follow the audio loaded for Script Mode, or load its own audio file; each chosen file is copied into the project folder, and the track replaces every character's locked voice and drives the performance.",
       "The writer's character, prop and location lists are the source for these cards.",
       "📁 on a thumbnail or placeholder loads any stored image for that asset; the server copies it into the project folder, and that card keeps your image until you press its ↻ or Reset.",
-      "A prop's Blocking picker chooses the stand-in the Blocking tab stages for it. Auto reads the prop's description first, then its name; a picked shape always wins, and every plan, Reset and Generate Blocking keeps it. Press Generate Blocking on the Blocking tab to restage shots that already have a setup.",
+      "A prop's Blocking picker chooses the stand-in the Blocking tab stages for it. Auto reads the prop's description first, then its name; a picked shape always wins, and every plan, Reset and Generate Camera Setups keeps it. Press Generate Camera Setups on the Blocking tab to restage shots that already have a setup.",
       "A place used at more than one time of day fills every one of its plates when you load an image onto its untimed placeholder; a plate that shows an hour replaces only that hour.",
     ],
   },
@@ -797,8 +797,8 @@ const TAB_HELP = {
     points: [
       "Blocking opens as one bin per shot, like the Storyboards grid: a bin previews that shot's previz, and clicking it opens the setup where all the controls live.",
       "A generated setup is framed from the shot's camera phrase and starts with a camera move and an action path, so every shot previews with motion. Editing it replaces that starting motion.",
-      "Generate Blocking, at the top of the tab, resets every shot's blocking after asking and builds each setup again from that shot's text. With Blocking LLM on, the Models tab's text model parses each shot and falls back to the offline builder on any error; with it off, the offline builder stages every shot. A rebuild and a generation never run together: whichever starts second waits for the first to finish.",
-      "Generate Blocking builds every blocking setup. Queue all builds only the shots that have no setup yet when Enable ControlNet is on. Write/Process Screenplay, Re-plan and opening the tab keep the setups the film already has, so a restage only happens when the tab or the queue builds a missing one.",
+      "Generate Camera Setups, at the top of the tab, resets every shot's blocking after asking and builds each setup again from that shot's text. With Blocking LLM on, the Models tab's text model parses each shot and falls back to the offline builder on any error; with it off, the offline builder stages every shot. A rebuild and a generation never run together: whichever starts second waits for the first to finish.",
+      "Generate Camera Setups builds every blocking setup. Queue all builds only the shots that have no setup yet when Enable ControlNet is on. Write/Process Screenplay, Re-plan and opening the tab keep the setups the film already has, so a restage only happens when the tab or the queue builds a missing one.",
       "← All shots returns to the bins; a bin with no scene yet opens the setup generated from that shot's text.",
       "Drag an actor in the Top or Side view to move it on the set; click an actor in any view to select it.",
       "A selected actor or the camera shows colour-coded move axes and pitch/yaw rings in Top/Side; drag a handle for a constrained move or rotation.",
@@ -969,7 +969,7 @@ const TAB_HELP = {
     summary: "Safety and runtime controls for this render.",
     points: [
       "Shot Guard refuses to sample a shot whose H3 frame count exceeds Max Shot Frames or the current free-VRAM budget for the output size.",
-      "Blocking LLM is the Blocking tab's optional parse: when it is on, Generate Blocking and a Queue all that builds a missing setup stage each shot with the Models tab's text model, and any error falls back to the offline builder. Off uses the offline builder alone.",
+      "Blocking LLM is the Blocking tab's optional parse: when it is on, Generate Camera Setups and a Queue all that builds a missing setup stage each shot with the Models tab's text model, and any error falls back to the offline builder. Off uses the offline builder alone.",
       "Flush Models, Flush Cache and Flush Vram unload models, free ComfyUI's cached memory and empty the CUDA allocator cache after each finished shot.",
     ],
   },
@@ -5107,7 +5107,7 @@ function buildPane(node, tabId) {
     // starts with its action button, then the view name and the count, all
     // read from the left.
     const head = el("div", "h3t-blocking-head");
-    const regen = el("button", "h3t-gen-btn h3t-blocking-regen", "Generate Blocking");
+    const regen = el("button", "h3t-gen-btn h3t-blocking-regen", "Generate Camera Setups");
     regen.type = "button";
     regen.title = (
       "Reset every shot's blocking setup and build it again from the shot text; "
@@ -9512,7 +9512,7 @@ function projectBlockingAssets(node) {
       description: String(entry?.description || ""),
     }));
   }
-  // The Assets tab's picker travels too: a Reset or Generate Blocking draws the
+  // The Assets tab's picker travels too: a Reset or Generate Camera Setups draws the
   // shape the director chose instead of guessing it from the words again.
   const standIns = node?._h3t?.project?.prop_stand_ins;
   if (standIns && typeof standIns === "object") {
@@ -9589,7 +9589,7 @@ function setPropStandIn(node, name, label) {
   else delete map[key];
   project.prop_stand_ins = map;
   // The pick belongs to the film, so it saves with the project file and
-  // reaches the next plan, Reset or Generate Blocking.
+  // reaches the next plan, Reset or Generate Camera Setups.
   writeProject(node);
   scheduleDraw(node);
 }
@@ -9612,7 +9612,7 @@ function buildPropStandIn(node, name) {
   select.value = propStandInFor(node, name);
   select.title = (
     `The shape ${name} uses in Blocking. Auto reads the prop's description first, `
-    + "then its name. Press Generate Blocking on the Blocking tab to restage saved shots."
+    + "then its name. Press Generate Camera Setups on the Blocking tab to restage saved shots."
   );
   select.setAttribute("aria-label", `Blocking stand-in for ${name}`);
   select.addEventListener("pointerdown", (event) => event.stopPropagation());
@@ -9710,7 +9710,7 @@ async function blockingMigrate(node, shot) {
   return data.blocking;
 }
 
-// Generate Blocking is the one button that rebuilds every saved shot. Queue all with
+// Generate Camera Setups is the one button that rebuilds every saved shot. Queue all with
 // Enable ControlNet on fills only the shots that have no setup yet. The switch
 // decides how: on sends each shot through the Models tab's text model, off
 // uses the offline builder, and the shot text is the source either way. It asks
@@ -9720,13 +9720,13 @@ function requestBlockingRegenerate(node, button) {
   const shots = Array.isArray(state?.project?.shots) ? state.project.shots : [];
   if (!shots.length) {
     if (state?.blockingStatus) {
-      state.blockingStatus.textContent = "No shots to generate blocking for yet.";
+      state.blockingStatus.textContent = "No shots to generate camera setups for yet.";
     }
     return;
   }
   const llm = String(widget(node, "blocking_llm")?.value ?? "off").trim().toLowerCase() === "on";
   openConfirm(node, {
-    title: "Generate blocking for every shot?",
+    title: "Generate camera setups for every shot?",
     body: (
       `This resets all ${shots.length} shot${shots.length === 1 ? "'s" : "s'"} `
       + "blocking and builds each one again from its own shot text. "
@@ -9735,7 +9735,7 @@ function requestBlockingRegenerate(node, button) {
         ? "Blocking LLM is on, so the Models tab's text model parses each shot, with the offline builder as the fallback."
         : "Blocking LLM is off, so the offline builder stages each shot.")
     ),
-    confirmLabel: "Generate Blocking",
+    confirmLabel: "Generate Camera Setups",
     onConfirm: () => {
       // The Blocking tab's own button shows the progress, so the dialog closes
       // as soon as the rebuild starts instead of covering the page.
@@ -9787,7 +9787,7 @@ async function regenerateBlocking(node, button) {
     if (data?.cancelled) {
       // Cancel stopped the rebuild before the server sent any setup back, so
       // every shot keeps the setup it had.
-      setStatus("Generate Blocking stopped; no blocking setup changed.");
+      setStatus("Generate Camera Setups stopped; no blocking setup changed.");
       return;
     }
     const rebuilt = new Map(
