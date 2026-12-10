@@ -1346,7 +1346,10 @@ const CSS = `
 .h3t-blocking-bin .h3t-ref-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 .h3t-blocking-badge{position:absolute;left:5px;top:5px;z-index:2;background:rgba(10,12,16,.82);border:1px solid #38414f;border-radius:4px;color:#c3cddd;font-size:9px;padding:1px 5px;text-transform:uppercase;letter-spacing:.04em;pointer-events:none}
 .h3t-blocking-bin-line{display:block;color:#8f9fb5;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
-.h3t-blocking-bin-hint{display:block;color:#64748b;font-size:9.5px;margin-top:3px}
+/* The label gets its own line so the whole shot number shows, whatever the
+   heading's length. */
+.h3t-blocking-bin .h3t-ref-meta{flex-direction:column;align-items:flex-start;gap:0}
+.h3t-blocking-bin .h3t-ref-meta b{flex:0 0 auto;max-width:100%}
 .h3t-blocking-detail-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;flex:0 0 auto;padding:0 2px 6px;border-bottom:1px solid #262d38}
 .h3t-blocking-back{background:#232933;border:1px solid #333c4a;color:#cfd6e2;border-radius:5px;padding:4px 9px;font:600 10.5px/1.2 inherit;cursor:pointer;white-space:nowrap}
 .h3t-blocking-back:hover{background:#2b3340;border-color:#465366}
@@ -10036,8 +10039,6 @@ function buildBlockingBin(node, shot) {
   if (summary.line) {
     meta.appendChild(el("span", "h3t-blocking-bin-line", summary.line));
   }
-  meta.appendChild(el("span", "h3t-blocking-bin-hint",
-    summary.hasScene ? "Click to edit the setup" : "Click to set up the scene"));
   card.appendChild(thumb);
   card.appendChild(meta);
   const open = () => {
