@@ -1261,8 +1261,9 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.Combo.Input(
                     "blocking_llm", options=["off", "on"], default="off",
                     tooltip=(
-                        "Optional parse for the Blocking tab. Write/Process "
-                        "Screenplay and the tab's Regenerate button run the Models "
+                        "Optional parse for the Blocking tab. A Queue all that builds "
+                        "a missing setup and the tab's Generate Blocking button run "
+                        "the Models "
                         "tab's own text model (a Local: encoder or an Ollama: "
                         "model) when this is on. Off uses the offline builder; any "
                         "error falls back to it, and a shot's own Reset stays "
@@ -1619,24 +1620,6 @@ class FilmAuteurStudio(io.ComfyNode):
             "audio_drive": bool(audio_drive),
             "drive_audio": drive_audio,
         }, _recorded_reference_lists(project))
-        # A write is the only pass that plans blocking. A shot gets its scene
-        # the moment its screenplay is written, before any render or a visit
-        # to the tab, and every other run leaves the saved setups alone. This
-        # runs after ``values`` is built, because that is where the writer's
-        # character, prop and location lists live for a new film.
-        if write_result is not None:
-            # The props the writer kept carry their picked stand-in into the
-            # new plan, so a rewrite never re-guesses a shape the director
-            # already chose in the Assets tab.
-            values["prop_stand_ins"] = (
-                dict(project.get("prop_stand_ins"))
-                if isinstance(project.get("prop_stand_ins"), dict) else {}
-            )
-            _ensure_shot_blocking(
-                project.get("shots") or [], values, stored_labels,
-                _blocking_llm_settings(kwargs),
-                story_beats=values.get("story_beats"),
-            )
         # Supplied batches become project assets before anything is generated,
         # so the missing-asset checks already see them and those entries are
         # never rendered.
@@ -2116,6 +2099,30 @@ class FilmAuteurStudio(io.ComfyNode):
             raise ValueError(
                 "[FilmAuteurStudio] unknown action: %r" % raw_action
             )
+        # Queue all is the only render run that stages a shot. With Enable
+        # ControlNet on it fills the shots that have no setup yet, so every
+        # shot has a scene for its ControlNet pass; a shot that already has a
+        # setup keeps it. A write never plans blocking: the Blocking tab and
+        # this queue build it.
+        blocking_targets = _queue_blocking_targets(
+            action, kwargs, project.get("shots") or [], stored_labels,
+        )
+        if blocking_targets:
+            # The props the writer kept carry their picked stand-in into the
+            # new plan, so a queue never re-guesses a shape the director
+            # already chose in the Assets tab.
+            values["prop_stand_ins"] = (
+                dict(project.get("prop_stand_ins"))
+                if isinstance(project.get("prop_stand_ins"), dict) else {}
+            )
+            _ensure_shot_blocking(
+                blocking_targets, values, stored_labels,
+                _blocking_llm_settings(kwargs),
+                story_beats=values.get("story_beats"),
+                # Cancel ends this build between shots instead of finishing
+                # every missing setup before the queue stops.
+                cancelled=_interrupted,
+            )
         segments = ""
         if node_id and all(value is not None for value in (model, clip, video_vae, audio_vae)):
             render_settings = dict(kwargs)
@@ -2404,13 +2411,13 @@ def _publish_asset_progress(node_id, asset):
 
 
 #: One studio job at a time. ComfyUI runs its prompts one at a time, but the
-#: Blocking tab's Regenerate asks the server directly, so it can start while a
+#: Blocking tab's Generate Blocking asks the server directly, so it can start while a
 #: queued generation is running. Both drive the same models, and a model asked
 #: for two jobs at once can crash the server. Every job takes this lock, so a
 #: job that starts during another one waits for it to finish.
 _JOB_LOCK = threading.Lock()
 
-#: The Blocking tab's Regenerate is one job outside ComfyUI's prompt queue, so
+#: The Blocking tab's Generate Blocking is one job outside ComfyUI's prompt queue, so
 #: ComfyUI's own stop cannot reach it between shots. The tab's Cancel button
 #: sets this flag and the rebuild checks it before each shot.
 _BLOCKING_CANCEL = threading.Event()
@@ -12338,11 +12345,12 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     shots = project.get("shots") or []
     if not shots:
         return "[]"
-    # A render reads the scenes the Blocking tab and the write pass saved. It
-    # never restages a shot: only Write/Process Screenplay and the Blocking
-    # tab's Regenerate button build blocking, so Queue all, Re-plan and every
-    # other run render the setups this film already has. A shot with no scene
-    # renders without the ControlNet pass.
+    # A render reads the scenes the Blocking tab and the queue saved. It never
+    # restages a shot: the Blocking tab's Generate Blocking button builds every setup,
+    # and Queue all with Enable ControlNet on builds only the shots that have
+    # none, before this pass starts. Re-plan and every other run render the
+    # setups this film already has. A shot with no scene renders without the
+    # ControlNet pass.
     # The shot list strips dialogue into the beats, so a rendered shot prompt
     # cannot show that a later repeat was written on purpose. Read the locked
     # screenplay instead and let the speech guard know which lines it repeats.
@@ -20111,7 +20119,7 @@ def _blocking_prop_stand_ins(assets):
     """Each prop's chosen Blocking stand-in, by folded name and alias.
 
     The Assets tab stores one label per prop on the project, so a plan, a Reset
-    or a Regenerate draws the shape the director picked instead of guessing it
+    or Generate Blocking draws the shape the director picked instead of guessing it
     again from the name and the description. A label the builder does not know
     is ignored, so an older or hand-edited project still stages the prop.
     """
@@ -20388,7 +20396,7 @@ def _blocking_route_context(body):
     }
     if isinstance(lists.get("prop_stand_ins"), dict):
         # The Assets tab's picker travels with the request: a Reset or a
-        # Regenerate must draw the chosen stand-in, not guess it again.
+        # Generate Blocking must draw the chosen stand-in, not guess it again.
         assets["prop_stand_ins"] = dict(lists["prop_stand_ins"])
     return assets, _normalise_subject_labels(body.get("subject_labels"))
 
@@ -20456,7 +20464,7 @@ def _blocking_regenerate_payload(shots, assets=None, stored=None, llm=None,
                                  story_beats="", cancelled=None):
     """Reset every shot's blocking setup, then build it again.
 
-    The Blocking tab's Regenerate button sends the whole shot list in story
+    The Blocking tab's Generate Blocking button sends the whole shot list in story
     order. Each record loses the setup it had, so a staging the director
     edited is replaced by a fresh one built from that shot's own text. The
     ``llm`` settings decide the builder: when they are on, the Models tab's
@@ -21103,6 +21111,30 @@ def _controlnet_settings(settings):
         "start_percent": number("start_percent", 0.0, 1.0),
         "end_percent": number("end_percent", 0.0, 1.0),
     }
+
+
+def _queue_blocking_targets(action, settings, shots, stored=None):
+    """The shots a whole-film queue must stage before it renders them.
+
+    Blocking is built by the Blocking tab and by a Queue all with Enable
+    ControlNet on. That queue fills only the shots that have no setup yet: a
+    saved setup, generated or edited, is never restaged. Write, Re-plan and
+    every other action return no shots.
+    """
+    if str(action or "").strip().lower() not in ("inspect", "render"):
+        return []
+    if not _controlnet_settings(settings).get("enable_controlnet"):
+        return []
+    targets = []
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        if not str(shot.get("id") or "").strip():
+            continue
+        if _shot_blocking(shot, stored) is not None:
+            continue
+        targets.append(shot)
+    return targets
 
 
 def _shot_control_frames(shot, settings, out_width=None, out_height=None,
