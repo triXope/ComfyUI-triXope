@@ -10376,7 +10376,92 @@ class H3UpscaleEngine:
             final_images[..., 3:] = images[..., 3:]
         return final_images
 
-    def _latent_upscale_images(self, latent, image, vae, scale_to_megapixels, latent_upscale_model):
+    def _latent_upscale_segments(self, samples, vae, latent_upscale_model,
+                                 target_lat_h, target_lat_w, target_h, target_w):
+        """Resize and decode a long latent one overlapping window at a time.
+
+        The geometry is the one h3_upscale_mode = latent segments uses: a window is sized
+        from the same memory estimate and every window carries LATENT_SEGMENT_OVERLAP
+        latent steps of context on each side. Only the frames a window owns are kept, so
+        the windows tile the clip exactly. Returns a CPU frame batch, or None when the
+        whole latent fits one window and the caller should take the single-pass path.
+
+        A window is a separate resizer and decode call, so its output can differ slightly
+        from a whole-clip pass at a seam; the context is what keeps the join on the same
+        picture. Nothing here blends frames, so no frame is exposed twice.
+        """
+        total = int(samples.shape[2])
+        if total < 1:
+            return None
+        frames_total = video_frames_for_latents(total)
+        room = auto_pixel_batch_frames(frames_total, target_h, target_w)
+        budget = max(H3_FRAME_GRID_BASE,
+                     min(int(room or PIXEL_BATCH_CHUNK), PIXEL_BATCH_CHUNK))
+        # The packing pattern (FRAME_PER_TOKEN) repeats, so a window has to start on a
+        # period boundary, exactly as the saved-segments path does.
+        period = max(1, len(FRAME_PER_TOKEN))
+        overlap = (max(0, int(LATENT_SEGMENT_OVERLAP)) // period) * period
+        owned = max(H3_FRAME_GRID_BASE, budget - 2 * video_frames_for_latents(overlap))
+        window = self._tokens_for_frames(owned)
+        window = max(period, ((window + period - 1) // period) * period)
+        window = min(window, max(period, total))
+        overlap = min(overlap, max(0, window - period))
+        if window >= total:
+            return None
+        logger.info(
+            "[H3 Upscale] latent windows: %d latent step(s) = %d frame(s), windows of "
+            "%d step(s) with %d step(s) of context",
+            total, frames_total, window, overlap,
+        )
+        frames = torch.empty(
+            (frames_total, target_h, target_w, 3),
+            dtype=torch.float32, device="cpu",
+        )
+        written = 0
+        made = 0
+        start = 0
+        while start < total:
+            stop = min(total, start + window)
+            first = max(0, start - overlap)
+            last = min(total, stop + overlap)
+            upscaled = upscale_h3_latent(
+                samples[:, :, first:last].detach(),
+                model_name=latent_upscale_model,
+                target_h=target_lat_h, target_w=target_lat_w,
+            )
+            held = video_frames_for_latents(int(upscaled.shape[2]))
+            decoded = self._decode_latent_window(vae, upscaled, 0, held)
+            low = video_frames_for_latents(start) - video_frames_for_latents(first)
+            high = int(decoded.shape[0]) - (
+                video_frames_for_latents(last) - video_frames_for_latents(stop))
+            piece = decoded[low:high]
+            if piece.shape[1] != target_h or piece.shape[2] != target_w:
+                piece = _resize_bhwc(piece, target_h, target_w)
+            take = min(int(piece.shape[0]), frames_total - written)
+            if take <= 0:
+                logger.warning(
+                    "[H3 Upscale] latent window %d-%d decoded no frame of its own",
+                    start, stop,
+                )
+            else:
+                frames[written:written + take] = piece[:take]
+                written += take
+                made += 1
+            start = stop
+        if written != frames_total:
+            logger.warning(
+                "[H3 Upscale] latent windows covered %d of %d frame(s)",
+                written, frames_total,
+            )
+            frames = frames[:written]
+        logger.info(
+            "[H3 Upscale] latent windows: %d frame(s) from %d window(s)",
+            written, made,
+        )
+        return frames
+
+    def _latent_upscale_images(self, latent, image, vae, scale_to_megapixels, latent_upscale_model,
+                               latent_segment_upscale: bool = False):
         """h3_upscale_mode = latent: resize the H3 latent with the learned 3D resizer, then decode.
 
         The latent input wins; without it the image is encoded with the vae first. Returns
@@ -10428,6 +10513,16 @@ class H3UpscaleEngine:
         target_w = max(target_w, int(samples.shape[-1]) * 16)
         target_lat_h = max(1, target_h // 16)
         target_lat_w = max(1, target_w // 16)
+
+        if latent_segment_upscale:
+            segmented = self._latent_upscale_segments(
+                samples, vae, latent_upscale_model,
+                target_lat_h, target_lat_w, target_h, target_w,
+            )
+            if segmented is not None:
+                device = image.device if image is not None else torch.device("cpu")
+                return (segmented.to(device=device, dtype=torch.float32),
+                        target_h, target_w)
 
         upscaled = upscale_h3_latent(
             samples,
@@ -12119,6 +12214,7 @@ class H3UpscaleEngine:
         pin_frames: int = 0, seam_guide_frames: int = 0, seam_prefix=None,
         shared_face_plan=None, precomputed_face_cache=None,
         latent_noise_offset: float = 0.0, tone_lock: float = 1.0, sam3_prompt: str = "head", face_structure_lock: float = 0.8, reference_pose_match: bool = True, reference_flow_align: bool = True, face_chroma_lock: float = 0.9, face_seamless_blend: bool = True, frontal_only_threshold: float = 0.0, locks_follow_denoise: bool = True, redraw_only: bool = False, align_to_source: bool = True, chroma_lock: float = 0.9, edge_protect: float = 0.85, diffusion_mix: float = 1.0,
+        latent_segment_upscale: bool = False,
         **kwargs
     ):
         # H3 tile diffusion always runs without guidance (cfg 1.0) and the node has no
@@ -12166,6 +12262,7 @@ class H3UpscaleEngine:
             # Learned 3D latent resize, then decode: the base image comes out of the latent.
             resized_images, target_h, target_w = self._latent_upscale_images(
                 latent, image, vae, scale_to_megapixels, latent_upscale_model,
+                latent_segment_upscale=bool(latent_segment_upscale),
             )
             batch_size, c = resized_images.shape[0], resized_images.shape[-1]
         else:
