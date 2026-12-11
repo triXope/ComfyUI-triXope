@@ -10557,6 +10557,65 @@ def _select_shot_references(assets, prompt, time_of_day=""):
     return image_refs, video_refs, text
 
 
+def _registry_reference_images(assets):
+    """Every generated character and prop picture in the writer's order.
+
+    The writer gives each picture a fixed ``<Picture N>`` number: characters
+    first, then props, with the palette chart last. A shot prompt keeps those
+    numbers, so attaching only the pictures the shot cites leaves gaps and a
+    cited ``<Picture 5>`` can arrive with one image. Every generated picture
+    rides along so each number still names the same picture.
+    """
+    if not isinstance(assets, dict):
+        return []
+    pictures = []
+    palette = []
+    for key in ("character_list", "prop_list"):
+        for asset in assets.get(key, []) or []:
+            if not isinstance(asset, dict):
+                continue
+            (palette if _is_palette_asset(asset) else pictures).append(asset)
+    return pictures + palette
+
+
+def _registry_reference_videos(assets, time_of_day=""):
+    """Every saved location video in fixed registry order, one per place.
+
+    A place can have a plate for each hour it plays at. The shot's hour picks
+    the matching plate, and the existing filter still withholds a plate made at
+    another hour. A plate that records no hour stays. Each place is attached
+    once, in the order its name first appears, so ``<Video 2>`` still names
+    the second place rather than the second filtered row.
+    """
+    if not isinstance(assets, dict):
+        return []
+    wanted = _normalise_time_of_day(time_of_day)
+    order = []
+    chosen = {}
+    for asset in assets.get("location_list", []) or []:
+        if not isinstance(asset, dict):
+            continue
+        key = _normalise_reference_name(asset.get("name"))
+        if not key:
+            continue
+        # The first plate of a place fixes its registry slot, even when that
+        # plate is for another hour and a later row holds the matching one.
+        if key not in order:
+            order.append(key)
+        hour = _normalise_time_of_day(_reference_time_of_day(asset))
+        if wanted and hour and hour != wanted:
+            continue
+        if key not in chosen:
+            chosen[key] = asset
+            continue
+        if wanted and hour == wanted:
+            previous = _normalise_time_of_day(
+                _reference_time_of_day(chosen[key]),
+            )
+            if previous != wanted:
+                chosen[key] = asset
+    return [chosen[key] for key in order if key in chosen]
+
 
 
 def _unify_reference_batch(tensors):
@@ -12775,9 +12834,22 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # writer's prompt stays as written: the selection no longer
             # neutralizes its labels, removes its definitions, or drops a cited
             # location video because its hour differs.
-            image_refs, video_refs, _selected_prompt = _select_shot_references(
-                assets, shot_prompt, "",
+            shot_time = (
+                scene_times.get(shot.get("id")) or _shot_time_of_day(shot)
             )
+            image_refs, video_refs, _selected_prompt = _select_shot_references(
+                assets, shot_prompt, shot_time,
+            )
+            # The writer numbers every picture and video by registry order.
+            # Load the whole registry, not only this shot's citations, or a
+            # cited <Picture 5> or <Video 2> can arrive as the first source.
+            # A host with no saved registry keeps the selection it was given.
+            registered_images = _registry_reference_images(assets)
+            if registered_images:
+                image_refs = registered_images
+            registered_videos = _registry_reference_videos(assets, shot_time)
+            if registered_videos:
+                video_refs = registered_videos
         else:
             image_refs, video_refs = [], []
         try:
@@ -21180,25 +21252,42 @@ def _scene_has_motion(scene):
     return False
 
 
-def _shot_blocking(shot, stored=None, recorded_prompt=False):
-    """This shot's blocking record, when it has one with a real scene.
+def _blocking_scene_ready(blocking):
+    """Whether a blocking record carries a scene the renderer can draw.
 
     A record carrying only a prompt, or an empty ``{}`` left by an older
     publish, is not a setup: the generated scene must replace it. A scene with
     either list missing could not render a camera or an actor anyway.
     """
+    scene = blocking.get("scene") if isinstance(blocking, dict) else None
+    return bool(
+        isinstance(scene, dict)
+        and isinstance(scene.get("objects"), list)
+        and isinstance(scene.get("keyframes"), list)
+        and scene["keyframes"]
+    )
+
+
+def _shot_blocking(shot, stored=None, recorded_prompt=False, ghost_free=False):
+    """This shot's blocking record, when it has a scene the renderer can draw.
+
+    A record carrying only a prompt, or an empty ``{}`` left by an older
+    publish, is not a setup: the generated scene must replace it. A scene with
+    either list missing could not render a camera or an actor anyway.
+
+    ``ghost_free`` is the build's own test, not the reader's. A build that is
+    about to keep a generated record restages an old scene whose cast the shot
+    never names (``_cast_only_ghost``). The queue and the render read the saved
+    scene as it is: a setup the film has is never reported missing, so Queue all
+    does not restage it and the ControlNet pass still uses it.
+    """
     blocking = shot.get("blocking") if isinstance(shot, dict) else None
-    if not isinstance(blocking, dict):
+    if not _blocking_scene_ready(blocking):
         return None
-    scene = blocking.get("scene")
-    if (isinstance(scene, dict)
-            and isinstance(scene.get("objects"), list)
-            and isinstance(scene.get("keyframes"), list) and scene["keyframes"]
-            and not _cast_only_ghost(
-                shot, blocking, stored, recorded_prompt=recorded_prompt,
-            )):
-        return blocking
-    return None
+    if ghost_free and _cast_only_ghost(
+            shot, blocking, stored, recorded_prompt=recorded_prompt):
+        return None
+    return blocking
 
 
 def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
@@ -21263,7 +21352,7 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
         if isinstance(previous_scene, dict):
             build_shot["previous"] = previous_scene
             build_shot["previous_heading"] = previous_heading
-        blocking = _shot_blocking(shot, stored)
+        blocking = _shot_blocking(shot, stored, ghost_free=True)
         if blocking is not None:
             if beats and blocking.get("beats") != beats:
                 # Keep this shot's own timed beat line with its setup, so a
