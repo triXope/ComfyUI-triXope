@@ -963,7 +963,7 @@ const TAB_HELP = {
     summary: "Set the compression quality of the exported film and optional phone alerts.",
     points: [
       "Segment CRF controls how much compression the export applies; a lower value keeps more detail.",
-      "ntfy topic sends a phone alert when a render finishes. Leave it blank to turn alerts off. Use a long random topic; it works like a password.",
+      "ntfy topic sends a phone alert when a job finishes, including renders, reference and storyboard builds, asset edits and camera setups. Leave it blank to turn alerts off. Use a long random topic; it works like a password.",
     ],
   },
   advanced: {
@@ -5186,6 +5186,44 @@ function buildPane(node, tabId) {
       pane.appendChild(el("div", "h3t-section", SECTION_START[widgetItem.name]));
     }
     pane.appendChild(buildControl(node, widgetItem));
+  }
+  if (tabId === "output") {
+    const row = pane.querySelector('[data-widget="ntfy_topic"]');
+    if (row) {
+      const test = el("button", "h3t-gen-btn", "Send test alert");
+      test.type = "button";
+      test.title = "Send a test alert to this topic now";
+      const status = el("span", "h3t-gen-status", "");
+      test.addEventListener("click", async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const topic = String(widget(node, "ntfy_topic")?.value || "").trim();
+        if (!topic) {
+          status.textContent = "Enter a topic first.";
+          return;
+        }
+        test.disabled = true;
+        status.textContent = "Sending...";
+        try {
+          const response = await api.fetchApi("/film_auteur_studio/ntfy_test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ topic }),
+          });
+          const data = await readJson(response);
+          if (!response.ok || !data.sent) {
+            throw new Error(data.error || `HTTP ${response.status}`);
+          }
+          status.textContent = "Sent. Check the phone.";
+        } catch (error) {
+          status.textContent = `Failed: ${error?.message || error}`;
+        } finally {
+          test.disabled = false;
+        }
+      });
+      row.appendChild(test);
+      row.appendChild(status);
+    }
   }
   if (tabId === "controlnet") {
     // Enable ControlNet and Include Canny edges are appended last in the node
@@ -9820,6 +9858,8 @@ async function regenerateBlocking(node, button) {
         story_beats: String(state.project?.story_beats || ""),
         blocking_llm: String(widget(node, "blocking_llm")?.value ?? "off"),
         text_clip: String(widget(node, "text_clip")?.value ?? ""),
+        ntfy_topic: String(widget(node, "ntfy_topic")?.value ?? ""),
+        project_name: String(state.project?.name || ""),
       }),
     });
     const data = await readJson(response);
