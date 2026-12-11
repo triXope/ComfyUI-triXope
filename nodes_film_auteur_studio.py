@@ -607,7 +607,7 @@ def _ui_action(raw):
     """Split ``ui_action`` into its action word and its target.
 
     The editor queues one action per run. ``shot:<id>``, ``regenerate:<id>``,
-    ``upscale:<id>``, ``dlss:<id>``, ``asset:<key>:<name>``,
+    ``upscale:<id>``, ``dlss:<id>``, ``face:<id>``, ``asset:<key>:<name>``,
     ``asset_edit:<json>``, ``voice:<name>`` and ``reset:<scope>`` carry a
     target; the aliases (``render_shot``, ``regenerate_asset``,
     ``regenerate_voice``) take the same target in the same place. Reading the
@@ -1309,6 +1309,37 @@ class FilmAuteurStudio(io.ComfyNode):
                         "random topic: anyone who knows it can read the alerts."
                     ),
                 ),
+                # Appended last so no saved workflow's widget values shift.
+                # The Advanced tab draws them as checkboxes for the view bar's
+                # system monitors; nothing in the render reads them.
+                io.Boolean.Input(
+                    "monitor_cpu", default=True,
+                    tooltip="Show the CPU monitor in the view bar.",
+                ),
+                io.Boolean.Input(
+                    "monitor_disk", default=True,
+                    tooltip="Show the project drive's used space in the view bar.",
+                ),
+                io.Boolean.Input(
+                    "monitor_ram", default=True,
+                    tooltip="Show the system RAM monitor in the view bar.",
+                ),
+                io.Boolean.Input(
+                    "monitor_vram", default=True,
+                    tooltip="Show the GPU VRAM monitor in the view bar.",
+                ),
+                # Appended last for the same reason. Enable Face Detailer still
+                # controls the pass; smart mode only narrows it to shots that
+                # name a registered character.
+                io.Boolean.Input(
+                    "face_detailer_smart", default=False,
+                    tooltip=(
+                        "When Enable Face Detailer is on, run the face detailer only "
+                        "on shots whose prompt names a registered character. Shots "
+                        "with no character skip the pass. With no registered "
+                        "characters every shot runs it, as before."
+                    ),
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo, io.Hidden.unique_id],
             outputs=[
@@ -1381,7 +1412,7 @@ class FilmAuteurStudio(io.ComfyNode):
             if label and not _interrupted():
                 project = _job_alert_project(node_id, project_json)
                 if (action in ("inspect", "render", "export", "join", "shot",
-                               "render_shot", "regenerate", "upscale", "dlss")
+                               "render_shot", "regenerate", "upscale", "dlss", "face")
                         and not (project.get("shots") or [])):
                     return result
                 if action in ("inspect", "render") and not _ACTIVE_RENDERS.get(node_id):
@@ -1392,7 +1423,7 @@ class FilmAuteurStudio(io.ComfyNode):
                         project,
                         action_target
                         if action in ("shot", "render_shot", "regenerate",
-                                      "upscale", "dlss") else "",
+                                      "upscale", "dlss", "face") else "",
                     )
                     if action in _SHOT_RENDER_ACTIONS else None
                 )
@@ -1810,7 +1841,7 @@ class FilmAuteurStudio(io.ComfyNode):
             shot_target = action_target
         elif action == "regenerate":
             shot_target = action_target
-        elif action in ("upscale", "dlss"):
+        elif action in ("upscale", "dlss", "face"):
             shot_target = action_target
         elif action in ("asset", "regenerate_asset"):
             asset_target = action_target
@@ -1822,7 +1853,7 @@ class FilmAuteurStudio(io.ComfyNode):
         # can generate references and storyboards before its first plan.
         if fresh and action in (
             "inspect", "render", "export", "shot", "render_shot", "regenerate",
-            "upscale", "dlss",
+            "upscale", "dlss", "face",
         ):
             print("[FilmAuteurStudio] %s has no shots yet; press Re-plan (or write "
                   "the film's prompt) to plan it" % (project.get("name") or "this project"))
@@ -2104,7 +2135,7 @@ class FilmAuteurStudio(io.ComfyNode):
             finally:
                 _publish_project(node_id, project)
             return io.NodeOutput(json.dumps([]), None)
-        if node_id and action in ("upscale", "dlss"):
+        if node_id and action in ("upscale", "dlss", "face"):
             render_settings = dict(kwargs)
             render_settings["fps"] = fps
             try:
@@ -2112,6 +2143,8 @@ class FilmAuteurStudio(io.ComfyNode):
                     node_id=node_id, project=project, shot_id=shot_target,
                     settings=render_settings, kind=action,
                     model=model, vae=video_vae, clip=clip,
+                    reference_face=values.get("reference_face"),
+                    face_mask=values.get("face_mask"),
                 )
             finally:
                 project["assets"] = assets
@@ -2305,6 +2338,7 @@ _JOB_ALERT_LABELS = {
     "regenerate": "Shot re-render",
     "upscale": "Upscale",
     "dlss": "DLSS",
+    "face": "Face Detailer",
     "export": "Export",
     "join": "Export",
     "references": "References",
@@ -2345,7 +2379,7 @@ def _job_alert_target(action, target):
     if action in ("asset", "regenerate_asset"):
         _key, _separator, name = target.partition(":")
         return name.strip()
-    if action in ("shot", "render_shot", "regenerate", "upscale", "dlss",
+    if action in ("shot", "render_shot", "regenerate", "upscale", "dlss", "face",
                   "voice", "regenerate_voice"):
         return target
     return ""
@@ -7398,6 +7432,33 @@ def _storyboard_panel_cast(text, values):
     return _storyboard_panel_citations(text, values, "character_list")
 
 
+def _shot_contains_characters(text, values):
+    """True when a shot's own text names a registered character.
+
+    With no registered cast there is nothing to compare against, so every shot
+    counts as one with a character and smart mode keeps the detailer on.
+    """
+    if not _list_entries((values or {}).get("character_list")):
+        return True
+    return bool(_storyboard_panel_cast(text, values))
+
+
+def _shot_face_detailer(settings, shot_prompt, values, shot=None):
+    """Whether one shot runs the face detailer.
+
+    Enable Face Detailer alone decides the normal mode. With smart mode on, a
+    shot that names no registered character skips the pass; a film with no
+    registered cast keeps it, because every shot may still show a face.
+    """
+    settings = settings if isinstance(settings, dict) else {}
+    if not bool(settings.get("enable_face_detailer", False)):
+        return False
+    if not bool(settings.get("face_detailer_smart", False)):
+        return True
+    text = shot_prompt or str((shot or {}).get("prompt") or "")
+    return _shot_contains_characters(text, values)
+
+
 def _storyboard_panel_locations(text, values):
     """The registered locations one panel line names, with their definitions."""
     return _storyboard_panel_citations(text, values, "location_list")
@@ -11773,7 +11834,8 @@ def _apply_shot_extension(
         *, node_id, project, shot, shots, position, shot_prompt, settings, fps,
         model, upscale_model, clip, vae, audio_vae, refs, ref_videos, ref_audios,
         head, tail, seed, full_digest, project_path, base_w, base_h,
-        context_frames, controlnet_patch=None, reference_face=None, face_mask=None):
+        context_frames, controlnet_patch=None, reference_face=None, face_mask=None,
+        face_detailer=False):
     """Generate the seconds a clip's edge gained and splice them onto its media.
 
     The clip's own visible edge is pinned as the first frame of a tail pass (or
@@ -11954,7 +12016,7 @@ def _apply_shot_extension(
                 settings.get("upscaling_mode") or DLSS_UPSCALING_LABELS[0]
             ),
             enable_dlss5=bool(settings.get("enable_dlss5", True)),
-            enable_face_detailer=bool(settings.get("enable_face_detailer", False)),
+            enable_face_detailer=face_detailer,
             enable_colorfx=bool(settings.get("enable_colorfx", False)),
             reference_face=reference_face,
             face_mask=face_mask,
@@ -12286,7 +12348,8 @@ def _shot_finish_conditioning(clip, target, conditioning=None, device=None):
 
 
 def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
-                      model=None, vae=None, clip=None):
+                      model=None, vae=None, clip=None,
+                      reference_face=None, face_mask=None):
     """Run one finishing pass over a clip that is already rendered.
 
     Upscale ignores the Upscale Mode widget: with a latent upscale model and a
@@ -12318,7 +12381,9 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
         return
     if kind == "dlss" and target.get("dlss5") is True:
         return
-    if kind not in ("upscale", "dlss"):
+    if kind == "face" and target.get("face_detailed") is True:
+        return
+    if kind not in ("upscale", "dlss", "face"):
         raise ValueError("unknown finishing pass %r" % (kind,))
 
     frames = _load_video_frames({"file": target.get("segment")}, sample=False)
@@ -12354,6 +12419,40 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
                 frames, settings, use_node_settings=True,
             )
             applied = {"dlss5": True}
+        elif kind == "face":
+            # The Face tab supplies every setting; the pass does not resize
+            # the frames, so the clip keeps the size it already has.
+            if model is None or vae is None:
+                raise RuntimeError(
+                    "the face detailer needs the video model and VAE from the "
+                    "Models tab"
+                )
+            saved_conditioning = None
+            if target.get("conditioning_file") or target.get("latent_file"):
+                saved_conditioning = _load_shot_conditioning(target)
+            positive = _shot_finish_conditioning(
+                clip, target, saved_conditioning,
+                device=_conditioning_device(model, vae),
+            )
+            if not positive:
+                raise RuntimeError(
+                    "shot %s cannot run the face detailer without usable H3 "
+                    "conditioning from its saved prompt; select an H3 CLIP "
+                    "model under Models and build that prompt" % shot_id
+                )
+            frames = _upscale_images(
+                frames, positive, model, vae, settings,
+                scale_megapixels=configured_scale,
+                dlss_mode=DLSS_UPSCALING_LABELS[0],
+                enable_dlss5=False,
+                enable_face_detailer=True,
+                enable_colorfx=False,
+                reference_face=reference_face,
+                face_mask=face_mask,
+                upscale_mode="off",
+                label="shot %s face detailer" % shot_id,
+            )
+            applied = {"face_detailed": True}
         else:
             latent_model = str(
                 settings.get("latent_upscale_model") or "None"
@@ -12450,7 +12549,9 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
                 frames, positive, model, vae, upscale_settings,
                 **upscale_options
             )
-            applied = {"upscaled": True}
+            # The upscale rebuilds the frames without the face pass, so the
+            # Timeline offers the face detailer again afterwards.
+            applied = {"upscaled": True, "face_detailed": False}
         if baked_window:
             # The latent was cut on H3 step edges, so the decode also holds
             # the frames just outside the trim window. Drop them, then retime
@@ -12558,7 +12659,7 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
 #: planned-prompt pass must not run for them as well.
 _SHOT_RENDER_ACTIONS = (
     "inspect", "render", "shot", "render_shot", "regenerate", "upscale",
-    "dlss",
+    "dlss", "face",
 )
 
 #: The UI actions that edit the timeline itself. They publish the edited
@@ -12816,6 +12917,8 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 shot_prompt = selected_prompt
         else:
             image_refs, video_refs = [], []
+        # Smart mode narrows the face detailer to shots that name a character.
+        face_detailer = _shot_face_detailer(settings, shot_prompt, values, shot)
         try:
             shot_seconds = float(shot.get("duration") or 5.0)
         except (TypeError, ValueError):
@@ -13141,7 +13244,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                     controlnet_patch=controlnet_patch,
                     reference_face=values.get("reference_face"),
                     face_mask=values.get("face_mask"),
+                    face_detailer=face_detailer,
                 )
+                if face_detailer:
+                    shot["face_detailed"] = True
             except Exception as error:
                 if _interrupted() or _is_interrupt(error):
                     _stop_current_prompt()
@@ -13273,7 +13379,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 dlss_mode=str(settings.get("upscaling_mode")
                               or DLSS_UPSCALING_LABELS[0]),
                 enable_dlss5=bool(settings.get("enable_dlss5", True)),
-                enable_face_detailer=bool(settings.get("enable_face_detailer", False)),
+                enable_face_detailer=face_detailer,
                 enable_colorfx=bool(settings.get("enable_colorfx", False)),
                 reference_face=values.get("reference_face"),
                 face_mask=values.get("face_mask"),
@@ -13304,6 +13410,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 shot.pop("latent_file", None)
                 shot.pop("conditioning_file", None)
             shot["upscaled"], shot["dlss5"] = _shot_polish_applied(settings)
+            shot["face_detailed"] = bool(face_detailer)
             # This is the duration the segment was rendered for. The trims
             # describe edits on top of it.
             shot["source_duration"] = round(float(shot_seconds), 3)
@@ -19492,6 +19599,102 @@ def _delete_h3_project(path):
     return {"deleted": True, "removed": removed, "path": root}
 
 
+def _monitor_disk_path(project_path=""):
+    """The folder whose drive the strip reports: the project, or the projects root."""
+    try:
+        root = _clean_project_path(project_path) or _projects_root()
+    except (OSError, ValueError):
+        root = _clean_project_path(project_path)
+    while root and not os.path.isdir(root):
+        parent = os.path.dirname(root)
+        if parent == root:
+            return ""
+        root = parent
+    return root if root and os.path.isdir(root) else ""
+
+
+#: The strip polls every few seconds, and more than one open studio can ask at
+#: once. One sample is reused for a moment so the server does one reading.
+_SYSTEM_STATS_CACHE = {"at": 0.0, "key": None, "payload": None}
+_SYSTEM_STATS_CACHE_SECONDS = 2.0
+
+
+def _cached_system_stats(project_path=""):
+    """One stats sample, shared by every poll inside the cache window."""
+    now = time.monotonic()
+    key = os.path.normcase(os.path.abspath(_clean_project_path(project_path) or ""))
+    cache = _SYSTEM_STATS_CACHE
+    payload = cache.get("payload")
+    age = now - float(cache.get("at") or 0.0)
+    if (payload is not None and cache.get("key") == key
+            and age < _SYSTEM_STATS_CACHE_SECONDS):
+        return payload
+    payload = _system_stats_payload(project_path)
+    cache.update({"at": now, "key": key, "payload": payload})
+    return payload
+
+
+def _system_stats_payload(project_path=""):
+    """CPU, project-drive, RAM and VRAM figures for the studio's monitor strip."""
+    import shutil
+
+    stats = {
+        "cpu_percent": None,
+        "disk_free": None,
+        "disk_total": None,
+        "disk_path": "",
+        "ram_used": None,
+        "ram_total": None,
+        "vram_used": None,
+        "vram_total": None,
+    }
+    try:
+        import psutil
+    except Exception:
+        psutil = None
+    if psutil is not None:
+        try:
+            # A short blocking sample reads the same on any worker thread. The
+            # no-interval form starts at 0% on each new thread, and this route
+            # runs in the executor, so its thread can differ every poll.
+            stats["cpu_percent"] = round(float(psutil.cpu_percent(interval=0.2)), 1)
+        except Exception:
+            pass
+        try:
+            memory = psutil.virtual_memory()
+            total = int(getattr(memory, "total", 0) or 0)
+            available = int(getattr(memory, "available", 0) or 0)
+            if total:
+                stats["ram_total"] = total
+                stats["ram_used"] = max(0, total - available)
+        except Exception:
+            pass
+    disk_path = _monitor_disk_path(project_path)
+    if disk_path:
+        try:
+            usage = shutil.disk_usage(disk_path)
+        except OSError:
+            usage = None
+        if usage is not None:
+            stats["disk_path"] = disk_path
+            stats["disk_free"] = int(usage.free)
+            stats["disk_total"] = int(usage.total)
+    try:
+        import torch
+        read_memory = None
+        if torch.cuda.is_available():
+            read_memory = torch.cuda.mem_get_info
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            read_memory = torch.xpu.mem_get_info
+        if read_memory is not None:
+            free, total = read_memory()
+            stats["vram_total"] = int(total)
+            stats["vram_used"] = max(0, int(total) - int(free))
+    except Exception:
+        pass
+    return stats
+
+
 def _register_routes():
     global _ROUTES_REGISTERED
     if _ROUTES_REGISTERED:
@@ -19512,6 +19715,16 @@ def _register_routes():
             except ValueError as error:
                 return web.json_response({"error": str(error)}, status=400)
             return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/system_stats" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/system_stats")
+        async def read_system_stats(request: web.Request) -> web.Response:
+            import asyncio
+            # A network drive can wait, so the sample runs off the event loop.
+            stats = await asyncio.get_running_loop().run_in_executor(
+                None, _cached_system_stats, request.query.get("path", ""),
+            )
+            return web.json_response(stats, headers={"Cache-Control": "no-store"})
 
     if "/film_auteur_studio/create_folder" not in existing:
         @PromptServer.instance.routes.post("/film_auteur_studio/create_folder")
