@@ -147,6 +147,7 @@ const LABELS = {
   write_story_premise: "Premise",
   write_story_duration: "Target Duration (minutes)",
   controlnet_file: "ControlNet (model_patches)",
+  ntfy_topic: "ntfy topic",
 };
 // The real controls and their help copy read these names from here, so a
 // renamed action cannot leave the instructions describing a button that is gone.
@@ -725,7 +726,7 @@ assignTab("upscale", "upscale_mode latent_upscale_model pixel_upscale_model scal
 assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard");
 assignTab("dlss", "enable_dlss5 upscaling_mode nr_preset nr_style nr_intensity local_tone_strength local_structure_strength skin_structure_strength automatic_mask dlss_model_preset motion scene_change_threshold warmup_frames runtime_dir verify_neural_rendering");
 assignTab("colorfx", "enable_colorfx enable_color_correction enable_lut_processing enable_enhancements enable_blur_effects enable_stylistic_effects tone_lock chroma_lock hdr_intensity shadow_intensity highlight_intensity gamma brightness contrast saturation enhance_color lut_name lut_strength lut_log_process sharpness edge_enhance_strength detail_enhance_strength blur_radius gaussian_blur_radius radial_blur_strength radial_blur_center_x radial_blur_center_y radial_blur_focus_spread radial_blur_steps chromatic_aberration_r_x chromatic_aberration_r_y chromatic_aberration_b_x chromatic_aberration_b_y chromatic_blur_amount simple_film_grain_intensity simple_film_grain_monochrome scanline_intensity vignette_intensity vignette_center_x vignette_center_y soft_light_opacity soft_light_blur_radius");
-assignTab("output", "segment_crf");
+assignTab("output", "segment_crf ntfy_topic");
 
 // The Models tab belongs to the machine, not to one film: its choices are kept
 // in one global settings file, so opening another project never swaps the
@@ -959,9 +960,10 @@ const TAB_HELP = {
   },
   output: {
     title: "Output",
-    summary: "Set the compression quality of the exported film.",
+    summary: "Set the compression quality of the exported film and optional phone alerts.",
     points: [
       "Segment CRF controls how much compression the export applies; a lower value keeps more detail.",
+      "ntfy topic sends a phone alert when a render finishes. Leave it blank to turn alerts off. Use a long random topic; it works like a password.",
     ],
   },
   advanced: {
