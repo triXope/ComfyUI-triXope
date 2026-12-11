@@ -148,6 +148,11 @@ const LABELS = {
   write_story_duration: "Target Duration (minutes)",
   controlnet_file: "ControlNet (model_patches)",
   ntfy_topic: "ntfy topic",
+  face_detailer_smart: "Smart mode (character shots only)",
+  monitor_cpu: "Monitor CPU",
+  monitor_disk: "Monitor Disk",
+  monitor_ram: "Monitor RAM",
+  monitor_vram: "Monitor VRAM",
 };
 // The real controls and their help copy read these names from here, so a
 // renamed action cannot leave the instructions describing a button that is gone.
@@ -723,7 +728,7 @@ assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha fps")
 assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity sliding_windows window_frames_mode window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
 assignTab("controlnet", "enable_controlnet pose_translation_scale track_targets track_points_per_actor include_background_lock_tracks include_frame0_composition_guides include_canny_edges mask_target mask_grow_px depth_near depth_far canny_low_threshold canny_high_threshold strength start_percent end_percent");
 assignTab("upscale", "upscale_mode latent_upscale_model pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
-assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard");
+assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard face_detailer_smart");
 assignTab("dlss", "enable_dlss5 upscaling_mode nr_preset nr_style nr_intensity local_tone_strength local_structure_strength skin_structure_strength automatic_mask dlss_model_preset motion scene_change_threshold warmup_frames runtime_dir verify_neural_rendering");
 assignTab("colorfx", "enable_colorfx enable_color_correction enable_lut_processing enable_enhancements enable_blur_effects enable_stylistic_effects tone_lock chroma_lock hdr_intensity shadow_intensity highlight_intensity gamma brightness contrast saturation enhance_color lut_name lut_strength lut_log_process sharpness edge_enhance_strength detail_enhance_strength blur_radius gaussian_blur_radius radial_blur_strength radial_blur_center_x radial_blur_center_y radial_blur_focus_spread radial_blur_steps chromatic_aberration_r_x chromatic_aberration_r_y chromatic_aberration_b_x chromatic_aberration_b_y chromatic_blur_amount simple_film_grain_intensity simple_film_grain_monochrome scanline_intensity vignette_intensity vignette_center_x vignette_center_y soft_light_opacity soft_light_blur_radius");
 assignTab("output", "segment_crf ntfy_topic");
@@ -749,6 +754,8 @@ const SECTION_START = {
   sharpness: "Enhancements",
   blur_radius: "Blur Effects",
   chromatic_aberration_r_x: "Stylistic Effects",
+  monitor_cpu: "System monitors",
+  face_detailer_smart: "Smart mode",
 };
 
 const TAB_HELP = {
@@ -841,7 +848,7 @@ const TAB_HELP = {
       "The panel edits an audio clip's gain; the monitor plays above 100% too.",
       "It edits an adjustment layer's strength, grade and effects.",
       "Delete asks first, then removes the selected clip from the Timeline and Shot List. This cannot be undone.",
-      "The Finishing section on a rendered clip offers Upscale and DLSS5; each disappears once applied, and an older clip with no pass record says (unknown).",
+      "The Finishing section on a rendered clip offers Upscale, DLSS5 and Face Detailer; each disappears once applied, and an older clip with no pass record says (unknown).",
       "Queue all renders every dirty shot and reuses finished shots.",
       "Cancel stops the queue and keeps the finished shots.",
       "Re-plan asks first, then restores every clip's planned order and length, closes every gap and returns deleted clips as placeholders.",
@@ -936,6 +943,7 @@ const TAB_HELP = {
       "Face size, padding, denoise and reference controls apply only to detected faces.",
       "Manual Face Boxes take priority over the detectors, Sam3 Prompt tells the SAM3 detector what to find, and the reference controls keep a supplied face.",
       "Identity Guard stops a multi-shot render that uses references when a character list is present but no character reference was generated, and warns when references exist without a reference face while the detailer is off.",
+      "Smart mode runs the detailer only on shots whose prompt names a registered character; it works only when Enable Face Detailer is on. A film with no registered characters keeps the detailer on every shot, because any frame may still show a face.",
     ],
   },
   dlss: {
@@ -973,6 +981,7 @@ const TAB_HELP = {
       "Shot Guard refuses to sample a shot whose H3 frame count exceeds Max Shot Frames or the current free-VRAM budget for the output size.",
       "Blocking LLM is the Blocking tab's optional parse: when it is on, Generate Camera Setups and a Queue all that builds a missing setup stage each shot with the Models tab's text model, and any error falls back to the offline builder. Off uses the offline builder alone.",
       "Flush Models, Flush Cache and Flush Vram unload models, free ComfyUI's cached memory and empty the CUDA allocator cache after each finished shot.",
+      "The System monitors checkboxes show or hide the CPU, Disk, RAM and VRAM readings in the view bar. All four are on by default.",
     ],
   },
 };
@@ -1256,6 +1265,10 @@ const CSS = `
 .h3t-tab-wrap[data-active="1"]{background:#232c38;border-color:#3a4759;color:#e8eef8}
 .h3t-view-wrap[data-active="1"]{background:#1f2937;border-color:#4b6488;color:#e8eef8}
 .h3t-views{display:flex;flex-wrap:wrap;align-items:center;gap:4px;row-gap:4px;flex:0 0 auto;min-width:0;border-bottom:1px solid #262d38;padding-bottom:6px}
+.h3t-monitors{margin-left:auto;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px;padding-left:8px;color:#8b96a7;font:10.5px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
+.h3t-monitor-item{flex:0 0 auto}
+.h3t-monitor-item[data-level="warm"]{color:#f0c96a}
+.h3t-monitor-item[data-level="hot"]{color:#f09a9a;font-weight:600}
 .h3t-view{flex:0 0 auto;white-space:nowrap;background:transparent;border:0;border-radius:0;color:inherit;padding:0;font:600 12px/1 inherit;cursor:pointer}
 .h3t-generate-view{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;min-height:0}
 .h3t-root[data-view="write"] .h3t-generate-view,
@@ -1452,6 +1465,8 @@ const CSS = `
 .h3t-shot-upscale:hover:not(:disabled){border-color:#4f9a6e;color:#e1fff0}
 .h3t-shot-dlss{border-color:#3d4f78;background:#1c2434;color:#c3d4f4}
 .h3t-shot-dlss:hover:not(:disabled){border-color:#6f8fd8;color:#e8f0ff}
+.h3t-shot-face{border-color:#5a4a2a;background:#2a2418;color:#f0d9a8}
+.h3t-shot-face:hover:not(:disabled){border-color:#8a6a35;color:#fff2d6}
 .h3t-shot-apply{flex:1 1 auto;height:24px;border-radius:4px;border:1px solid #6b5a2f;background:#2d2a1f;color:#e8dcbc;cursor:pointer;font:600 9.5px/1 system-ui,sans-serif;padding:0 4px;white-space:nowrap}
 .h3t-shot-apply:hover:not(:disabled){border-color:#c9a24a;color:#fff2d0}
 .h3t-shot-apply:disabled{opacity:.45;cursor:default}
@@ -3402,6 +3417,165 @@ function normalizeSettingsReturn(value) {
   return VIEW_IDS.has(value) && value !== "settings" ? value : "write";
 }
 
+// Live CPU, project-drive, RAM and VRAM readings. They share the view bar's
+// row, at the far right of the node. The server sends bytes and a percent;
+// this only formats them, and a missing reading shows a dash, never a guess.
+const SYSTEM_MONITOR_REFRESH_MS = 5000;
+
+function monitorPercent(used, total) {
+  const value = Number(used);
+  const whole = Number(total);
+  if (!Number.isFinite(value) || !Number.isFinite(whole) || whole <= 0) return "—";
+  return `${Math.round((value / whole) * 100)}%`;
+}
+
+function systemMonitorText(stats) {
+  // The route sends numbers or null. Number(null) is 0, so the raw values are
+  // tested: a missing reading must show a dash, never a false 0%.
+  const cpu = stats?.cpu_percent;
+  const diskFree = stats?.disk_free;
+  const diskTotal = stats?.disk_total;
+  const ramUsed = stats?.ram_used;
+  const ramTotal = stats?.ram_total;
+  const vramUsed = stats?.vram_used;
+  const vramTotal = stats?.vram_total;
+  const diskKnown = Number.isFinite(diskFree) && Number.isFinite(diskTotal) && diskTotal > 0;
+  return {
+    cpu: Number.isFinite(cpu) ? `CPU ${Math.round(cpu)}%` : "CPU —",
+    disk: diskKnown ? `Disk ${monitorPercent(diskTotal - diskFree, diskTotal)}` : "Disk —",
+    ram: Number.isFinite(ramUsed) && Number.isFinite(ramTotal) && ramTotal > 0
+      ? `RAM ${monitorPercent(ramUsed, ramTotal)}`
+      : "RAM —",
+    vram: Number.isFinite(vramUsed) && Number.isFinite(vramTotal) && vramTotal > 0
+      ? `VRAM ${monitorPercent(vramUsed, vramTotal)}`
+      : "VRAM —",
+  };
+}
+
+// A reading past 80% turns amber and one past 90% turns red, so heavy use is
+// visible without reading the number.
+function monitorLevel(percent) {
+  const value = Number(percent);
+  if (!Number.isFinite(value)) return "";
+  if (value > 90) return "hot";
+  if (value > 80) return "warm";
+  return "";
+}
+
+// The same figures the text shows, kept as numbers for the colour threshold.
+function systemMonitorLevels(stats) {
+  const cpu = stats?.cpu_percent;
+  const diskFree = stats?.disk_free;
+  const diskTotal = stats?.disk_total;
+  const ramUsed = stats?.ram_used;
+  const ramTotal = stats?.ram_total;
+  const vramUsed = stats?.vram_used;
+  const vramTotal = stats?.vram_total;
+  const percent = (used, total) => (Number.isFinite(used) && Number.isFinite(total) && total > 0
+    ? (used / total) * 100
+    : null);
+  return {
+    cpu: Number.isFinite(cpu) ? cpu : null,
+    disk: Number.isFinite(diskFree) && Number.isFinite(diskTotal) && diskTotal > 0
+      ? ((diskTotal - diskFree) / diskTotal) * 100
+      : null,
+    ram: percent(ramUsed, ramTotal),
+    vram: percent(vramUsed, vramTotal),
+  };
+}
+
+// Each monitor's checkbox lives in the Advanced tab, on by default. A workflow
+// saved before the checkboxes has no value, and then the monitor still shows.
+const SYSTEM_MONITOR_ITEMS = [
+  ["monitor_cpu", "monitorCpu"],
+  ["monitor_disk", "monitorDisk"],
+  ["monitor_ram", "monitorRam"],
+  ["monitor_vram", "monitorVram"],
+];
+
+function syncSystemMonitors(node) {
+  const state = node?._h3t;
+  if (!state?.monitorCpu) return;
+  for (const [name, key] of SYSTEM_MONITOR_ITEMS) {
+    const item = state[key];
+    if (!item) continue;
+    item.hidden = widget(node, name)?.value === false;
+  }
+}
+
+// A collapsed node, or a tab in the background, shows nothing: neither one
+// polls the server. Opening the studio or returning to the tab starts again.
+function systemMonitorsVisible(node) {
+  const state = node?._h3t;
+  if (!state?.monitorCpu || state.collapsed) return false;
+  return typeof document === "undefined" || document.hidden !== true;
+}
+
+async function refreshSystemMonitors(node) {
+  const state = node?._h3t;
+  if (!state?.monitorCpu || !systemMonitorsVisible(node)) return;
+  try {
+    const response = await api.fetchApi(
+      `/film_auteur_studio/system_stats?path=${encodeURIComponent(projectPath(node))}`,
+      { cache: "no-store" },
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const stats = await response.json();
+    if (node._h3t !== state || !state.monitorCpu) return;
+    const text = systemMonitorText(stats);
+    state.monitorCpu.textContent = text.cpu;
+    state.monitorDisk.textContent = text.disk;
+    state.monitorRam.textContent = text.ram;
+    state.monitorVram.textContent = text.vram;
+    state.monitorDisk.title = stats?.disk_path
+      ? `Disk space used on ${stats.disk_path}`
+      : "Disk space used on the project drive";
+    const levels = systemMonitorLevels(stats);
+    for (const [name, key] of SYSTEM_MONITOR_ITEMS) {
+      const item = state[key];
+      if (!item) continue;
+      const level = monitorLevel(levels[name.replace("monitor_", "")]);
+      if (item.dataset.level !== level) item.dataset.level = level;
+    }
+  } catch (error) {
+    // A stopped server keeps the last reading; the dashes only stand for a
+    // value the server could not measure.
+  }
+}
+
+function stopSystemMonitors(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  // The token invalidates a poll already waiting on the server, so a stop
+  // cannot be undone by that poll scheduling the next one.
+  state.monitorToken = (state.monitorToken || 0) + 1;
+  clearTimeout(state.monitorTimer);
+  state.monitorTimer = null;
+}
+
+function startSystemMonitors(node) {
+  const state = node?._h3t;
+  if (!state?.monitorCpu || state.monitorStopped) return;
+  if (state.monitorTimer || !systemMonitorsVisible(node)) return;
+  const token = (state.monitorToken || 0) + 1;
+  state.monitorToken = token;
+  const running = () => state.monitorToken === token
+    && !state.monitorStopped && systemMonitorsVisible(node);
+  const tick = async () => {
+    state.monitorTimer = null;
+    if (!running()) return;
+    await refreshSystemMonitors(node);
+    if (!running()) return;
+    state.monitorTimer = setTimeout(tick, SYSTEM_MONITOR_REFRESH_MS);
+    // The Node test harness must not wait for the next poll.
+    state.monitorTimer?.unref?.();
+  };
+  // The first reading waits one beat, so building a node in a test stays
+  // silent; until then the strip shows the dashes it starts with.
+  state.monitorTimer = setTimeout(tick, 1000);
+  state.monitorTimer?.unref?.();
+}
+
 function settingsReturnView(node) {
   return normalizeSettingsReturn(node?._h3t?.settingsReturn);
 }
@@ -4432,7 +4606,10 @@ function buildControl(node, widgetItem) {
     widgetItem.value = value;
     widgetItem.callback?.(value, app.canvas, node);
     node.setDirtyCanvas?.(true, true);
-    if (node._h3t) scheduleDraw(node);
+    if (node._h3t) {
+      scheduleDraw(node);
+      syncSystemMonitors(node);
+    }
     if (widgetItem.name === "transition_mode") updateHeader(node);
     if (widgetItem.name === "seed" && node._h3t?.paneShots) renderShotsPane(node);
   };
@@ -4864,7 +5041,7 @@ async function queueNodeAction(node, action, target = "") {
   if ((action === "voice" || action === "shot" || action === "asset"
       || action === "asset_edit" || action === "asset_revert"
       || action === "regenerate"
-      || action === "upscale" || action === "dlss"
+      || action === "upscale" || action === "dlss" || action === "face"
       || action === "split" || action === "find_cuts")
       && !target) return;
   // Both card controls send one JSON object: the instruction is free text, so
@@ -4882,7 +5059,7 @@ async function queueNodeAction(node, action, target = "") {
   }
   // A project that was just created has no timeline to render until its own
   // script plans it, and queueing would plan the previous film's placeholders.
-  if (["render", "export", "shot", "regenerate", "upscale", "dlss",
+  if (["render", "export", "shot", "regenerate", "upscale", "dlss", "face",
        "split", "find_cuts"].includes(action)
       && state.project?.fresh && !(state.project?.shots || []).length) {
     if (state.renderStatus) {
@@ -4911,7 +5088,7 @@ async function queueNodeAction(node, action, target = "") {
     state.pendingSplitUndo = null;
   }
   const renderAll = action === "render";
-  const singleShot = ["shot", "regenerate", "upscale", "dlss",
+  const singleShot = ["shot", "regenerate", "upscale", "dlss", "face",
     "split", "find_cuts"].includes(action);
   const singleAsset = ["asset", "asset_edit", "asset_revert"].includes(action);
   // A reset wipes one asset set; the tab names the set.
@@ -4927,7 +5104,7 @@ async function queueNodeAction(node, action, target = "") {
       || (action === "voice" || singleAsset
         ? state.generateStatus?.[state.tab === "storyboards" ? "storyboards" : "references"]
         : usesRenderStatus ? state.renderStatus : null);
-  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-shot-upscale, .h3t-shot-dlss, .h3t-shot-delete, .h3t-cut-playhead, .h3t-find-cuts, .h3t-ref-regen, .h3t-ref-upload, .h3t-ref-edit, .h3t-ref-revert")]
+  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-shot-upscale, .h3t-shot-dlss, .h3t-shot-face, .h3t-shot-delete, .h3t-cut-playhead, .h3t-find-cuts, .h3t-ref-regen, .h3t-ref-upload, .h3t-ref-edit, .h3t-ref-revert")]
     .map((button) => ({ button, disabled: button.disabled }));
   for (const entry of buttons) entry.button.disabled = true;
   const label = resetting ? resetScope
@@ -6322,7 +6499,11 @@ function shotFinishPassState(shot) {
     if (value === false) return FINISH_PENDING;
     return FINISH_UNKNOWN;
   };
-  return { upscale: state(shot?.upscaled), dlss: state(shot?.dlss5) };
+  return {
+    upscale: state(shot?.upscaled),
+    dlss: state(shot?.dlss5),
+    face: state(shot?.face_detailed),
+  };
 }
 
 function renderInspector(node) {
@@ -6449,7 +6630,8 @@ function renderInspector(node) {
     // presented as definitely unfinished.
     const finishState = shotFinishPassState(shot);
     if (shot.segment && (finishState.upscale !== FINISH_APPLIED
-        || finishState.dlss !== FINISH_APPLIED)) {
+        || finishState.dlss !== FINISH_APPLIED
+        || finishState.face !== FINISH_APPLIED)) {
       const finish = el("div", "h3t-inspector-section");
       finish.appendChild(el("b", "", "Finishing"));
       const finishActions = el("div", "h3t-inspector-actions");
@@ -6503,9 +6685,31 @@ function renderInspector(node) {
         });
         finishActions.appendChild(dlss);
       }
+      if (finishState.face !== FINISH_APPLIED) {
+        const unknown = finishState.face === FINISH_UNKNOWN;
+        const face = el(
+          "button", "h3t-shot-face",
+          unknown ? "Face Detailer (unknown)" : "Face Detailer",
+        );
+        face.type = "button";
+        face.dataset.finishState = finishState.face;
+        face.title = unknown
+          ? `This legacy clip predates finishing-pass tracking, so it is unknown whether ${shot.label} already had the face detailer. The pass reprocesses the saved clip with the Face Detailer tab's settings and marks the pass applied.`
+          : `Apply the face detailer to ${shot.label} with the Face Detailer tab's settings, without resizing or regenerating it`;
+        face.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void queueNodeAction(node, "face", shot.id);
+        });
+        finishActions.appendChild(face);
+      }
       finish.appendChild(finishActions);
       const unknownHistory = finishState.upscale === FINISH_UNKNOWN
         || finishState.dlss === FINISH_UNKNOWN;
+      finish.appendChild(el(
+        "div", "h3t-inspector-hint",
+        "Face Detailer runs the Face Detailer tab's settings on the saved clip; it does not resize or regenerate it.",
+      ));
       finish.appendChild(el(
         "div", "h3t-inspector-hint",
         unknownHistory
@@ -7006,6 +7210,7 @@ function syncControls(node) {
       // A widget removed by a later schema change is not worth breaking the UI over.
     }
   }
+  syncSystemMonitors(node);
 }
 
 // ---------------------------------------------------------------------------
@@ -11612,6 +11817,10 @@ function setStudioCollapsed(node, collapsed) {
   state.collapsed = next;
   state.root.dataset.collapsed = next ? "1" : "0";
   if (state.launchButton) state.launchButton.hidden = !next;
+  // The monitors only poll while the studio is open; the launch card and the
+  // canvas node behind it need no readings.
+  if (next) stopSystemMonitors(node);
+  else startSystemMonitors(node);
   if (!next) return;
   if (typeof node.setSize === "function") node.setSize(studioLaunchSize(node));
   // The card is a fixed launch target, not a resizable editor body.
@@ -11709,6 +11918,7 @@ function queueActionLabel(action) {
     case "regenerate": return "Shot regenerate";
     case "upscale": return "Upscale";
     case "dlss": return "DLSS";
+    case "face": return "Face Detailer";
     case "split": return "Cut shot";
     case "find_cuts": return "Find cuts";
     default: return word.replace(/_/g, " ");
@@ -13326,6 +13536,14 @@ function buildUI(node) {
     controls: [],
     tabButtons: [],
     viewButtons: [],
+    monitorCpu: null,
+    monitorDisk: null,
+    monitorRam: null,
+    monitorVram: null,
+    monitorTimer: null,
+    monitorToken: 0,
+    monitorStopped: false,
+    visibilityHandler: null,
     view: "write",
     settingsReturn: "write",
     settingsButton: null,
@@ -13907,6 +14125,33 @@ function buildUI(node) {
     };
     pillWrap(node, button, "view", selectView);
   }
+
+  // The system monitors share the view bar's row and sit at its far right, so
+  // CPU, the project drive, RAM and VRAM read under the head actions.
+  state.monitorCpu = el("span", "h3t-monitor-item", "CPU —");
+  state.monitorCpu.title = "CPU load across every core";
+  state.monitorDisk = el("span", "h3t-monitor-item", "Disk —");
+  state.monitorDisk.title = "Disk space used on the project drive";
+  state.monitorRam = el("span", "h3t-monitor-item", "RAM —");
+  state.monitorRam.title = "System memory in use";
+  state.monitorVram = el("span", "h3t-monitor-item", "VRAM —");
+  state.monitorVram.title = "GPU memory in use";
+  const monitors = el("div", "h3t-monitors");
+  monitors.setAttribute?.("role", "group");
+  monitors.setAttribute?.("aria-label", "System monitors");
+  for (const item of [
+    state.monitorCpu, state.monitorDisk, state.monitorRam, state.monitorVram,
+  ]) {
+    monitors.appendChild(item);
+  }
+  viewsHost.appendChild(monitors);
+  syncSystemMonitors(node);
+  startSystemMonitors(node);
+  state.visibilityHandler = () => {
+    if (systemMonitorsVisible(node)) startSystemMonitors(node);
+    else stopSystemMonitors(node);
+  };
+  document.addEventListener("visibilitychange", state.visibilityHandler);
   state.settingsButton?.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -14231,6 +14476,12 @@ function buildUI(node) {
     clearTimeout(state.planTimer);
     clearTimeout(state.writeTimer);
     clearTimeout(state.saveFileTimer);
+    state.monitorStopped = true;
+    stopSystemMonitors(node);
+    if (state.visibilityHandler) {
+      document.removeEventListener("visibilitychange", state.visibilityHandler);
+      state.visibilityHandler = null;
+    }
     state.observer?.disconnect?.();
     if (state.keyHandler) window.removeEventListener("keydown", state.keyHandler);
     if (state.lightboxKey) document.removeEventListener("keydown", state.lightboxKey, true);
@@ -14560,6 +14811,9 @@ export {
   requestPlannedPrompts,
   renderBlockingDetail,
   requestReplan,
+  systemMonitorText,
+  systemMonitorLevels,
+  monitorLevel,
   requestResetGenerated,
   regenerateBlocking,
   upgradeBlockingScenes,
