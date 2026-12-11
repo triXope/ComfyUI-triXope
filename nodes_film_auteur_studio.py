@@ -98,6 +98,15 @@ from .film_auteur_studio_plan import (
 #: ``project_json``; this is the project the per-shot renderer reads and updates.
 _PROJECTS: dict[str, dict] = {}
 
+#: The live project of the job that holds ``_JOB_LOCK``. It still has the shot
+#: status the job just wrote when a publish is skipped or fails.
+_ACTIVE_PROJECTS: dict[str, dict] = {}
+
+#: Whether the job that holds ``_JOB_LOCK`` actually reached its render pass.
+#: A run with no connected model returns before this flag is set, so it stays
+#: silent instead of announcing a render that never happened.
+_ACTIVE_RENDERS: dict[str, bool] = {}
+
 #: Absolute project folders the editor is allowed to read previews from. The
 #: browser registers the selected folder on load and whenever it changes.
 _PROJECT_ROOTS: set[str] = set()
@@ -163,7 +172,7 @@ REFERENCE_TOKEN_MAX_REFS = 4
 # because H3 downscales that set to the guard before it is encoded.
 REFERENCE_CANVAS_SHORT_EDGE = 2048
 
-#: Render alerts use one ntfy topic. The topic name is the only address, so it
+#: Job alerts use one ntfy topic. The topic name is the only address, so it
 #: acts as the secret: a long random value is safer than a guessable word.
 NTFY_SERVER = "https://ntfy.sh"
 NTFY_TIMEOUT_SECONDS = 2.0
@@ -1291,11 +1300,11 @@ class FilmAuteurStudio(io.ComfyNode):
                 ),
                 # Appended last so every earlier widget keeps its saved
                 # positional value. The Output tab draws it below Segment CRF.
-                # A blank topic turns render alerts off.
+                # A blank topic turns job alerts off.
                 io.String.Input(
                     "ntfy_topic", default="", socketless=True,
                     tooltip=(
-                        "Optional ntfy topic for a phone alert when a render "
+                        "Optional ntfy topic for a phone alert when a job "
                         "finishes. Leave it blank to turn alerts off. Use a long "
                         "random topic: anyone who knows it can read the alerts."
                     ),
@@ -1335,20 +1344,73 @@ class FilmAuteurStudio(io.ComfyNode):
         starts during a generation waits too. Only one job uses the models at a
         time, which is what keeps the server alive.
         """
+        node_id = str(getattr(getattr(cls, "hidden", None), "unique_id", "") or "")
+        action, action_target = _ui_action(ui_action)
+        label = _job_alert_label(action)
         with _JOB_LOCK:
-            return cls._execute_job(
-                script_override=script_override,
-                audio_override=audio_override,
-                ref_image_batch_override=ref_image_batch_override,
-                ref_video_batch_override=ref_video_batch_override,
-                keyframe_batch_override=keyframe_batch_override,
-                fps=fps,
-                project_json=project_json,
-                ui_action=ui_action,
-                audio_drive=audio_drive,
-                length_seconds=length_seconds,
-                **kwargs,
-            )
+            # A failure before this run plans its film must not name the
+            # previous run's project.
+            _ACTIVE_PROJECTS.pop(node_id, None)
+            _ACTIVE_RENDERS.pop(node_id, None)
+            try:
+                result = cls._execute_job(
+                    script_override=script_override,
+                    audio_override=audio_override,
+                    ref_image_batch_override=ref_image_batch_override,
+                    ref_video_batch_override=ref_video_batch_override,
+                    keyframe_batch_override=keyframe_batch_override,
+                    fps=fps,
+                    project_json=project_json,
+                    ui_action=ui_action,
+                    audio_drive=audio_drive,
+                    length_seconds=length_seconds,
+                    **kwargs,
+                )
+            except Exception as error:
+                # Every real failure reaches the phone, whichever early-return
+                # branch it came from. A user stop stays silent.
+                if label and not _interrupted() and not _is_interrupt(error):
+                    _queue_ntfy_alert(
+                        _job_alert_project(node_id, project_json),
+                        kwargs,
+                        _job_alert_target(action, action_target),
+                        str(error),
+                        action=action,
+                    )
+                raise
+            if label and not _interrupted():
+                project = _job_alert_project(node_id, project_json)
+                if (action in ("inspect", "render", "export", "join", "shot",
+                               "render_shot", "regenerate", "upscale", "dlss")
+                        and not (project.get("shots") or [])):
+                    return result
+                if action in ("inspect", "render") and not _ACTIVE_RENDERS.get(node_id):
+                    # No model was connected, so the branch skipped the pass.
+                    return result
+                failure = (
+                    _render_failure(
+                        project,
+                        action_target
+                        if action in ("shot", "render_shot", "regenerate",
+                                      "upscale", "dlss") else "",
+                    )
+                    if action in _SHOT_RENDER_ACTIONS else None
+                )
+                if not failure and action in ("voice", "regenerate_voice"):
+                    voice_error = _voice_alert_error(project, action_target)
+                    if voice_error:
+                        failure = (action_target, voice_error)
+                if failure:
+                    _queue_ntfy_alert(
+                        project, kwargs, failure[0], failure[1], action=action,
+                    )
+                else:
+                    _queue_ntfy_alert(
+                        project, kwargs,
+                        _job_alert_target(action, action_target),
+                        action=action,
+                    )
+            return result
 
     @classmethod
     @_unwrapped_inputs
@@ -1570,6 +1632,9 @@ class FilmAuteurStudio(io.ComfyNode):
         project = merge_project(
             plan_state, shots, int(fps), state.get("name") or "",
         )
+        # The alert reads this object after the branch returns, so a per-shot
+        # error is reported even when the last publish is skipped.
+        _ACTIVE_PROJECTS[str(node_id)] = project
         # The writer's label map for this film, kept for the blocking build
         # below once the project's asset lists are assembled.
         stored_labels = (
@@ -2085,8 +2150,6 @@ class FilmAuteurStudio(io.ComfyNode):
                     prompt_links=True,
                 )
             print("[FilmAuteurStudio] single-shot render finished: %s" % shot_target)
-            if not _interrupted():
-                _queue_ntfy_alert(project, render_settings, shot_target)
             return io.NodeOutput(
                 json.dumps([]), _project_audio(project.get("shots") or [], fps),
             )
@@ -2149,14 +2212,13 @@ class FilmAuteurStudio(io.ComfyNode):
             render_settings["fps"] = fps
             render_settings["audio_drive"] = bool(audio_drive)
             render_settings["drive_audio"] = drive_audio
+            _ACTIVE_RENDERS[node_id] = True
             segments = _render_shots(
                 node_id=node_id, project=project, values=values, assets=assets,
                 model=model, upscale_model=upscale_model,
                 clip=clip, vae=video_vae, audio_vae=audio_vae, settings=render_settings,
                 controlnet_patch=controlnet_patch,
             )
-            if not _interrupted():
-                _queue_ntfy_alert(project, render_settings)
         else:
             print("[FilmAuteurStudio] shot render skipped: connect model, clip, video_vae and audio_vae")
         return io.NodeOutput(
@@ -2178,23 +2240,163 @@ def _ntfy_endpoint(topic):
     return "%s/%s" % (NTFY_SERVER, text)
 
 
-def _render_alert_message(project, shot_id=""):
-    """The short body a finished render sends to the phone."""
+def _project_alert_name(project):
+    """The film name a phone alert shows."""
     project = project if isinstance(project, dict) else {}
     name = str(project.get("name") or "").strip()
     if not name:
         path = str(project.get("project_path") or "").strip()
         name = os.path.basename(path.rstrip("/\\")) if path else ""
-    name = name or "Untitled film"
+    return name or "Untitled film"
+
+
+def _render_alert_message(project, shot_id=""):
+    """The short body a finished render sends to the phone."""
+    name = _project_alert_name(project)
     target = str(shot_id or "").strip()
     if target:
         return "%s: %s ready." % (name, target)
-    shots = project.get("shots")
+    shots = project.get("shots") if isinstance(project, dict) else None
     count = len(shots) if isinstance(shots, list) else 0
     return "%s: %d shot%s ready." % (name, count, "" if count == 1 else "s")
 
 
-def _send_ntfy_alert(topic, message):
+def _render_failure(project, shot_id=""):
+    """The first failed shot and its error, or None when the run has no failure."""
+    shots = project.get("shots") if isinstance(project, dict) else None
+    failures = []
+    for shot in shots if isinstance(shots, list) else []:
+        if not isinstance(shot, dict) or shot.get("status") != "error":
+            continue
+        if shot_id and str(shot.get("id") or "") != str(shot_id):
+            continue
+        failures.append((
+            str(shot.get("id") or "?"),
+            str(shot.get("error") or "unknown error"),
+        ))
+    if not failures:
+        return None
+    first_id, first_error = failures[0]
+    if len(failures) > 1:
+        first_error = "%s (%d shots failed)" % (first_error, len(failures))
+    return first_id, first_error
+
+
+def _render_failure_message(project, error, shot_id=""):
+    """The short body a failed render sends to the phone."""
+    name = _project_alert_name(project)
+    detail = " ".join(str(error or "unknown error").split())
+    if len(detail) > 300:
+        detail = detail[:297] + "..."
+    target = str(shot_id or "").strip()
+    if target:
+        label = target if target.lower().startswith("shot") else "shot %s" % target
+        return "%s: %s failed. %s" % (name, label, detail)
+    return "%s: render failed. %s" % (name, detail)
+
+
+#: The short name each finished studio job shows in a phone alert. An action
+#: missing here is deliberately silent (reset, preview and timeline edits).
+_JOB_ALERT_LABELS = {
+    "inspect": "Render",
+    "render": "Render",
+    "shot": "Shot render",
+    "render_shot": "Shot render",
+    "regenerate": "Shot re-render",
+    "upscale": "Upscale",
+    "dlss": "DLSS",
+    "export": "Export",
+    "join": "Export",
+    "references": "References",
+    "generate_references": "References",
+    "storyboards": "Storyboards",
+    "generate_storyboards": "Storyboards",
+    "asset": "Asset render",
+    "regenerate_asset": "Asset render",
+    "asset_edit": "Asset edit",
+    "edit_asset": "Asset edit",
+    "asset_revert": "Asset revert",
+    "revert_asset": "Asset revert",
+    "voice": "Voice",
+    "regenerate_voice": "Voice",
+    "write": "Screenplay",
+    "write_script": "Screenplay",
+    "blocking": "Blocking",
+}
+
+
+def _job_alert_label(action):
+    """The short job name a phone alert shows, or "" when the job is silent."""
+    return _JOB_ALERT_LABELS.get(str(action or "").strip().lower(), "")
+
+
+def _job_alert_target(action, target):
+    """The asset or shot name to add to an alert, when the action carries one."""
+    action = str(action or "").strip().lower()
+    target = str(target or "").strip()
+    if action in ("asset_edit", "edit_asset", "asset_revert", "revert_asset"):
+        try:
+            payload = json.loads(target)
+        except (TypeError, ValueError):
+            return ""
+        if isinstance(payload, dict):
+            return str(payload.get("name") or "").strip()
+        return ""
+    if action in ("asset", "regenerate_asset"):
+        _key, _separator, name = target.partition(":")
+        return name.strip()
+    if action in ("shot", "render_shot", "regenerate", "upscale", "dlss",
+                  "voice", "regenerate_voice"):
+        return target
+    return ""
+
+
+def _job_alert_project(node_id, project_json):
+    """The project to name in an alert, after a run or when it fails."""
+    for source in (_ACTIVE_PROJECTS, _PROJECTS):
+        project = source.get(str(node_id or ""))
+        if isinstance(project, dict):
+            return project
+    try:
+        project = decode_project(project_json)
+    except Exception:
+        project = {}
+    return project if isinstance(project, dict) else {}
+
+
+def _voice_alert_error(project, target):
+    """A voice job can record its failure on the asset instead of raising."""
+    assets = project.get("assets") if isinstance(project, dict) else None
+    characters = assets.get("character_list") if isinstance(assets, dict) else None
+    for asset in characters if isinstance(characters, list) else []:
+        if not isinstance(asset, dict):
+            continue
+        if str(asset.get("name") or "") != str(target or ""):
+            continue
+        return str(asset.get("voice_error") or "").strip()
+    return ""
+
+
+def _job_success_message(project, label, target=""):
+    name = _project_alert_name(project)
+    target = str(target or "").strip()
+    if target:
+        return "%s: %s finished for %s." % (name, label, target)
+    return "%s: %s finished." % (name, label)
+
+
+def _job_failure_message(project, label, error, target=""):
+    name = _project_alert_name(project)
+    detail = " ".join(str(error or "unknown error").split())
+    if len(detail) > 300:
+        detail = detail[:297] + "..."
+    target = str(target or "").strip()
+    if target:
+        return "%s: %s failed for %s. %s" % (name, label, target, detail)
+    return "%s: %s failed. %s" % (name, label, detail)
+
+
+def _send_ntfy_alert(topic, message, title="Render finished"):
     """Post one alert with a short timeout. A failure never reaches the render."""
     endpoint = _ntfy_endpoint(topic)
     if not endpoint:
@@ -2204,7 +2406,7 @@ def _send_ntfy_alert(topic, message):
             endpoint,
             data=str(message or "").encode("utf-8"),
             headers={
-                "Title": "Render finished",
+                "Title": str(title or "Render finished"),
                 "Content-Type": "text/plain; charset=utf-8",
             },
             method="POST",
@@ -2219,7 +2421,7 @@ def _send_ntfy_alert(topic, message):
         return False
 
 
-def _queue_ntfy_alert(project, settings, shot_id=""):
+def _queue_ntfy_alert(project, settings, shot_id="", error="", action="render"):
     """Send one alert on a daemon thread, so a slow network never holds the queue."""
     settings = settings if isinstance(settings, dict) else {}
     topic = str(settings.get("ntfy_topic") or "").strip()
@@ -2228,20 +2430,34 @@ def _queue_ntfy_alert(project, settings, shot_id=""):
     if not _ntfy_endpoint(topic):
         print(
             "[FilmAuteurStudio] ntfy topic must use only letters, numbers, "
-            "underscores and hyphens; render alert skipped"
+            "underscores and hyphens; job alert skipped"
         )
         return False
+    label = _job_alert_label(action) or "Render"
+    if error:
+        title = "%s failed" % label
+        if action in _SHOT_RENDER_ACTIONS:
+            message = _render_failure_message(project, error, shot_id)
+        else:
+            message = _job_failure_message(project, label, error, shot_id)
+    else:
+        title = "%s finished" % label
+        if action in ("inspect", "render"):
+            message = _render_alert_message(project, shot_id)
+        else:
+            message = _job_success_message(project, label, shot_id)
     try:
         thread = threading.Thread(
             target=_send_ntfy_alert,
-            args=(topic, _render_alert_message(project, shot_id)),
+            args=(topic, message, title),
             daemon=True,
             name="film-auteur-ntfy",
         )
         thread.start()
-    except Exception as error:
-        print("[FilmAuteurStudio] ntfy alert could not start: %s" % type(error).__name__)
+    except Exception as failure:
+        print("[FilmAuteurStudio] ntfy alert could not start: %s" % type(failure).__name__)
         return False
+    print("[FilmAuteurStudio] ntfy alert queued")
     return True
 
 
@@ -19365,6 +19581,36 @@ def _register_routes():
                 {"settings": settings}, headers={"Cache-Control": "no-store"},
             )
 
+    if "/film_auteur_studio/ntfy_test" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/ntfy_test")
+        async def test_ntfy_alert(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "test request must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "test request must be an object"}, status=400)
+            topic = str(body.get("topic") or "").strip()
+            if not topic:
+                return web.json_response({"error": "enter an ntfy topic first"}, status=400)
+            if not _ntfy_endpoint(topic):
+                return web.json_response(
+                    {"error": "topic must use only letters, numbers, underscores and hyphens"},
+                    status=400,
+                )
+            import asyncio
+            sent = await asyncio.get_running_loop().run_in_executor(
+                None, _send_ntfy_alert, topic,
+                "Test alert from Film Auteur Studio.", "Test alert",
+            )
+            if not sent:
+                return web.json_response(
+                    {"sent": False, "error": "could not reach ntfy.sh"}, status=502,
+                )
+            return web.json_response(
+                {"sent": True}, headers={"Cache-Control": "no-store"},
+            )
+
     if "/film_auteur_studio/projects" not in existing:
         @PromptServer.instance.routes.get("/film_auteur_studio/projects")
         async def list_projects(request: web.Request) -> web.Response:
@@ -19793,6 +20039,14 @@ def _register_routes():
             # this one: start this job with a clear stop.
             _BLOCKING_CANCEL.clear()
             node_id = str(body.get("node_id") or "")
+            # This route runs outside a prompt, so the film name and the ntfy
+            # topic travel with the request instead of a project snapshot.
+            alert_project = {
+                "name": str(body.get("project_name") or "").strip(),
+            }
+            alert_settings = {
+                "ntfy_topic": str(body.get("ntfy_topic") or "").strip(),
+            }
             # The job may have to wait for a prompt that holds the lock. Say
             # so now, so the tab names the rebuild as the next process.
             _publish_blocking_job("waiting", node_id)
@@ -19818,8 +20072,16 @@ def _register_routes():
                         headers={"Cache-Control": "no-store"},
                     )
                 if isinstance(error, Exception):
+                    _queue_ntfy_alert(
+                        alert_project, alert_settings, "", str(error),
+                        action="blocking",
+                    )
                     return web.json_response({"error": str(error)}, status=500)
                 raise
+            if not (isinstance(payload, dict) and payload.get("cancelled")):
+                _queue_ntfy_alert(
+                    alert_project, alert_settings, action="blocking",
+                )
             return web.json_response(
                 payload, headers={"Cache-Control": "no-store"},
             )
