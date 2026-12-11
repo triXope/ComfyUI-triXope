@@ -46,6 +46,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.request
 import uuid
 from urllib.parse import quote, unquote
 
@@ -161,6 +162,12 @@ REFERENCE_TOKEN_MAX_REFS = 4
 # reach that. Only a set past the token cap is built at the cheaper guard size,
 # because H3 downscales that set to the guard before it is encoded.
 REFERENCE_CANVAS_SHORT_EDGE = 2048
+
+#: Render alerts use one ntfy topic. The topic name is the only address, so it
+#: acts as the secret: a long random value is safer than a guessable word.
+NTFY_SERVER = "https://ntfy.sh"
+NTFY_TIMEOUT_SECONDS = 2.0
+NTFY_TOPIC_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # MiniMax H3 Image still path. It runs only when image_model AND image_vae are
 # both connected; otherwise stills keep using the H3 video image pass above.
@@ -1282,6 +1289,17 @@ class FilmAuteurStudio(io.ComfyNode):
                         "ControlNet tab's other values are kept."
                     ),
                 ),
+                # Appended last so every earlier widget keeps its saved
+                # positional value. The Output tab draws it below Segment CRF.
+                # A blank topic turns render alerts off.
+                io.String.Input(
+                    "ntfy_topic", default="", socketless=True,
+                    tooltip=(
+                        "Optional ntfy topic for a phone alert when a render "
+                        "finishes. Leave it blank to turn alerts off. Use a long "
+                        "random topic: anyone who knows it can read the alerts."
+                    ),
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo, io.Hidden.unique_id],
             outputs=[
@@ -2067,6 +2085,8 @@ class FilmAuteurStudio(io.ComfyNode):
                     prompt_links=True,
                 )
             print("[FilmAuteurStudio] single-shot render finished: %s" % shot_target)
+            if not _interrupted():
+                _queue_ntfy_alert(project, render_settings, shot_target)
             return io.NodeOutput(
                 json.dumps([]), _project_audio(project.get("shots") or [], fps),
             )
@@ -2135,12 +2155,94 @@ class FilmAuteurStudio(io.ComfyNode):
                 clip=clip, vae=video_vae, audio_vae=audio_vae, settings=render_settings,
                 controlnet_patch=controlnet_patch,
             )
+            if not _interrupted():
+                _queue_ntfy_alert(project, render_settings)
         else:
             print("[FilmAuteurStudio] shot render skipped: connect model, clip, video_vae and audio_vae")
         return io.NodeOutput(
             segments, _project_audio(project.get("shots") or [], fps),
         )
 
+
+
+def _ntfy_endpoint(topic):
+    """The ntfy URL for one topic, or "" when the topic is off or unsafe.
+
+    The topic is a URL path segment, not a server address: accepting a full URL
+    would let a shared project point the node at any host. Keep it to the
+    characters ntfy accepts and the send always goes to NTFY_SERVER.
+    """
+    text = str(topic or "").strip()
+    if not NTFY_TOPIC_PATTERN.fullmatch(text):
+        return ""
+    return "%s/%s" % (NTFY_SERVER, text)
+
+
+def _render_alert_message(project, shot_id=""):
+    """The short body a finished render sends to the phone."""
+    project = project if isinstance(project, dict) else {}
+    name = str(project.get("name") or "").strip()
+    if not name:
+        path = str(project.get("project_path") or "").strip()
+        name = os.path.basename(path.rstrip("/\\")) if path else ""
+    name = name or "Untitled film"
+    target = str(shot_id or "").strip()
+    if target:
+        return "%s: %s ready." % (name, target)
+    shots = project.get("shots")
+    count = len(shots) if isinstance(shots, list) else 0
+    return "%s: %d shot%s ready." % (name, count, "" if count == 1 else "s")
+
+
+def _send_ntfy_alert(topic, message):
+    """Post one alert with a short timeout. A failure never reaches the render."""
+    endpoint = _ntfy_endpoint(topic)
+    if not endpoint:
+        return False
+    try:
+        request = urllib.request.Request(
+            endpoint,
+            data=str(message or "").encode("utf-8"),
+            headers={
+                "Title": "Render finished",
+                "Content-Type": "text/plain; charset=utf-8",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(
+                request, timeout=NTFY_TIMEOUT_SECONDS) as response:
+            response.read(1)
+        return True
+    except Exception as error:
+        # Keep the topic out of the log: it is the secret that gets messages in.
+        print("[FilmAuteurStudio] ntfy alert failed: %s" % type(error).__name__)
+        return False
+
+
+def _queue_ntfy_alert(project, settings, shot_id=""):
+    """Send one alert on a daemon thread, so a slow network never holds the queue."""
+    settings = settings if isinstance(settings, dict) else {}
+    topic = str(settings.get("ntfy_topic") or "").strip()
+    if not topic:
+        return False
+    if not _ntfy_endpoint(topic):
+        print(
+            "[FilmAuteurStudio] ntfy topic must use only letters, numbers, "
+            "underscores and hyphens; render alert skipped"
+        )
+        return False
+    try:
+        thread = threading.Thread(
+            target=_send_ntfy_alert,
+            args=(topic, _render_alert_message(project, shot_id)),
+            daemon=True,
+            name="film-auteur-ntfy",
+        )
+        thread.start()
+    except Exception as error:
+        print("[FilmAuteurStudio] ntfy alert could not start: %s" % type(error).__name__)
+        return False
+    return True
 
 
 def _publish_project(node_id, project):
