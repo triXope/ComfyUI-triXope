@@ -10557,65 +10557,35 @@ def _select_shot_references(assets, prompt, time_of_day=""):
     return image_refs, video_refs, text
 
 
-def _registry_reference_images(assets):
-    """Every generated character and prop picture in the writer's order.
+def _shot_reference_lines(prompt, image_refs, video_refs):
+    """One console line per attached reference, in attachment order.
 
-    The writer gives each picture a fixed ``<Picture N>`` number: characters
-    first, then props, with the palette chart last. A shot prompt keeps those
-    numbers, so attaching only the pictures the shot cites leaves gaps and a
-    cited ``<Picture 5>`` can arrive with one image. Every generated picture
-    rides along so each number still names the same picture.
+    Each line names the label the prompt now uses, the subject it came from
+    and the asset that was loaded. The rewritten prompt numbers every kept
+    label to its slot, so a picture label is the position in ``image_refs``.
+    A label outside the batch is skipped instead of printed with a wrong asset.
     """
-    if not isinstance(assets, dict):
-        return []
-    pictures = []
-    palette = []
-    for key in ("character_list", "prop_list"):
-        for asset in assets.get(key, []) or []:
-            if not isinstance(asset, dict):
+    lines = []
+    for kind, refs, label in (
+        ("picture", image_refs, "Picture"),
+        ("video", video_refs, "Video"),
+    ):
+        refs = [asset for asset in refs or [] if isinstance(asset, dict)]
+        found = {}
+        for definition in _prompt_subject_definitions(prompt):
+            if definition["kind"] != kind:
                 continue
-            (palette if _is_palette_asset(asset) else pictures).append(asset)
-    return pictures + palette
-
-
-def _registry_reference_videos(assets, time_of_day=""):
-    """Every saved location video in fixed registry order, one per place.
-
-    A place can have a plate for each hour it plays at. The shot's hour picks
-    the matching plate, and the existing filter still withholds a plate made at
-    another hour. A plate that records no hour stays. Each place is attached
-    once, in the order its name first appears, so ``<Video 2>`` still names
-    the second place rather than the second filtered row.
-    """
-    if not isinstance(assets, dict):
-        return []
-    wanted = _normalise_time_of_day(time_of_day)
-    order = []
-    chosen = {}
-    for asset in assets.get("location_list", []) or []:
-        if not isinstance(asset, dict):
-            continue
-        key = _normalise_reference_name(asset.get("name"))
-        if not key:
-            continue
-        # The first plate of a place fixes its registry slot, even when that
-        # plate is for another hour and a later row holds the matching one.
-        if key not in order:
-            order.append(key)
-        hour = _normalise_time_of_day(_reference_time_of_day(asset))
-        if wanted and hour and hour != wanted:
-            continue
-        if key not in chosen:
-            chosen[key] = asset
-            continue
-        if wanted and hour == wanted:
-            previous = _normalise_time_of_day(
-                _reference_time_of_day(chosen[key]),
+            number = definition["number"]
+            if 1 <= number <= len(refs):
+                found.setdefault(number, definition)
+        for number in sorted(found):
+            definition = found[number]
+            name = " ".join(str(refs[number - 1].get("name") or "").split())
+            lines.append(
+                "%s %d: <Subject %d> %s"
+                % (label, number, definition["subject"], name or "?")
             )
-            if previous != wanted:
-                chosen[key] = asset
-    return [chosen[key] for key in order if key in chosen]
-
+    return lines
 
 
 def _unify_reference_batch(tensors):
@@ -12830,26 +12800,20 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         if edited_line:
             shot_prompt = _replace_shot_line(shot_prompt, edited_line)
         if use_references:
-            # The references are chosen from the shot's own citations. The
-            # writer's prompt stays as written: the selection no longer
-            # neutralizes its labels, removes its definitions, or drops a cited
-            # location video because its hour differs.
+            # Attach only the sources this shot cites, and feed the prompt the
+            # selection rewrote. The plan renumbers every kept <Picture N> and
+            # <Video N> to its new slot, so a shot that cites <Picture 4> and
+            # <Picture 8> attaches those two pictures as <Picture 1> and
+            # <Picture 2>. A source the shot does not cite leaves both the
+            # batch and the definitions, so no label points past the batch.
             shot_time = (
                 scene_times.get(shot.get("id")) or _shot_time_of_day(shot)
             )
-            image_refs, video_refs, _selected_prompt = _select_shot_references(
+            image_refs, video_refs, selected_prompt = _select_shot_references(
                 assets, shot_prompt, shot_time,
             )
-            # The writer numbers every picture and video by registry order.
-            # Load the whole registry, not only this shot's citations, or a
-            # cited <Picture 5> or <Video 2> can arrive as the first source.
-            # A host with no saved registry keeps the selection it was given.
-            registered_images = _registry_reference_images(assets)
-            if registered_images:
-                image_refs = registered_images
-            registered_videos = _registry_reference_videos(assets, shot_time)
-            if registered_videos:
-                video_refs = registered_videos
+            if selected_prompt:
+                shot_prompt = selected_prompt
         else:
             image_refs, video_refs = [], []
         try:
@@ -12901,6 +12865,13 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # in the Shot List can show it before the first render.
             shot["preview_prompt"] = shot_prompt
             continue
+        reference_lines = _shot_reference_lines(
+            shot_prompt, image_refs, video_refs,
+        )
+        if reference_lines:
+            print("[FilmAuteurStudio] shot %s references:" % shot.get("id"))
+            for reference_line in reference_lines:
+                print("[FilmAuteurStudio]   %s" % reference_line)
         print(
             "[FilmAuteurStudio] shot %s H3 soundscape: %s"
             % (shot.get("id"), _shot_soundscape_line(shot_prompt))
