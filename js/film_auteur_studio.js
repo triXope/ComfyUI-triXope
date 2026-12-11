@@ -28,7 +28,7 @@ const NODE_TYPE = "triXope FilmAuteurStudio";
 // Says which build the browser actually loaded: a stale cache or a second copy
 // of the pack in custom_nodes shows up here as an older marker (or none), which
 // is a different problem from the editor itself misbehaving.
-const BUILD = "2026-12-10.regenerate-timeout";
+const BUILD = "2026-12-11.morph-timeout";
 // Only the browser needs this line: node tooling imports the module to read
 // its exported helpers and expects a clean stdout, so it stays silent there.
 if (typeof process === "undefined") {
@@ -8989,9 +8989,9 @@ async function requestMonitorMorph(node, cut, info, key) {
   if (loading.has(key)) return;
   if (state.morphCache.has(key)) return;
   loading.add(key);
-  // The route answers when its frames are ready. A timeout would abort the
-  // request while the server still writes the response, and Windows logs that
-  // as a connection reset; the server's own work is what takes the time.
+  // The route answers when its frames are ready. Leave the frontend's
+  // 60-second timeout off: a timeout would abort the request while the server
+  // still writes the response, and Windows logs that as a connection reset.
   let entry;
   try {
     if (typeof api?.fetchApi !== "function") {
@@ -8999,6 +8999,7 @@ async function requestMonitorMorph(node, cut, info, key) {
     }
     const response = await api.fetchApi("/film_auteur_studio/morph_preview", {
       method: "POST",
+      timeoutMs: null,
       headers: { "Content-Type": "application/json" },
       body: monitorMorphPayload(cut, info, state.project, node),
     });
