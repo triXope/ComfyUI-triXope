@@ -8200,15 +8200,26 @@ function drawTimeline(node) {
   ctx.fillStyle = "#7c8798";
   ctx.lineWidth = 1;
   const end = Math.max(total, timeForX(node, width));
+  // Every time sits to the right of its mark. The last mark stands at the
+  // canvas's right edge, where that label would run off the canvas, so its
+  // time is right-justified to the left of the mark instead; the others keep
+  // their place.
+  const ticks = [];
   for (let at = 0; at <= end + step; at += step) {
     const x = Math.round(xForTime(node, at)) + 0.5;
     if (x < PAD - 1 || x > width - PAD + 1) continue;
-    ctx.beginPath();
-    ctx.moveTo(x, RULER_H - 6);
-    ctx.lineTo(x, RULER_H);
-    ctx.stroke();
-    ctx.fillText(timecode(at).replace(/\.000$/, ""), x + 3, RULER_H / 2 + 1);
+    ticks.push({ x, label: timecode(at).replace(/\.000$/, "") });
   }
+  for (const [index, tick] of ticks.entries()) {
+    ctx.beginPath();
+    ctx.moveTo(tick.x, RULER_H - 6);
+    ctx.lineTo(tick.x, RULER_H);
+    ctx.stroke();
+    const final = index === ticks.length - 1;
+    ctx.textAlign = final ? "right" : "left";
+    ctx.fillText(tick.label, final ? tick.x - 3 : tick.x + 3, RULER_H / 2 + 1);
+  }
+  ctx.textAlign = "left";
 
   drawAdjustmentLane(node, ctx, width);
   const videoTracks = videoTrackCount(project);
