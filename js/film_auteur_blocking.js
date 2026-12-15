@@ -25,7 +25,9 @@ async function loadThree() {
   }
 }
 
-const KIND_CHOICES = ["character", "quadruped", "box", "cylinder", "tree", "dodeca", "cone"];
+const KIND_CHOICES = [
+  "character", "quadruped", "box", "cylinder", "tree", "dodeca", "cone", "mesh",
+];
 // The same high limit as MAX_SCENE_OBJECTS in nodes_previz.py. A large place
 // set fits well inside it; the editor and the depth render stop at the same
 // number, so what you edit and what renders agree.
@@ -38,11 +40,34 @@ const KIND_DEFAULT_SCALE = {
   tree: [1.6, 3.6, 1.6],
   dodeca: [1.2, 0.9, 1.2],
   cone: [0.8, 0.4, 1],
+  // A hero mesh is fitted into this box and then scaled to its real size.
+  mesh: [1.5, 1.5, 1.5],
 };
 const DEFAULT_COLORS = {
   character: "#38bdf8", quadruped: "#f59e0b", box: "#f4a261",
   cylinder: "#fde047", tree: "#22c55e", dodeca: "#94a3b8", cone: "#f8fafc",
+  mesh: "#94a3b8",
 };
+// The room every interior shot stands in: the same shell nodes_previz.py
+// draws for the depth pass, read from env.room when the shot's place picked
+// one. A room is environment, never an object, so it cannot fill the object
+// limit and cannot be picked. The front and the roof stay open, because the
+// lens looks in through the front and an overhead angle looks in from above.
+export const DEFAULT_ROOM = {
+  width: 16, back: -6.5, front: 9, height: 3.4,
+  doorWidth: 1.1, doorHeight: 2.1, doorOffset: 1.9,
+  color: "#38424f",
+};
+const ROOM_LIMITS = {
+  width: [2, 40], back: [-30, -1], front: [1, 40], height: [2, 12],
+};
+// A 360 capture is one still picture on a sphere, so it can stand behind a
+// shot only while the lens stands still: the first camera key is the centre
+// and every other key may travel this far and turn this much from it. The
+// depth pass uses the same two numbers (BACKDROP_MAX_TRAVEL_M and
+// BACKDROP_MAX_TURN_DEG in nodes_previz.py), so the tab and the frame agree.
+export const BACKDROP_MAX_TRAVEL = 0.5;
+export const BACKDROP_MAX_TURN_DEG = 5;
 const MIN_KEY_GAP = 0.02;
 // A key's pose switches the stand-in's silhouette. The Python builder writes
 // the same names on its path keys, so the editor and the depth pass agree.
@@ -99,6 +124,11 @@ export function normalizeBlockingScene(scene) {
       // name ("Vehicle_2" -> "Vehicle").
       const label = String(item.label || "").trim().slice(0, 40);
       if (label) entry.label = label;
+      // A hand-made hero prop, by the path of its .glb file. Only a "mesh"
+      // object reads it; a file that cannot be read draws the plain box, so
+      // the tab and the depth pass never disagree on a silhouette.
+      const meshPath = String(item.mesh || "").trim().slice(0, 512);
+      if (meshPath) entry.mesh = meshPath;
       // The project prop this object stands for, when the shot names one. The
       // Blocking page shows that prop's picked stand-in on the object.
       const propName = String(item.prop || "").trim().slice(0, 60);
@@ -156,19 +186,163 @@ export function normalizeBlockingScene(scene) {
   keyframes[0].time = 0;
   keyframes[keyframes.length - 1].time = 1;
   if (keyframes.length === 1) keyframes.push({ ...keyframes[0], time: 1 });
+  const env = {
+    interior: Boolean(envIn.interior),
+    skyColor: hex(envIn.skyColor, "#161b26"),
+    groundColor: hex(envIn.groundColor, "#1f2937"),
+    keyLightColor: hex(envIn.keyLightColor, "#ffffff"),
+  };
+  if (env.interior) {
+    // Every interior shot stands in a room. A scene saved before rooms
+    // existed gets the same default room the renderer draws, so the tab never
+    // shows a skybox the depth pass has walls in.
+    env.room = blockingRoom(env);
+  }
+  const backdrop = blockingBackdrop(envIn);
+  if (backdrop) env.backdrop = backdrop;
   return {
-    env: {
-      interior: Boolean(envIn.interior),
-      skyColor: hex(envIn.skyColor, "#161b26"),
-      groundColor: hex(envIn.groundColor, "#1f2937"),
-      keyLightColor: hex(envIn.keyLightColor, "#ffffff"),
-    },
+    env,
     // Keep an empty cast empty: a camera-only establishing shot must not
     // normalise a stand-in character into the scene, not even when the
     // generation-failure fallback supplies the camera keys.
     objects,
     keyframes,
   };
+}
+
+// One room shell, clamped to the numbers both renderers can draw. A room the
+// shot's place chose keeps its numbers; an older scene gets the default one.
+export function blockingRoom(env) {
+  const source = env && typeof env === "object" ? env : {};
+  if (!source.interior) return null;
+  const input = source.room && typeof source.room === "object" ? source.room : {};
+  const room = { ...DEFAULT_ROOM, color: hex(input.color, DEFAULT_ROOM.color) };
+  for (const [key, [low, high]] of Object.entries(ROOM_LIMITS)) {
+    const given = Number(input[key]);
+    const value = input[key] === undefined || !Number.isFinite(given) ? room[key] : given;
+    room[key] = round3(clamp(value, low, high));
+  }
+  const doorWidth = Number(input.doorWidth);
+  const doorHeight = Number(input.doorHeight);
+  room.doorWidth = round3(clamp(
+    Number.isFinite(doorWidth)
+      ? doorWidth : Math.min(1.1, Math.max(0.7, room.width * 0.35)),
+    0.6, room.width / 2,
+  ));
+  room.doorHeight = round3(clamp(
+    Number.isFinite(doorHeight)
+      ? doorHeight : Math.min(2.1, Math.max(1.7, room.height - 0.3)),
+    1.4, room.height - 0.2,
+  ));
+  // The same door maths as nodes_previz.py: a narrow room has one way
+  // through, and a wide one puts its door off the lead actor.
+  const derivedOffset = room.width < 5
+    ? 0 : Math.max(0, Math.min(
+      1.9, room.width * 0.12,
+      room.width / 2 - room.doorWidth / 2 - 0.3,
+    ));
+  const givenOffset = Number(input.doorOffset);
+  const reach = room.width / 2 - room.doorWidth / 2 - 0.2;
+  room.doorOffset = round3(clamp(
+    Number.isFinite(givenOffset) ? givenOffset : derivedOffset, -reach, reach,
+  ));
+  return room;
+}
+
+// One optional 360 capture: the equirectangular file and the turn it was
+// given. Both renderers read the file themselves; a missing file leaves the
+// sky colour in place and never stops a render.
+export function blockingBackdrop(env) {
+  const source = env && typeof env === "object" ? env.backdrop : null;
+  if (!source || typeof source !== "object") return null;
+  const image = String(source.image || "").trim().slice(0, 1024);
+  if (!image) return null;
+  return {
+    image,
+    yaw: round3(clamp(Number(source.yaw) || 0, -Math.PI * 2, Math.PI * 2)),
+  };
+}
+
+// How far one shot's lens travels and turns from its first camera key. Travel
+// is the longest distance from the first key; turn is the largest angle
+// between the first key's aim and any other key's aim. A shot inside both
+// limits is locked off, so a 360 capture can stand behind it.
+export function blockingCameraTravel(scene) {
+  const keys = Array.isArray(scene?.keyframes) ? scene.keyframes : [];
+  const aim = (key) => {
+    const yaw = Number(key?.yaw) || 0;
+    const pitch = Number(key?.pitch ?? -0.08) || 0;
+    return [
+      -Math.sin(yaw) * Math.cos(pitch),
+      Math.sin(pitch),
+      -Math.cos(yaw) * Math.cos(pitch),
+    ];
+  };
+  const start = Array.isArray(keys[0]?.pos) ? keys[0].pos.map(Number) : [0, 0, 0];
+  const first = aim(keys[0]);
+  let travel = 0;
+  let turn = 0;
+  for (const key of keys.slice(1)) {
+    const pos = Array.isArray(key?.pos) ? key.pos.map(Number) : [0, 0, 0];
+    travel = Math.max(travel, Math.hypot(
+      pos[0] - start[0], pos[1] - start[1], pos[2] - start[2],
+    ));
+    const other = aim(key);
+    const dot = clamp(
+      first[0] * other[0] + first[1] * other[1] + first[2] * other[2], -1, 1,
+    );
+    turn = Math.max(turn, Math.acos(dot) * 180 / Math.PI);
+  }
+  return {
+    travel: round3(travel),
+    turn: Math.round(turn * 100) / 100,
+    lockedOff: travel <= BACKDROP_MAX_TRAVEL && turn <= BACKDROP_MAX_TURN_DEG,
+  };
+}
+
+// One room's walls as boxes: name, centre and size. The back wall is three
+// boxes around the doorway, so the opening is a real hole and the depth pass
+// shows the gap. There is no ceiling and no fourth wall, so an overhead angle
+// still sees the floor: the set has its roof struck, as on a stage.
+// nodes_previz.py's room_panels builds the same boxes.
+export function blockingRoomPanels(room) {
+  const shell = room || DEFAULT_ROOM;
+  const half = shell.width / 2;
+  const back = shell.back;
+  const height = shell.height;
+  const depth = Math.max(0.2, shell.front - back);
+  const thickness = 0.12;
+  const midZ = back + depth / 2;
+  const wallZ = back - thickness / 2;
+  const doorLeft = shell.doorOffset - shell.doorWidth / 2;
+  const doorRight = shell.doorOffset + shell.doorWidth / 2;
+  const panels = [];
+  for (const [name, x0, x1] of [
+    ["back_left", -half, doorLeft],
+    ["back_right", doorRight, half],
+  ]) {
+    if (x1 - x0 <= 1e-3) continue;
+    panels.push({
+      name, pos: [(x0 + x1) / 2, height / 2, wallZ],
+      size: [x1 - x0, height, thickness],
+    });
+  }
+  if (height - shell.doorHeight > 1e-3) {
+    panels.push({
+      name: "back_lintel",
+      pos: [shell.doorOffset, (shell.doorHeight + height) / 2, wallZ],
+      size: [shell.doorWidth, height - shell.doorHeight, thickness],
+    });
+  }
+  for (const [name, x] of [
+    ["left_wall", -half - thickness / 2],
+    ["right_wall", half + thickness / 2],
+  ]) {
+    panels.push({
+      name, pos: [x, height / 2, midZ], size: [thickness, height, depth],
+    });
+  }
+  return panels;
 }
 
 // Same camera curve the Python renderer uses: Catmull-Rom over positions and
@@ -276,6 +450,309 @@ function objectLabel(object) {
   return String(object.name || "").replace(/_\d+$/, "");
 }
 
+// A hero prop is a hand-made .glb file, read here without a glTF loader so the
+// tab needs no extra module. The depth pass reads the same binary glTF with
+// its own reader, and both fit a mesh into the blocking unit box: x/z centred
+// on the mark, y from the floor. A Draco or meshopt file needs a decoder
+// neither side ships, so both draw the plain box instead.
+const GLB_COMPONENTS = {
+  5120: [Int8Array, 1], 5121: [Uint8Array, 1], 5122: [Int16Array, 2],
+  5123: [Uint16Array, 2], 5125: [Uint32Array, 4], 5126: [Float32Array, 4],
+};
+const GLB_TYPE_WIDTH = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
+const GLB_UNSUPPORTED = ["KHR_draco_mesh_compression", "EXT_meshopt_compression"];
+const MESH_CACHE = new Map();
+const MESH_PENDING = new Map();
+
+function glbComponent(view, Type, offset) {
+  if (Type === Float32Array) return view.getFloat32(offset, true);
+  if (Type === Uint32Array) return view.getUint32(offset, true);
+  if (Type === Uint16Array) return view.getUint16(offset, true);
+  if (Type === Int16Array) return view.getInt16(offset, true);
+  if (Type === Int8Array) return view.getInt8(offset);
+  return view.getUint8(offset);
+}
+
+// One node's local transform, in column-major order like glTF itself.
+function glbMatrix(node) {
+  if (Array.isArray(node.matrix) && node.matrix.length === 16) {
+    return node.matrix.slice();
+  }
+  const [tx, ty, tz] = node.translation || [0, 0, 0];
+  const [sx, sy, sz] = node.scale || [1, 1, 1];
+  let [x, y, z, w] = node.rotation || [0, 0, 0, 1];
+  const length = Math.hypot(x, y, z, w) || 1;
+  x /= length; y /= length; z /= length; w /= length;
+  const r = [
+    1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+    2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+    2 * (x * z + y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
+  ];
+  return [
+    r[0] * sx, r[3] * sx, r[6] * sx, 0,
+    r[1] * sy, r[4] * sy, r[7] * sy, 0,
+    r[2] * sz, r[5] * sz, r[8] * sz, 0,
+    tx, ty, tz, 1,
+  ];
+}
+
+function glbMultiply(a, b) {
+  const out = new Array(16).fill(0);
+  for (let column = 0; column < 4; column += 1) {
+    for (let row = 0; row < 4; row += 1) {
+      let sum = 0;
+      for (let step = 0; step < 4; step += 1) {
+        sum += a[step * 4 + row] * b[column * 4 + step];
+      }
+      out[column * 4 + row] = sum;
+    }
+  }
+  return out;
+}
+
+// One .glb file's triangles, fitted into the blocking unit box. This is the
+// same reading rule as nodes_previz.py's mesh_triangles, so a hero prop has
+// one shape in the tab and in the depth pass.
+export function parseBlockingGlb(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.length < 20
+      || String.fromCharCode(...bytes.subarray(0, 4)) !== "glTF") {
+    throw new Error("not a .glb file");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(4, true) !== 2) {
+    throw new Error("only glTF version 2 is supported");
+  }
+  const total = Math.min(bytes.length, 12 + view.getUint32(8, true));
+  let offset = 12;
+  let document = null;
+  let binaryStart = 0;
+  let binaryEnd = 0;
+  while (offset + 8 <= total) {
+    const length = view.getUint32(offset, true);
+    const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+    const start = offset + 8;
+    const stop = Math.min(total, start + length);
+    if (type === "JSON") {
+      document = JSON.parse(new TextDecoder().decode(bytes.subarray(start, stop)));
+    } else if (type === "BIN\u0000") {
+      binaryStart = start;
+      binaryEnd = stop;
+    }
+    offset = start + length + ((4 - (length % 4)) % 4);
+  }
+  if (!document) throw new Error("the .glb holds no glTF document");
+  if (!binaryEnd) throw new Error("the .glb holds no binary buffer");
+  const required = document.extensionsRequired || [];
+  if (required.some((name) => GLB_UNSUPPORTED.includes(name))) {
+    throw new Error("a compressed mesh needs a decoder the pack does not ship");
+  }
+  const rows = (index) => {
+    const accessor = (document.accessors || [])[index];
+    const bufferView = (document.bufferViews || [])[accessor.bufferView || 0];
+    const [Type, size] = GLB_COMPONENTS[accessor.componentType || 5126];
+    const width = GLB_TYPE_WIDTH[accessor.type || "SCALAR"];
+    const count = accessor.count || 0;
+    const stride = bufferView.byteStride || size * width;
+    const base = binaryStart + (bufferView.byteOffset || 0)
+      + (accessor.byteOffset || 0);
+    const values = new Float64Array(count * width);
+    for (let row = 0; row < count; row += 1) {
+      for (let column = 0; column < width; column += 1) {
+        values[row * width + column] = glbComponent(
+          view, Type, base + row * stride + column * size,
+        );
+      }
+    }
+    return { values, width, count };
+  };
+  const points = [];
+  const indices = [];
+  const meshes = document.meshes || [];
+  const nodes = document.nodes || [];
+  const scenes = document.scenes || [];
+  let roots = scenes.length ? (scenes[0].nodes || []) : [];
+  if (!roots.length) {
+    const children = new Set(nodes.flatMap((node) => node.children || []));
+    roots = nodes.map((_, index) => index).filter((index) => !children.has(index));
+  }
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const stack = roots.slice().reverse().map((index) => [index, identity]);
+  while (stack.length) {
+    const [index, parent] = stack.pop();
+    const node = nodes[index];
+    if (!node) continue;
+    const matrix = glbMultiply(parent, glbMatrix(node));
+    const mesh = meshes[node.mesh];
+    for (const primitive of (mesh && mesh.primitives) || []) {
+      if ((primitive.mode ?? 4) !== 4) continue;
+      const attributes = primitive.attributes || {};
+      if (attributes.POSITION === undefined) continue;
+      const position = rows(attributes.POSITION);
+      if (position.width < 3 || !position.count) continue;
+      const base = points.length / 3;
+      for (let vertex = 0; vertex < position.count; vertex += 1) {
+        const x = position.values[vertex * position.width];
+        const y = position.values[vertex * position.width + 1];
+        const z = position.values[vertex * position.width + 2];
+        points.push(
+          matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12],
+          matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13],
+          matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14],
+        );
+      }
+      if (primitive.indices !== undefined) {
+        const list = rows(primitive.indices);
+        for (let step = 0; step + 2 < list.count; step += 3) {
+          indices.push(
+            base + list.values[step], base + list.values[step + 1],
+            base + list.values[step + 2],
+          );
+        }
+      } else {
+        for (let step = 0; step + 2 < position.count; step += 3) {
+          indices.push(base + step, base + step + 1, base + step + 2);
+        }
+      }
+    }
+    const children = node.children || [];
+    for (let step = children.length - 1; step >= 0; step -= 1) {
+      stack.push([children[step], matrix]);
+    }
+  }
+  if (!indices.length) throw new Error("the .glb holds no triangles");
+  const low = [Infinity, Infinity, Infinity];
+  const high = [-Infinity, -Infinity, -Infinity];
+  for (let step = 0; step < points.length; step += 3) {
+    for (let axis = 0; axis < 3; axis += 1) {
+      low[axis] = Math.min(low[axis], points[step + axis]);
+      high[axis] = Math.max(high[axis], points[step + axis]);
+    }
+  }
+  const span = Math.max(high[0] - low[0], high[1] - low[1], high[2] - low[2], 1e-6);
+  const centreX = (low[0] + high[0]) / 2;
+  const centreZ = (low[2] + high[2]) / 2;
+  const positions = new Float32Array(points.length);
+  for (let step = 0; step < points.length; step += 3) {
+    positions[step] = (points[step] - centreX) / span;
+    positions[step + 1] = (points[step + 1] - low[1]) / span;
+    positions[step + 2] = (points[step + 2] - centreZ) / span;
+  }
+  return { positions, indices: new Uint32Array(indices) };
+}
+
+// One parsed mesh, by the path the scene stores. Reading a file happens once
+// per path; a bin preview drawn before the mesh arrives is dropped.
+export function blockingMeshData(path) {
+  return MESH_CACHE.get(String(path || "")) || null;
+}
+
+export function cacheBlockingMesh(path, data) {
+  const key = String(path || "");
+  if (!key || !data) return null;
+  MESH_CACHE.set(key, data);
+  THUMB_CACHE.clear();
+  return data;
+}
+
+export async function loadBlockingMesh(path, fetcher = null) {
+  const key = String(path || "");
+  if (!key) return null;
+  if (MESH_CACHE.has(key)) return MESH_CACHE.get(key);
+  if (MESH_PENDING.has(key)) return MESH_PENDING.get(key);
+  const read = fetcher || (typeof fetch === "function"
+    ? (target) => fetch(
+      `/film_auteur_studio/mesh?path=${encodeURIComponent(target)}`,
+    ).then((response) => {
+      if (!response.ok) {
+        throw new Error(`the mesh could not be loaded (${response.status})`);
+      }
+      return response.arrayBuffer();
+    })
+    : null);
+  if (!read) return null;
+  const task = (async () => {
+    try {
+      return cacheBlockingMesh(key, parseBlockingGlb(await read(key)));
+    } catch (error) {
+      console.warn("[FilmAuteurStudio] mesh could not be read", error);
+      return null;
+    } finally {
+      MESH_PENDING.delete(key);
+    }
+  })();
+  MESH_PENDING.set(key, task);
+  return task;
+}
+
+// One 360 capture, loaded once per path. The tab draws it on a sphere at the
+// first camera key and the depth renderer samples the same file from disk, so
+// one picture stands behind the shot in both. A file that cannot be read
+// leaves the sky colour and changes no silhouette.
+const BACKDROP_TEXTURES = new Map();
+const BACKDROP_PENDING = new Map();
+
+export function blockingBackdropTexture(path) {
+  return BACKDROP_TEXTURES.get(String(path || "")) || null;
+}
+
+export function loadBlockingBackdrop(THREE, path, urlFor = null) {
+  const key = String(path || "");
+  if (!key) return Promise.resolve(null);
+  if (BACKDROP_TEXTURES.has(key)) return Promise.resolve(BACKDROP_TEXTURES.get(key));
+  if (BACKDROP_PENDING.has(key)) return BACKDROP_PENDING.get(key);
+  // Node has no DOM, so a test never loads a picture; the tab runs in a
+  // browser and reads its own route.
+  if (typeof document === "undefined") return Promise.resolve(null);
+  const url = typeof urlFor === "function"
+    ? urlFor(key)
+    : `/film_auteur_studio/backdrop?path=${encodeURIComponent(key)}`;
+  const task = new Promise((resolve) => {
+    try {
+      new THREE.TextureLoader().load(url, (texture) => {
+        texture.colorSpace = THREE.SRGBColorSpace;
+        BACKDROP_TEXTURES.set(key, texture);
+        THUMB_CACHE.clear();
+        resolve(texture);
+      }, undefined, () => {
+        console.warn("[FilmAuteurStudio] 360 backdrop could not be read", key);
+        resolve(null);
+      });
+    } catch (error) {
+      console.warn("[FilmAuteurStudio] 360 backdrop could not be read", error);
+      resolve(null);
+    }
+  }).finally(() => BACKDROP_PENDING.delete(key));
+  BACKDROP_PENDING.set(key, task);
+  return task;
+}
+
+// The sphere the capture is drawn on: far behind every set at the camera's
+// first mark, drawn first and without depth so no actor can be hidden by it.
+// The scene keeps its sky colour until the texture arrives.
+export function buildBlockingBackdrop(THREE, scene, texture) {
+  const backdrop = blockingBackdrop(scene?.env);
+  if (!backdrop || !texture) return null;
+  if (!blockingCameraTravel(scene).lockedOff) return null;
+  const material = new THREE.MeshBasicMaterial({
+    map: texture, side: THREE.BackSide, depthTest: false, depthWrite: false,
+  });
+  material.fog = false;
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(150, 48, 24), material);
+  mesh.name = "Backdrop";
+  mesh.renderOrder = -1;
+  mesh.frustumCulled = false;
+  const anchor = Array.isArray(scene?.keyframes?.[0]?.pos)
+    ? scene.keyframes[0].pos : [0, 0, 0];
+  mesh.position.set(
+    Number(anchor[0]) || 0, Number(anchor[1]) || 0, Number(anchor[2]) || 0,
+  );
+  // The turn is the capture's own: the picture turns under a fixed lens
+  // instead of the camera having to move around it.
+  mesh.rotation.y = backdrop.yaw;
+  return { mesh, path: backdrop.image, texture };
+}
+
 // Every object is built from primitives inside its own unit box (width and
 // depth centred on the mark, height from the floor), so `scale` still means
 // the object's real size. The parts mirror nodes_previz.py's rasterizer: a
@@ -283,7 +760,8 @@ function objectLabel(object) {
 // table has a top and legs. A stand-in therefore reads as the thing it is, and
 // the editor and the ControlNet depth pass agree on its silhouette.
 function buildObjectMesh(THREE, object, index) {
-  const label = objectLabel(object);
+  // A hero mesh is never drawn from its label: the file is the silhouette.
+  const label = object.kind === "mesh" ? "" : objectLabel(object);
   const base = new THREE.Color(object.color);
   const materials = [];
   const materialFor = (color) => {
@@ -517,6 +995,24 @@ function buildObjectMesh(THREE, object, index) {
     }
     box([0, 0.60, 0], [0.18, 0.40, 0.70], main);
     box([0, 0.88, -0.12], [0.30, 0.12, 0.30], light);
+  } else if (object.kind === "mesh") {
+    const data = object.mesh ? blockingMeshData(object.mesh) : null;
+    if (data) {
+      // The points are already fitted into the unit box, and the prop is
+      // shaded from the object's colour, so the tab and the depth pass show
+      // one silhouette and one tone.
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute(
+        "position", new THREE.BufferAttribute(data.positions, 3),
+      );
+      geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
+      geometry.computeVertexNormals();
+      add(geometry, main, [0, 0, 0], [1, 1, 1]);
+    } else {
+      // The file is still loading, or it cannot be read: the same plain box
+      // the depth pass draws for an unreadable file.
+      box([0, 0.5, 0], [1, 1, 1], main);
+    }
   } else if (object.kind === "cylinder") {
     cylinder([0, 0.50, 0], 0.50, 1, main);
   } else if (object.kind === "dodeca") {
@@ -627,7 +1123,7 @@ export function blockingTrackOptions(scene) {
   ];
 }
 
-export function buildBlockingWorld(THREE, scene, t = 0) {
+export function buildBlockingWorld(THREE, scene, t = 0, options = {}) {
   const world = new THREE.Scene();
   world.background = new THREE.Color(scene.env.skyColor);
   const hemi = new THREE.HemisphereLight(0xffffff, 0x1b2436, 1.05);
@@ -646,6 +1142,28 @@ export function buildBlockingWorld(THREE, scene, t = 0) {
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = -0.001;
   world.add(ground);
+  // The room the shot stands in: walls and a doorway from the shot's place.
+  // The floor is the ground both renderers already draw, so the two never
+  // fight over one plane.
+  const room = blockingRoom(scene.env);
+  const roomPanels = room ? blockingRoomPanels(room) : [];
+  const roomMaterial = room
+    ? new THREE.MeshLambertMaterial({ color: room.color }) : null;
+  const roomGroup = new THREE.Group();
+  roomGroup.name = "Room";
+  for (const panel of roomPanels) {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(...panel.size), roomMaterial);
+    mesh.position.set(...panel.pos);
+    mesh.name = panel.name;
+    roomGroup.add(mesh);
+  }
+  if (room) world.add(roomGroup);
+  // A locked-off shot's 360 capture stands behind the set. The caller loads
+  // the picture first; without one the sky colour shows through.
+  const backdrop = buildBlockingBackdrop(
+    THREE, scene, options.backdropTexture || null,
+  );
+  if (backdrop) world.add(backdrop.mesh);
   const meshes = [];
   addBlockingMeshes(THREE, world, scene, meshes, t);
   const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.05, 400);
@@ -672,11 +1190,30 @@ export function buildBlockingWorld(THREE, scene, t = 0) {
     world.remove(ground);
     ground.geometry.dispose();
     ground.material.dispose();
+    if (room) {
+      roomGroup.traverse((node) => {
+        if (node.isMesh) node.geometry.dispose();
+      });
+      roomMaterial.dispose();
+      world.remove(roomGroup);
+    }
+    if (backdrop) {
+      // The texture is shared by path and stays cached; the sphere is this
+      // world's own.
+      world.remove(backdrop.mesh);
+      backdrop.mesh.geometry.dispose();
+      backdrop.mesh.material.dispose();
+    }
     grid.geometry.dispose();
     grid.material.dispose();
     world.clear();
   };
-  return { world, camera, hemi, key, grid, ground, meshes, poseCamera, dispose };
+  return {
+    world, camera, hemi, key, grid, ground, room: roomGroup, roomPanels,
+    backdrop: backdrop ? backdrop.mesh : null,
+    backdropPath: backdrop ? backdrop.path : "",
+    meshes, poseCamera, dispose,
+  };
 }
 
 // One shared offscreen renderer draws every shot's bin preview: a browser
@@ -709,13 +1246,26 @@ function thumbnailRenderer(THREE, width, height) {
 // frame file yet.
 export async function renderBlockingThumbnail(scene, width = 320, height = 180) {
   const normalized = normalizeBlockingScene(scene);
+  // A bin preview waits for the hero meshes it needs, so it never shows the
+  // fallback box for a prop the stage already draws.
+  await Promise.all(
+    normalized.objects
+      .filter((object) => object.kind === "mesh" && object.mesh)
+      .map((object) => loadBlockingMesh(object.mesh)),
+  );
   const w = Math.max(64, Math.round(Number(width) || 320));
   const h = Math.max(36, Math.round(Number(height) || 180));
   const key = `${w}x${h}|${JSON.stringify(normalized)}`;
   if (THUMB_CACHE.has(key)) return THUMB_CACHE.get(key);
   const THREE = await loadThree();
+  // A locked-off bin preview draws the same 360 capture the stage does; a
+  // picture that cannot be read leaves the sky colour behind the set.
+  const backdrop = blockingBackdrop(normalized.env);
+  const backdropTexture = backdrop && blockingCameraTravel(normalized).lockedOff
+    ? await loadBlockingBackdrop(THREE, backdrop.image)
+    : null;
   const renderer = thumbnailRenderer(THREE, w, h);
-  const built = buildBlockingWorld(THREE, normalized, 0);
+  const built = buildBlockingWorld(THREE, normalized, 0, { backdropTexture });
   built.camera.aspect = w / h;
   built.camera.updateProjectionMatrix();
   renderer.render(built.world, built.camera);
@@ -732,6 +1282,7 @@ export async function renderBlockingThumbnail(scene, width = 320, height = 180) 
 export async function createBlockingEditor({
   host, scene, duration, description, onChange, onStatus, onReset,
   standIns = null, standInChoices = [], standInShapes = null, onStandIn = null,
+  meshSource = null, backdropSource = null,
 }) {
   const THREE = await loadThree();
   const initialScene = normalizeBlockingScene(scene);
@@ -757,6 +1308,10 @@ export async function createBlockingEditor({
     track: "camera",
     undo: [],
     redo: [],
+    // The key a click selected. While it is set, edits write to that key even
+    // when a rounded pose sits a hair away from its time; moving the playhead
+    // away clears it, so an edit at another time is its own new key.
+    selectedKey: null,
     dragging: null,
     commitTimer: null,
     fade: 0,
@@ -782,7 +1337,7 @@ export async function createBlockingEditor({
       <span class="h3t-blocking-track"></span>
       <span class="h3t-blocking-time"></span>
       <span class="h3t-blocking-spacer"></span>
-      <button type="button" data-act="reset" title="Restore the setup generated from this shot's text (undoable)">↺ Reset</button>
+      <button type="button" data-act="reset" title="Restore this shot's setup to the state it was last generated in (undoable)">↺ Reset</button>
       <button type="button" data-act="undo" title="Undo (Ctrl/Cmd+Z)">↶</button>
       <button type="button" data-act="redo" title="Redo (Ctrl/Cmd+Shift+Z)">↷</button>
       <button type="button" data-act="export" title="Export this shot's blocking as JSON">⬇</button>
@@ -820,6 +1375,28 @@ export async function createBlockingEditor({
   const topCamera = new THREE.OrthographicCamera(-12, 12, 12, -12, 0.1, 400);
   const sideCamera = new THREE.OrthographicCamera(-12, 12, 12, -12, 0.1, 400);
   const meshes = built.meshes;
+
+  // Hero meshes load in the background: a prop draws its plain box until its
+  // .glb arrives, then the stage rebuilds itself. One read per path.
+  const pendingMeshes = new Set();
+  async function requestMesh(path) {
+    const key = String(path || "");
+    if (!key || blockingMeshData(key) || pendingMeshes.has(key)) return;
+    if (!meshSource || typeof meshSource.fetchBytes !== "function") return;
+    pendingMeshes.add(key);
+    try {
+      await loadBlockingMesh(key, meshSource.fetchBytes);
+      rebuildObjects();
+      draw();
+    } finally {
+      pendingMeshes.delete(key);
+    }
+  }
+  function requestSceneMeshes() {
+    for (const object of state.scene.objects) {
+      if (object.kind === "mesh" && object.mesh) requestMesh(object.mesh);
+    }
+  }
 
   // The shot camera is part of the scene, like the previz node: an amber body
   // and a short frustum in Top/Side that can be clicked and dragged. It is
@@ -1018,20 +1595,53 @@ export async function createBlockingEditor({
     state.selectedItem = "object";
   }
 
+  // One history step per real change, never one per click. Undo keeps the
+  // scene before a change and Redo the scene after it, so both put back a
+  // whole setup: camera keys, actors, the room and the backdrop.
+  function refreshHistoryButtons() {
+    if (!buttons.undo || !buttons.redo) return;
+    buttons.undo.disabled = !state.undo.length;
+    buttons.redo.disabled = !state.redo.length;
+    buttons.undo.title = state.undo.length
+      ? `Undo (Ctrl/Cmd+Z) · ${state.undo.length} step${state.undo.length === 1 ? "" : "s"}`
+      : "Nothing to undo";
+    buttons.redo.title = state.redo.length
+      ? `Redo (Ctrl/Cmd+Shift+Z) · ${state.redo.length} step${state.redo.length === 1 ? "" : "s"}`
+      : "Nothing to redo";
+  }
+
   function snapshot() {
-    state.undo.push(JSON.stringify(state.scene));
+    const text = JSON.stringify(state.scene);
+    // A repeated snapshot adds nothing and must not clear Redo.
+    if (state.undo[state.undo.length - 1] === text) return text;
+    state.undo.push(text);
     if (state.undo.length > 60) state.undo.shift();
     state.redo.length = 0;
+    refreshHistoryButtons();
+    return text;
+  }
+
+  // A drag takes one history step, on its first real move. A click that only
+  // selects something therefore leaves Undo and Redo as they were.
+  function noteDragPoint() {
+    const drag = state.dragging;
+    if (!drag || drag.historyTaken) return;
+    drag.historyTaken = true;
+    drag.history = JSON.stringify(state.scene);
+    drag.redo = [...state.redo];
+    snapshot();
   }
 
   function restore(text) {
     if (!text) return;
     state.scene = normalizeBlockingScene(JSON.parse(text));
+    state.selectedKey = null;
     clampSelection();
     rebuildObjects();
     refreshInspector();
     drawKeys();
     commit();
+    refreshHistoryButtons();
   }
 
   function undo() {
@@ -1039,6 +1649,7 @@ export async function createBlockingEditor({
     if (!text) return;
     state.redo.push(JSON.stringify(state.scene));
     restore(text);
+    setStatus("Undone; the whole setup is back to its previous state.");
   }
 
   function redo() {
@@ -1046,13 +1657,16 @@ export async function createBlockingEditor({
     if (!text) return;
     state.undo.push(JSON.stringify(state.scene));
     restore(text);
+    setStatus("Redone.");
   }
 
-  function commit() {
+  function commit(options = {}) {
+    const restored = Boolean(options.restored);
+    paintBackdropNote();
     if (state.commitTimer) clearTimeout(state.commitTimer);
     state.commitTimer = setTimeout(() => {
       state.commitTimer = null;
-      onChange?.(sceneJson());
+      onChange?.(sceneJson(), { restored });
     }, 220);
   }
 
@@ -1069,6 +1683,69 @@ export async function createBlockingEditor({
     world.background.set(state.scene.env.skyColor);
     ground.material.color.set(state.scene.env.groundColor);
     addBlockingMeshes(THREE, world, state.scene, meshes, state.t);
+    refreshBackdrop();
+    requestSceneMeshes();
+  }
+
+  // The 360 capture is optional and its sphere is rebuilt whenever the scene
+  // changes, so a removed picture, a new turn or a camera that starts moving
+  // takes effect at once. A camera past the locked-off limit keeps the
+  // picture in the scene and simply does not draw it.
+  function removeBackdrop() {
+    if (!built.backdrop) return;
+    world.remove(built.backdrop);
+    built.backdrop.geometry.dispose();
+    built.backdrop.material.dispose();
+    built.backdrop = null;
+  }
+
+  const backdropPending = new Set();
+  async function requestBackdrop() {
+    const backdrop = blockingBackdrop(state.scene.env);
+    if (!backdrop || backdropPending.has(backdrop.image)) return;
+    if (blockingBackdropTexture(backdrop.image)) return;
+    if (!backdropSource || typeof backdropSource.url !== "function") return;
+    backdropPending.add(backdrop.image);
+    try {
+      await loadBlockingBackdrop(THREE, backdrop.image, backdropSource.url);
+      if (!rootEl.isConnected) return;
+      refreshBackdrop();
+      draw();
+    } finally {
+      backdropPending.delete(backdrop.image);
+    }
+  }
+
+  function refreshBackdrop() {
+    removeBackdrop();
+    const backdrop = blockingBackdrop(state.scene.env);
+    if (!backdrop) return;
+    const texture = blockingBackdropTexture(backdrop.image);
+    const next = buildBlockingBackdrop(THREE, state.scene, texture);
+    if (next) {
+      built.backdrop = next.mesh;
+      world.add(next.mesh);
+    }
+    void requestBackdrop();
+  }
+
+  // The note reads the camera's current travel, so it changes as soon as a
+  // key edit moves the lens past the locked-off limit and back.
+  let backdropNoteEl = null;
+  function backdropNoteText() {
+    const backdrop = blockingBackdrop(state.scene.env);
+    const travel = blockingCameraTravel(state.scene);
+    if (!backdrop) {
+      return `Locked-off only: the lens may travel ${BACKDROP_MAX_TRAVEL} m and turn ${BACKDROP_MAX_TURN_DEG}° from its first key.`;
+    }
+    if (!travel.lockedOff) {
+      return `Not drawn: this camera travels ${travel.travel.toFixed(2)} m and turns ${travel.turn.toFixed(1)}°, past the ${BACKDROP_MAX_TRAVEL} m and ${BACKDROP_MAX_TURN_DEG}° limit.`;
+    }
+    return `Drawn behind the set: this camera travels ${travel.travel.toFixed(2)} m and turns ${travel.turn.toFixed(1)}° (limit ${BACKDROP_MAX_TRAVEL} m and ${BACKDROP_MAX_TURN_DEG}°).`;
+  }
+
+  function paintBackdropNote() {
+    if (backdropNoteEl) backdropNoteEl.textContent = backdropNoteText();
   }
 
   function refreshMeshes() {
@@ -1152,6 +1829,8 @@ export async function createBlockingEditor({
     if (target.kind !== "object") return null;
     const object = target.object;
     if (!Array.isArray(object.path) || !object.path.length) return null;
+    const chosen = selectedKeyOf(object.path);
+    if (chosen) return chosen;
     let index = nearestKey(object.path.map((key) => key.time), state.t);
     if (index < 0) {
       const entry = {
@@ -1165,6 +1844,17 @@ export async function createBlockingEditor({
     return object.path[index];
   }
 
+  // The key a click selected, when it still belongs to the track being
+  // edited. A selected key takes every edit made while it is selected.
+  function selectedKeyOf(keys) {
+    return state.selectedKey && keys.includes(state.selectedKey)
+      ? state.selectedKey : null;
+  }
+
+  function activeKeySelection() {
+    return selectedKeyOf(activeKeys());
+  }
+
   function writeCameraPose(next) {
     const keys = state.scene.keyframes;
     const entry = {
@@ -1174,6 +1864,15 @@ export async function createBlockingEditor({
       pitch: round3(next.pitch),
       fov: round3(next.fov),
     };
+    const chosen = selectedKeyOf(keys);
+    if (chosen) {
+      // The camera was clicked as a key: the edit belongs to it, not to the
+      // key nearest a playhead that may have been rounded onto it.
+      const time = chosen.time;
+      Object.assign(chosen, entry);
+      chosen.time = time;
+      return;
+    }
     const index = nearestKey(keys.map((key) => key.time), state.t);
     if (index >= 0) keys[index] = entry;
     else {
@@ -1183,6 +1882,7 @@ export async function createBlockingEditor({
   }
 
   function moveCamera(view, ray) {
+    noteDragPoint();
     const pose = cameraState();
     const pos = [...pose.pos];
     if (view === "top") {
@@ -1277,6 +1977,16 @@ export async function createBlockingEditor({
     for (const [name, view] of Object.entries(views)) {
       if (view.w < 2 || view.h < 2) continue;
       cameraRig.visible = name !== "camera";
+      // The room is a set, not a tool: the ortho views look through it, or
+      // its near wall would hide the stage they are there to edit.
+      if (built.room) built.room.visible = name === "camera";
+      // The 360 capture is the shot's background, never a wall of the edit
+      // view: it would cover the actors from every angle but the lens. It is
+      // drawn only while the camera stays inside the locked-off limit.
+      if (built.backdrop) {
+        built.backdrop.visible = name === "camera"
+          && blockingCameraTravel(state.scene).lockedOff;
+      }
       for (const entry of meshes) {
         entry.mesh.visible = name !== "camera" || !entry.object.hidden;
       }
@@ -1299,8 +2009,25 @@ export async function createBlockingEditor({
     timeLabel.textContent = `${(state.t * durationSec).toFixed(2)}s / ${durationSec.toFixed(2)}s`;
   }
 
+  // Moving the playhead off the selected key ends the selection: an edit made
+  // there belongs to the time it stands at, not to the key left behind.
+  function setPlayhead(next) {
+    state.t = clamp(Number(next) || 0, 0, 1);
+    if (state.selectedKey
+        && Math.abs(state.t - Number(state.selectedKey.time)) > 0.0005) {
+      state.selectedKey = null;
+      hint.textContent = "Click to select; drag actors, the camera, or a gizmo handle in Top/Side";
+    }
+    drawKeys();
+  }
+
   function drawKeys() {
     const active = activeKeys();
+    // A key can leave the active track (a deleted actor, a switch of track,
+    // an undo), and a stale selection must not take the next edit.
+    if (state.selectedKey && !active.includes(state.selectedKey)) {
+      state.selectedKey = null;
+    }
     const ordered = sortKeys(active);
     keysLayer.textContent = "";
     for (const [index, key] of ordered.entries()) {
@@ -1311,6 +2038,7 @@ export async function createBlockingEditor({
       marker.dataset.time = String(key.time);
       marker.dataset.index = String(index);
       marker.dataset.locked = bounds?.locked ? "1" : "0";
+      marker.dataset.selected = key === state.selectedKey ? "1" : "0";
       marker.title = bounds?.locked
         ? `${(key.time * durationSec).toFixed(2)}s · drag inward to leave a hold at the shot's ${index === 0 ? "start" : "end"}`
         : `${(key.time * durationSec).toFixed(2)}s · drag to retime this key`;
@@ -1349,6 +2077,7 @@ export async function createBlockingEditor({
       if (existing >= 0) keys[existing] = entry;
       else keys.push(entry);
       keys.sort((a, b) => a.time - b.time);
+      state.selectedKey = entry;
     } else {
       const object = state.scene.objects[state.selected];
       if (!object) return;
@@ -1381,6 +2110,7 @@ export async function createBlockingEditor({
       }
       object.path = path;
       object.pos = [...path[0].pos];
+      state.selectedKey = entry;
     }
     drawKeys();
     refreshInspector();
@@ -1431,15 +2161,23 @@ export async function createBlockingEditor({
         setStatus("This shot has no generated setup to restore.");
         return;
       }
+      const restored = normalizeBlockingScene(next);
+      // An untouched shot is already at its generated setup: Reset says so
+      // instead of adding an empty Undo step.
+      if (JSON.stringify(restored) === JSON.stringify(state.scene)) {
+        setStatus("This shot is already at its generated setup.");
+        return;
+      }
       snapshot();
-      state.scene = normalizeBlockingScene(next);
+      state.scene = restored;
+      state.selectedKey = null;
       selectDefaultObject(0);
-      state.t = clamp(state.t, 0, 1);
+      state.t = 0;
       rebuildObjects();
       refreshInspector();
       drawKeys();
-      commit();
-      setStatus("Setup restored from the shot list; Undo brings your staging back.");
+      commit({ restored: true });
+      setStatus("Setup restored to its generated state; Undo brings your staging back.");
     } catch (error) {
       setStatus(`Reset failed: ${error?.message || error}`);
       console.warn("[FilmAuteurStudio] blocking reset failed", error);
@@ -1452,17 +2190,25 @@ export async function createBlockingEditor({
     if (state.track === "camera") {
       const keys = state.scene.keyframes;
       if (keys.length <= 2) return;
-      const index = nearestKey(keys.map((key) => key.time), state.t);
+      const chosen = selectedKeyOf(keys);
+      const index = chosen ? keys.indexOf(chosen) : nearestKey(
+        keys.map((key) => key.time), state.t,
+      );
       if (index < 0 || index === 0 || index === keys.length - 1) return;
       snapshot();
       keys.splice(index, 1);
+      state.selectedKey = null;
     } else {
       const object = state.scene.objects[state.selected];
       if (!object || !Array.isArray(object.path) || object.path.length <= 2) return;
-      const index = nearestKey(object.path.map((key) => key.time), state.t);
+      const chosen = selectedKeyOf(object.path);
+      const index = chosen ? object.path.indexOf(chosen) : nearestKey(
+        object.path.map((key) => key.time), state.t,
+      );
       if (index <= 0 || index === object.path.length - 1) return;
       snapshot();
       object.path.splice(index, 1);
+      state.selectedKey = null;
     }
     drawKeys();
     refreshInspector();
@@ -1527,7 +2273,7 @@ export async function createBlockingEditor({
     addField("Pitch°", Math.round(pose.pitch * 180 / Math.PI), 5, (next, value) => {
       next.pitch = round3(clamp((Number(value) || 0) * Math.PI / 180, -1.45, 1.45));
     });
-    const fovInput = addField("FOV", Math.round(pose.fov), 1, (next, value) => {
+    const fovInput =     addField("FOV", Math.round(pose.fov), 1, (next, value) => {
       next.fov = round3(clamp(Number(value) || 45, 18, 90));
     });
     fovInput.min = "18";
@@ -1537,6 +2283,102 @@ export async function createBlockingEditor({
     camHint.textContent = "Drag the rig in Top/Side; keys go on the Camera track";
     camRow.appendChild(camHint);
     inspector.appendChild(camRow);
+
+    // A 360 capture can stand behind this shot as an optional backdrop, but a
+    // still picture cannot follow a moving lens: the camera may travel 0.5 m
+    // and turn 5 degrees from its first key. The row states that limit, the
+    // shot's own numbers and whether the picture is drawn right now.
+    const backdrop = blockingBackdrop(state.scene.env);
+    const backdropRow = document.createElement("div");
+    backdropRow.className = "h3t-blocking-row h3t-blocking-backdrop";
+    const backdropLabel = document.createElement("b");
+    backdropLabel.textContent = "360 backdrop";
+    backdropRow.appendChild(backdropLabel);
+    if (backdrop) {
+      const name = document.createElement("span");
+      name.className = "h3t-blocking-prop";
+      name.textContent = backdrop.image.split(/[\\/]/).pop() || "360 capture";
+      name.title = backdrop.image;
+      backdropRow.appendChild(name);
+      const yawWrap = document.createElement("label");
+      yawWrap.className = "h3t-blocking-field";
+      yawWrap.textContent = "Yaw°";
+      const yawInput = document.createElement("input");
+      yawInput.type = "number";
+      yawInput.step = "5";
+      yawInput.value = String(Math.round((backdrop.yaw || 0) * 180 / Math.PI));
+      yawInput.addEventListener("change", () => {
+        snapshot();
+        state.scene.env.backdrop = {
+          image: backdrop.image,
+          yaw: round3(clamp(
+            (Number(yawInput.value) || 0) * Math.PI / 180,
+            -Math.PI * 2, Math.PI * 2,
+          )),
+        };
+        refreshBackdrop();
+        draw();
+        commit();
+      });
+      yawWrap.appendChild(yawInput);
+      backdropRow.appendChild(yawWrap);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "h3t-blocking-del";
+      remove.textContent = "Remove";
+      remove.title = "Stop drawing the 360 capture behind this shot";
+      remove.addEventListener("click", () => {
+        snapshot();
+        delete state.scene.env.backdrop;
+        refreshBackdrop();
+        refreshInspector();
+        draw();
+        commit();
+      });
+      backdropRow.appendChild(remove);
+    } else {
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "h3t-blocking-mesh-import";
+      pick.textContent = "Import 360…";
+      pick.title = "Copy a 360 capture into this project and stand it behind this shot";
+      pick.disabled = !(backdropSource && typeof backdropSource.importFile === "function");
+      pick.addEventListener("click", async () => {
+        if (!backdropSource || typeof backdropSource.importFile !== "function") {
+          setStatus("Importing a 360 capture needs this project saved to a folder.");
+          return;
+        }
+        pick.disabled = true;
+        setStatus("Importing the 360 capture…");
+        try {
+          const path = await backdropSource.importFile();
+          if (!path) {
+            setStatus("No 360 capture was imported.");
+            return;
+          }
+          snapshot();
+          state.scene.env.backdrop = {
+            image: String(path).slice(0, 1024), yaw: 0,
+          };
+          await requestBackdrop();
+          refreshInspector();
+          draw();
+          commit();
+          setStatus("360 capture imported; it is drawn while this shot stays locked off.");
+        } catch (error) {
+          setStatus(`Could not import the 360 capture: ${error?.message || error}`);
+        } finally {
+          pick.disabled = false;
+        }
+      });
+      backdropRow.appendChild(pick);
+    }
+    const backdropNote = document.createElement("span");
+    backdropNote.className = "h3t-blocking-note";
+    backdropNote.textContent = backdropNoteText();
+    backdropNoteEl = backdropNote;
+    backdropRow.appendChild(backdropNote);
+    inspector.appendChild(backdropRow);
 
     // Adding is always offered, even to an empty set: the shot list's own
     // staging is a start, not a limit.
@@ -1671,6 +2513,65 @@ export async function createBlockingEditor({
 
     row.append(name, kind, ...fields, yawWrap, color, del);
     inspector.appendChild(row);
+
+    // A hero prop is a hand-made .glb. The path is editable, so a mesh already
+    // in the project can be named again; Import copies a picked file into the
+    // project's meshes folder and names it here.
+    if (object.kind === "mesh") {
+      const meshRow = document.createElement("div");
+      meshRow.className = "h3t-blocking-row";
+      const meshWrap = document.createElement("label");
+      meshWrap.className = "h3t-blocking-field h3t-blocking-mesh";
+      meshWrap.textContent = "Mesh";
+      const meshPath = document.createElement("input");
+      meshPath.type = "text";
+      meshPath.value = object.mesh || "";
+      meshPath.placeholder = "hero_car.glb";
+      meshPath.title = "The .glb file this prop draws";
+      meshPath.addEventListener("change", () => {
+        snapshot();
+        const next = meshPath.value.trim();
+        if (next) object.mesh = next.slice(0, 512);
+        else delete object.mesh;
+        rebuildObjects();
+        commit();
+      });
+      meshWrap.appendChild(meshPath);
+      const importButton = document.createElement("button");
+      importButton.type = "button";
+      importButton.className = "h3t-blocking-mesh-import";
+      importButton.textContent = "Import .glb…";
+      importButton.title = "Copy a hand-made .glb into this project and draw it";
+      importButton.addEventListener("click", async () => {
+        if (!meshSource || typeof meshSource.importFile !== "function") {
+          setStatus("Importing a mesh needs this project saved to a folder.");
+          return;
+        }
+        importButton.disabled = true;
+        setStatus("Importing the mesh…");
+        try {
+          const path = await meshSource.importFile();
+          if (!path) {
+            setStatus("No mesh was imported.");
+            return;
+          }
+          snapshot();
+          object.mesh = String(path).slice(0, 512);
+          importButton.textContent = "Loading…";
+          await loadBlockingMesh(object.mesh, meshSource.fetchBytes);
+          rebuildObjects();
+          refreshInspector();
+          commit();
+          setStatus("Hero mesh imported.");
+        } catch (error) {
+          setStatus(`Could not import the mesh: ${error?.message || error}`);
+        } finally {
+          importButton.disabled = false;
+        }
+      });
+      meshRow.append(meshWrap, importButton);
+      inspector.appendChild(meshRow);
+    }
 
     // A project prop shows its picked stand-in here, on the object it staged.
     // The pick is saved exactly like the Assets tab's picker, so either place
@@ -1862,6 +2763,7 @@ export async function createBlockingEditor({
   }
 
   function applyGizmoTranslation(base, key, axis, delta) {
+    noteDragPoint();
     const pos = [...base.pos];
     const direction = axisDirs[axis];
     pos[0] = round3(pos[0] + direction.x * delta);
@@ -1879,6 +2781,7 @@ export async function createBlockingEditor({
   }
 
   function applyGizmoRotation(base, key, axis, delta) {
+    noteDragPoint();
     let yaw = base.yaw;
     let pitch = base.pitch;
     if (axis === "y") yaw = wrapAngle(yaw + delta);
@@ -1914,6 +2817,7 @@ export async function createBlockingEditor({
   }
 
   function moveObject(view, ray, object) {
+    noteDragPoint();
     if (view === "top") {
       planes.top.constant = -objectAt(object, state.t).pos[1];
       const hit = new THREE.Vector3();
@@ -1945,7 +2849,8 @@ export async function createBlockingEditor({
     canvas.setPointerCapture?.(event.pointerId);
     const hit = pick(event);
     if (!hit) return;
-    snapshot();
+    // Selecting is not an edit: it must not fill Undo or clear Redo. A drag
+    // records its history step on its first real move.
     if (hit.gizmo) {
       if (beginGizmoDrag(hit, hit.ray)) {
         refreshInspector();
@@ -2001,10 +2906,21 @@ export async function createBlockingEditor({
     if (object) moveObject(state.dragging.view, raycaster.ray, object);
   });
   const endDrag = () => {
-    if (!state.dragging) return;
+    const drag = state.dragging;
+    if (!drag) return;
     state.dragging = null;
     canvas.style.cursor = "default";
     hint.textContent = "Click to select; drag actors, the camera, or a gizmo handle in Top/Side";
+    // A drag that put everything back where it started leaves no history
+    // step and keeps the Redo branch it found.
+    if (drag.historyTaken) {
+      if (JSON.stringify(state.scene) === drag.history
+          && state.undo[state.undo.length - 1] === drag.history) {
+        state.undo.pop();
+        state.redo = Array.isArray(drag.redo) ? drag.redo : state.redo;
+      }
+      refreshHistoryButtons();
+    }
     commit();
   };
   canvas.addEventListener("pointerup", endDrag);
@@ -2013,8 +2929,7 @@ export async function createBlockingEditor({
   trackWrap.addEventListener("pointerdown", (event) => {
     const rect = trackWrap.getBoundingClientRect();
     const setFromEvent = (clientX) => {
-      state.t = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-      drawKeys();
+      setPlayhead((clientX - rect.left) / Math.max(1, rect.width));
     };
     setFromEvent(event.clientX);
     trackWrap.setPointerCapture?.(event.pointerId);
@@ -2032,14 +2947,23 @@ export async function createBlockingEditor({
     if (!marker) return;
     event.preventDefault();
     event.stopPropagation();
+    // Keep the keyboard shortcuts on this editor after a key click: a marker
+    // is a span, so the focus would otherwise fall back to the page.
+    rootEl.focus();
     const key = marker._blockingKey;
     if (!key) return;
     if (state.playing) {
       state.playing = false;
       buttons.play.textContent = "▶ Play";
     }
+    // A clicked key becomes the selected key: the playhead snaps to it, its
+    // pose fills the inspector, and every edit goes to this key until the
+    // playhead moves off it.
+    state.selectedKey = key;
     state.t = clamp(Number(key.time) || 0, 0, 1);
-    paintPlayhead();
+    drawKeys();
+    refreshInspector();
+    hint.textContent = `Key selected at ${(state.t * durationSec).toFixed(2)}s; edits write to this key`;
     const active = activeKeys();
     const drag = blockingKeyDrag(active, key);
     if (!drag) return;
@@ -2063,7 +2987,6 @@ export async function createBlockingEditor({
         hint.textContent = "That end key has no room for a hold";
         return;
       }
-      hint.textContent = `Drag inward to leave a hold at the shot's ${edge === 0 ? "start" : "end"}`;
     } else if (high <= low) {
       hint.textContent = "That key is too close to its neighbours to retime";
       return;
@@ -2086,6 +3009,7 @@ export async function createBlockingEditor({
             ? raw > Number(key.time) + 0.0005
             : raw < Number(key.time) - 0.0005;
           if (!inward) return;
+          hint.textContent = `Drag inward to leave a hold at the shot's ${edge === 0 ? "start" : "end"}`;
           snapshot();
           active.push({
             ...key, time: edge === 0 ? 0 : 1, pos: [...key.pos],
@@ -2122,6 +3046,7 @@ export async function createBlockingEditor({
 
   buttons.play.addEventListener("click", () => {
     state.playing = !state.playing;
+    if (state.playing) state.selectedKey = null;
     drawKeys();
   });
   buttons.key.addEventListener("click", addKey);
@@ -2144,6 +3069,7 @@ export async function createBlockingEditor({
     try {
       snapshot();
       state.scene = normalizeBlockingScene(JSON.parse(await file.text()));
+      state.selectedKey = null;
       selectDefaultObject(0);
       rebuildObjects();
       refreshInspector();
@@ -2168,15 +3094,14 @@ export async function createBlockingEditor({
     } else if (event.key === " ") {
       event.preventDefault();
       state.playing = !state.playing;
+      if (state.playing) state.selectedKey = null;
       drawKeys();
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
-      state.t = clamp(state.t - 1 / Math.max(2, Math.round(durationSec * 24)), 0, 1);
-      drawKeys();
+      setPlayhead(state.t - 1 / Math.max(2, Math.round(durationSec * 24)));
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      state.t = clamp(state.t + 1 / Math.max(2, Math.round(durationSec * 24)), 0, 1);
-      drawKeys();
+      setPlayhead(state.t + 1 / Math.max(2, Math.round(durationSec * 24)));
     }
   };
   rootEl.tabIndex = 0;
@@ -2201,12 +3126,14 @@ export async function createBlockingEditor({
   rebuildObjects();
   refreshInspector();
   drawKeys();
+  refreshHistoryButtons();
   resize();
   raf = requestAnimationFrame(tick);
 
   return {
     setScene(next, options = {}) {
       state.scene = normalizeBlockingScene(next);
+      state.selectedKey = null;
       selectDefaultObject(Number(options.selected) || 0);
       state.t = clamp(Number(state.t) || 0, 0, 1);
       state.undo.length = 0;
@@ -2214,6 +3141,7 @@ export async function createBlockingEditor({
       rebuildObjects();
       refreshInspector();
       drawKeys();
+      refreshHistoryButtons();
       resize();
     },
     getScene() {

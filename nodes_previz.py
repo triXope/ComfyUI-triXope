@@ -2,9 +2,14 @@
 
 The Blocking tab and the studio both speak one scene format::
 
-    {"env": {"interior": bool, "skyColor": "#rrggbb",
-             "groundColor": "#rrggbb", "keyLightColor": "#rrggbb"},
+    {"env": {"interior": bool, "room": {"width", "back", "front", "height",
+                                   "doorWidth", "doorHeight", "doorOffset",
+                                   "color"},
+             "backdrop": {"image": "360.jpg", "yaw": 0.0},
+             "skyColor": "#rrggbb", "groundColor": "#rrggbb",
+             "keyLightColor": "#rrggbb"},
      "objects": [{"name", "kind", "pos", "yaw", "pitch", "scale", "color",
+                  "mesh": "hero_prop.glb",
                   "path": [{"time", "pos", "yaw", "pitch"}]}],
      "keyframes": [{"time", "pos", "yaw", "pitch", "fov"}]}
 
@@ -22,7 +27,9 @@ alone so the studio does not need the previz node in the graph.
 import hashlib
 import json
 import math
+import os
 import re
+import struct
 
 import numpy as np
 
@@ -30,11 +37,56 @@ import numpy as np
 #: resizes the depth pass to the shot's H3 size before the control VAE sees it.
 PREVIZ_WIDTH = 1280
 PREVIZ_FPS = 24.0
-KINDS = ("character", "quadruped", "box", "cylinder", "tree", "dodeca", "cone")
+KINDS = ("character", "quadruped", "box", "cylinder", "tree", "dodeca",
+         "cone", "mesh")
 # One scene stops at this many objects. A large place set plus its cast fits
 # well inside it, and the editor uses the same number (MAX_BLOCKING_OBJECTS in
 # js/film_auteur_blocking.js), so what you edit is what renders.
 MAX_SCENE_OBJECTS = 128
+
+# The room shell every interior shot stands in: walls and a doorway, as boxes
+# both renderers draw from the scene's ``env["room"]``. There is no ceiling
+# and no fourth wall, so an overhead angle still sees the floor. A
+# room is environment, never an object: it cannot fill the object limit, be
+# picked in the editor or be hidden by a close lens. The numbers are the
+# room's footprint, not a camera's: ``width`` spans X around 0, ``back`` and
+# ``front`` are the Z planes, and ``height`` is the wall's top edge. The front
+# stays open, because the lens looks in through it, so a wide shot is never
+# walled off. The editor keeps the same table (DEFAULT_ROOM in
+# js/film_auteur_blocking.js), so the stage and the depth pass agree.
+DEFAULT_ROOM = {
+    "width": 16.0, "back": -6.5, "front": 9.0, "height": 3.4,
+    "doorWidth": 1.1, "doorHeight": 2.1, "doorOffset": 1.9,
+    "color": "#38424f",
+}
+ROOM_LIMITS = {
+    "width": (2.0, 40.0), "back": (-30.0, -1.0), "front": (1.0, 40.0),
+    "height": (2.0, 12.0),
+}
+# A place's own words pick its room. The first match wins, so a specific place
+# ("warehouse") beats a generic one ("room"), and the shot's heading, its
+# location names and the place's plate all count as place words.
+# A 360 capture may stand behind a locked-off shot: a flat picture on a
+# sphere at the camera's first mark. The picture cannot follow a moving lens
+# without swinging against the set, so the keys may travel this far and turn
+# this much and no further. Both the depth pass's colour frame and the
+# Blocking tab use these numbers (BACKDROP_MAX_TRAVEL and
+# BACKDROP_MAX_TURN_DEG in js/film_auteur_blocking.js).
+BACKDROP_MAX_TRAVEL_M = 0.5
+BACKDROP_MAX_TURN_DEG = 5.0
+BACKDROP_IMAGE_MAX = (2048, 1024)
+ROOM_PRESETS = (
+    (r"\b(warehouse|hangar|factory|mill|depot|gym|arena|church|cathedral"
+     r"|chapel|station|terminal|theatre|theater|loft|barn|garage|gallery"
+     r"|museum|ballroom|dance\s+hall)\b",
+     (24.0, -10.0, 13.0, 7.5, "#4b4a45")),
+    (r"\b(corridor|hallway|passage|tunnel|stairwell|staircase|alley|lift"
+     r"|elevator|vestibule)\b",
+     (4.4, -9.0, 10.0, 2.8, "#59606a")),
+    (r"\b(kitchen|bathroom|bedroom|office|study|cell|closet|cabin|tent|diner"
+     r"|shop|store|laundromat|classroom|lab|apartment|flat)\b",
+     (8.0, -4.5, 7.0, 2.8, "#6b6257")),
+)
 
 # The studio's camera module owns the wording the shot list plans with, so the
 # blocking builder reads the same size and angle from the camera phrase instead
@@ -84,15 +136,19 @@ _FRAME_SIDE = re.compile(
 )
 
 
-def _shot_camera_size(text):
-    """Canonical shot size for a camera phrase, medium when it names none."""
+def _named_shot_camera_size(text):
+    """The shot size a camera phrase names, or ``""`` when it names none.
+
+    A named size is the shot list's framing, not a suggestion: a close-up
+    crops the set by design. The fallback medium is the only framing that
+    carries no shot-list word, so it is the only one the set-fit guard may
+    widen.
+    """
     low = str(text or "").lower()
     if _camera_size is not None:
         try:
             size, match = _camera_size(text)
-            # A no-match medium falls through so wording the shared table does
-            # not carry (portrait, waist-up, full-length) is framed here.
-            if size != "medium" or match is not None:
+            if match is not None:
                 return size
         except Exception:
             pass
@@ -109,7 +165,12 @@ def _shot_camera_size(text):
     for name, pattern in _CAMERA_SIZE_FALLBACK:
         if re.search(pattern, low):
             return name
-    return "medium"
+    return ""
+
+
+def _shot_camera_size(text):
+    """Canonical shot size for a camera phrase, medium when it names none."""
+    return _named_shot_camera_size(text) or "medium"
 
 
 def _shot_camera_angle(text):
@@ -171,6 +232,10 @@ def _hex_color(value, default="#4ea8de"):
 
 
 def _default_scale(kind):
+    if kind == "mesh":
+        # A hero mesh is fitted into this box and then scaled to the real size
+        # the shot needs, so the default is a person-sized prop.
+        return [1.5, 1.5, 1.5]
     if kind == "character":
         return [0.65, 1.75, 0.45]
     if kind == "quadruped":
@@ -225,6 +290,13 @@ def normalize_scene(scene):
         "groundColor": _hex_color(env_in.get("groundColor"), "#1f2937"),
         "keyLightColor": _hex_color(env_in.get("keyLightColor"), "#ffffff"),
     }
+    if env["interior"]:
+        # Every interior shot stands in a room. A scene saved before rooms
+        # existed gets the default one, so an actor never floats in a skybox.
+        env["room"] = _room_env(env_in.get("room"))
+    backdrop = _backdrop_env(env_in.get("backdrop"))
+    if backdrop:
+        env["backdrop"] = backdrop
     objects = []
     for index, item in enumerate(scene.get("objects") or []):
         if len(objects) >= MAX_SCENE_OBJECTS:
@@ -242,7 +314,7 @@ def normalize_scene(scene):
         yaw = round(_clamp(item.get("yaw", 0.0), -math.pi * 2, math.pi * 2), 4)
         pitch = round(_clamp(item.get("pitch", 0.0), -1.45, 1.45), 4)
         scale = [
-            round(_clamp(axis, 0.15, 12.0), 4)
+            round(_clamp(axis, 0.15, 40.0), 4)
             for axis in _vec3(item.get("scale"), default_scale)
         ]
         entry = {
@@ -267,6 +339,12 @@ def normalize_scene(scene):
             label = derived if derived != entry["name"] else ""
         if label:
             entry["label"] = label
+        # A hand-made hero prop, by the path of its .glb file. Only a "mesh"
+        # object reads it; a file that cannot be read draws the plain box, so
+        # the editor and the depth pass never disagree on a silhouette.
+        mesh_path = str(item.get("mesh") or "").strip()[:512]
+        if mesh_path:
+            entry["mesh"] = mesh_path
         # The project prop this object stands for, when the shot names one.
         # Both renderers ignore it; the Blocking tab reads it back to show the
         # prop's picked stand-in and to change it from the object itself.
@@ -343,6 +421,11 @@ def scene_fingerprints(scene):
     edit can keep its keys while taking a newly generated staging.
     """
     scene = normalize_scene(scene)
+    # The room shell is set dressing the place decides, not a stand-in the
+    # director moves. A room that changes with its place must not look like a
+    # prop edit, and a baseline stored before rooms existed must still match.
+    if isinstance(scene.get("env"), dict):
+        scene["env"].pop("room", None)
 
     def canonical(value):
         # The editor's JSON has 0 where Python normalisation has -0.0; the
@@ -407,7 +490,7 @@ _PROP_LEXICON = (
     (r"\b(sofas?|couches?|couch)\b", "Sofa", "box", [2.0, 0.85, 0.9], "#d97706"),
     (r"\b(thrones?)\b", "Throne", "box", [1.0, 1.3, 0.8], "#d97706"),
     (r"\b(beds?)\b", "Bed", "box", [1.5, 0.6, 2.0], "#a78bfa"),
-    (r"\b(trees?|pines?|oaks?|palms?|bush|bushes)\b", "Tree", "tree", [1.6, 3.6, 1.6], "#22c55e"),
+    (r"\b(trees?|pines?|oaks?|palms?|willows?|bush|bushes)\b", "Tree", "tree", [1.6, 3.6, 1.6], "#22c55e"),
     (r"\b(fungus|fungi|funguses|mushrooms?|toadstools?|lichen)\b",
      "Fungus", "dodeca", [1.3, 1.0, 1.3], "#f59e0b"),
     (r"\b(streetlamps?|lamps?|lanterns?|pillars?|columns?|lighthouses?|towers?)\b",
@@ -690,6 +773,7 @@ def _prop_groups(text, cast=None):
         matches = [
             match for match in re.finditer(pattern, text)
             if not _mention_is_negated(text, match)
+            and not _mention_is_collective(text, match)
         ]
         if not matches:
             continue
@@ -1024,7 +1108,9 @@ _TRAVEL_VERBS = re.compile(
     r"|comes?|coming|strolls?|strolling|dashes?|dashing|sprints?|sprinting"
     r"|flees?|fleeing|chases?|chasing|hurries?|hurrying"
     r"|crawls?|crawling|limps?|limping|skips?|skipping|storms?|storming"
-    r"|wades?|wading|swims?|swimming|slides?|sliding)\b"
+    r"|wades?|wading|swims?|swimming|slides?|sliding"
+    r"|tiptoes?|tiptoeing|leaps?|leaping|glides?|gliding|bounds?|bounding"
+    r"|soars?|soaring|flies?|flying|floats?|floating|launch(?:es|ing)?)\b"
 )
 _LOOK_VERBS = re.compile(
     r"\b(looks?|looking|glances?|glancing|stares?|staring|watches?|watching"
@@ -1057,7 +1143,9 @@ _POSTURE_VERBS = re.compile(
     r"|bends?|bending|leans?|leaning|ducks?|ducking|hunches?|hunching"
     r"|sprawls?|sprawling)\b"
 )
-_JUMP_VERBS = re.compile(r"\b(jumps?|jumping|leaps?|leaping|hops?|hopping|vaults?)\b")
+_JUMP_VERBS = re.compile(
+    r"\b(jumps?|jumping|leaps?|leaping|hops?|hopping|vaults?|launch(?:es|ing)?)\b"
+)
 _FALL_VERBS = re.compile(
     r"\b(falls?|falling|collapses?|collapsing|drops? to|dropping to|slumps?"
     r"|slumping|trips?|tripping|stumbles?|stumbling|slips?|slipping"
@@ -1104,14 +1192,16 @@ _STAND_VERBS = re.compile(
     r"|(?:gets?|getting|got) up"
     r"|(?:gets?|getting|got) to (?:his|her|their|its) feet)\b"
 )
-#: Verbs that switch the body pose on a beat. A beat without one keeps the
-#: pose it holds, so a turn or a look never stands a seated actor up. A stand
-#: or get-up beat must switch, or the actor stays seated to the cut.
+#: Verbs that switch the body pose on a beat. It is the union of the action
+#: families, so a travel verb the lexicon knows ("tiptoes", "glides", "bounds")
+#: walks instead of leaving the actor sliding in a standing pose. A beat
+#: without one keeps the pose it holds, so a turn or a look never stands a
+#: seated actor up. A fall is checked separately: "her hair falls" does not
+#: switch the pose.
 _BEAT_POSE_VERBS = re.compile(
-    r"\b(sits?|sitting|seated|sat|kneels?|kneeling|knelt|crouches?"
-    r"|crouching|squats?|squatting|lies?|lying|lays?|laying|jumps?"
-    r"|jumping|leaps?|leaping|climbs?|climbing|dances?|dancing|runs?"
-    r"|running|walks?|walking)\b|" + _STAND_VERBS.pattern
+    "|".join(pattern.pattern for pattern in (
+        _POSTURE_VERBS, _TRAVEL_VERBS, _JUMP_VERBS, _DANCE_VERBS, _STAND_VERBS,
+    ))
 )
 
 
@@ -1119,6 +1209,60 @@ def _pose_name(value):
     """A valid pose name, or "" when the value is absent or unknown."""
     text = str(value or "").strip().lower()
     return text if text in POSE_NAMES else ""
+
+
+#: Things that move in a shot without being the actor's body. "Her flame-red
+#: hair falls past her waist" is a description, not a fall, and must not lay
+#: the stand-in flat on that beat. A clause whose subject is one of these is
+#: scenery, so its fall or lie verb is not the character's action.
+_SCENERY_SUBJECTS = re.compile(
+    r"\b(hair|mane|locks|curls|braid|braids|rain|snow|sleet|hail|light|sunlight"
+    r"|moonlight|daylight|shadow|shadows|leaf|leaves|petal|petals|blossom|blossoms"
+    r"|dust|ash|ashes|ember|embers|spark|sparks|spore|spores|water|tear|tears"
+    r"|mist|fog|smoke|steam|silence|night|darkness|dusk|twilight|curtain|curtains"
+    r"|cloth|fabric|silk|cape|cloak|robe|tunic|skirt|veil|moss|glitter|dew"
+    r"|droplets?|strands?|beams?|glow|sun|moon|stars?|snowflakes?"
+    r"|needle|compass|dial|wheel|wheels|gear|gears|door|gate|sign"
+    r"|propeller|vane|coin|record|clock)\b"
+)
+
+
+def _subject_is_scenery(text, position):
+    """Whether the noun just before a verb is a thing, not the character."""
+    low = str(text or "")
+    start = max(
+        low.rfind(".", 0, position), low.rfind(";", 0, position),
+        low.rfind(",", 0, position), low.rfind(":", 0, position),
+    ) + 1
+    words = re.findall(r"[a-z']+", low[start:position])
+    return bool(words) and bool(_SCENERY_SUBJECTS.search(" ".join(words[-3:])))
+
+
+def _falls_with_body(text):
+    """Whether a fall verb in the window belongs to the actor's own body."""
+    low = str(text or "").lower()
+    return any(
+        not _subject_is_scenery(low, match.start())
+        for match in _FALL_VERBS.finditer(low)
+    )
+
+
+def _lies_with_body(text):
+    """Whether a lie verb in the window belongs to the actor's own body."""
+    low = str(text or "").lower()
+    return any(
+        not _subject_is_scenery(low, match.start())
+        for match in _LIE_VERBS.finditer(low)
+    )
+
+
+def _turns_with_body(text):
+    """Whether a turn verb in the window is the actor's, not a compass needle."""
+    low = str(text or "").lower()
+    return any(
+        not _subject_is_scenery(low, match.start())
+        for match in _TURN_VERBS.finditer(low)
+    )
 
 
 def _pose_from_action(window, quadruped=False):
@@ -1130,7 +1274,7 @@ def _pose_from_action(window, quadruped=False):
     frame; ``_action_path`` keeps the entry standing in that case.
     """
     low = str(window or "").lower()
-    if _LIE_VERBS.search(low):
+    if _LIE_VERBS.search(low) and _lies_with_body(low):
         return "lie"
     if _KNEEL_VERBS.search(low):
         return "kneel"
@@ -1364,15 +1508,24 @@ def _facing_yaw(dx, dz):
     return math.atan2(float(dx), float(dz))
 
 
-def _action_path(window, start, start_side=0.0, end_side=0.0, quadruped=False):
+def _action_path(window, start, start_side=0.0, end_side=0.0, quadruped=False,
+                 base_yaw=0.0, base_pitch=0.0):
     """One character's action over the shot, read from its own sentence.
 
     Returns the path and the prop label the walk heads for (if any). The path
     always starts at time 0 and ends at time 1, so the editor's normaliser and
     the spline sampler see a complete move. A clause with no action still gets
     a small weight shift rather than a frozen cast member.
+
+    ``base_yaw`` and ``base_pitch`` are the facing and lean the body already
+    holds. A walk still heads where the line sends it, but a look, a turn, a
+    posture or a silent clause adds to this facing instead of snapping back
+    to zero. A beat pass reads one beat at a time, so a reset here spun a
+    walking actor round to camera between every pair of beats.
     """
     low = str(window or "").lower()
+    base_yaw = float(base_yaw or 0.0)
+    base_pitch = float(base_pitch or 0.0)
     pos = [float(start[0]), float(start[1]), float(start[2])]
     if start_side:
         pos[0] = round(float(start_side) * 1.15, 2)
@@ -1385,11 +1538,12 @@ def _action_path(window, start, start_side=0.0, end_side=0.0, quadruped=False):
     )
     start_pose = action_pose if settled else "stand"
     keys = [{"time": 0.0, "pos": [round(value, 3) for value in pos],
-             "yaw": 0.0, "pitch": 0.0, "pose": start_pose}]
+             "yaw": round(base_yaw, 3), "pitch": round(base_pitch, 3),
+             "pose": start_pose}]
     destination = None
     move = _TRAVEL_VERBS.search(low)
     posture = _POSTURE_VERBS.search(low)
-    turn = _TURN_VERBS.search(low)
+    turn = _TURN_VERBS.search(low) if _turns_with_body(low) else None
     look = _LOOK_VERBS.search(low)
     gesture = _GESTURE_VERBS.search(low)
     jump = _JUMP_VERBS.search(low)
@@ -1399,31 +1553,34 @@ def _action_path(window, start, start_side=0.0, end_side=0.0, quadruped=False):
     move_pose = ("run" if _RUN_VERBS.search(low)
                  else "climb" if _CLIMB_VERBS.search(low) else "walk")
 
-    def add(time, position, yaw=0.0, pitch=0.0, pose_name=None):
+    def add(time, position, yaw=None, pitch=None, pose_name=None):
         keys.append({
             "time": round(float(time), 3),
             "pos": [round(float(value), 3) for value in position],
-            "yaw": round(float(yaw), 3),
-            "pitch": round(float(pitch), 3),
+            "yaw": round(base_yaw if yaw is None else float(yaw), 3),
+            "pitch": round(base_pitch if pitch is None else float(pitch), 3),
             "pose": _pose_name(pose_name) or action_pose,
         })
 
     if jump:
         height = 0.30 if quadruped else 0.55
-        add(0.32, [pos[0], pos[1] + height, pos[2]], 0.0, -0.08,
-            pose_name="jump")
-        add(0.58, [pos[0], pos[1], pos[2] - 0.35], 0.0, 0.0,
+        # A leap or a launch also travels; a plain jump leaves and lands on
+        # the same mark. The forward mark is what a tracking camera follows.
+        forward = -0.9 if move else 0.0
+        add(0.32, [pos[0], pos[1] + height, pos[2] + forward * 0.5], None,
+            base_pitch - 0.08, pose_name="jump")
+        add(0.58, [pos[0], pos[1], pos[2] + forward], None, None,
             pose_name="stand")
-    elif fall:
-        add(0.55, [pos[0], pos[1] + 0.16, pos[2]], 0.0, 0.95,
+    elif fall and _falls_with_body(low):
+        add(0.55, [pos[0], pos[1] + 0.16, pos[2]], None, base_pitch + 0.95,
             pose_name="stand")
-        add(0.82, [pos[0], max(0.12, pos[1] + 0.09), pos[2]], 0.0, 1.30,
-            pose_name="lie")
+        add(0.82, [pos[0], max(0.12, pos[1] + 0.09), pos[2]], None,
+            base_pitch + 1.30, pose_name="lie")
     elif action_pose == "lie":
         # Lying is the standing body turned down around its feet. The small
         # lift keeps the back off the floor instead of sinking into it.
-        add(0.62, [pos[0], max(0.12, pos[1]), pos[2]], 0.0, 1.30,
-            pose_name="lie")
+        add(0.62, [pos[0], max(0.12, pos[1]), pos[2]], None,
+            base_pitch + 1.30, pose_name="lie")
     elif move:
         destination = _destination_in(low)
         toward_camera = bool(re.search(
@@ -1485,33 +1642,35 @@ def _action_path(window, start, start_side=0.0, end_side=0.0, quadruped=False):
             add(0.90, end, end_yaw, end_pitch, pose_name=end_pose)
     elif posture:
         drop = 0.18 if quadruped else 0.10
-        add(0.62, [pos[0], max(0.0, pos[1] - drop), pos[2]], 0.0, 0.16,
-            pose_name=action_pose)
+        add(0.62, [pos[0], max(0.0, pos[1] - drop), pos[2]], None,
+            base_pitch + 0.16, pose_name=action_pose)
     elif turn:
         direction = -1.0 if re.search(r"\b(right|clockwise)\b", low) else 1.0
-        add(0.65, pos, 0.85 * direction, 0.0)
+        add(0.65, pos, base_yaw + 0.85 * direction)
     elif look:
-        add(0.60, pos, _look_yaw(low, 0.0), _look_pitch(low, 0.0))
+        add(0.60, pos, _look_yaw(low, base_yaw), _look_pitch(low, base_pitch))
     elif gesture:
         add(0.35, [pos[0], pos[1] + 0.03, pos[2]],
-            -0.18 if re.search(r"\bleft\b", low) else 0.18, 0.08)
-        add(0.70, [pos[0], pos[1] + 0.02, pos[2]], 0.06, 0.04)
+            base_yaw + (-0.18 if re.search(r"\bleft\b", low) else 0.18),
+            base_pitch + 0.08)
+        add(0.70, [pos[0], pos[1] + 0.02, pos[2]], base_yaw + 0.06,
+            base_pitch + 0.04)
     elif dance:
         sway = 0.16 if quadruped else 0.28
-        add(0.28, [pos[0] - sway, pos[1], pos[2]], -0.35, 0.0,
-            pose_name="dance")
-        add(0.55, [pos[0] + sway, pos[1], pos[2]], 0.35, 0.0,
-            pose_name="dance")
-        add(0.82, [pos[0] - sway * 0.5, pos[1], pos[2]], -0.18, 0.0,
-            pose_name="dance")
-        add(1.0, keys[0]["pos"], 0.0, 0.0, pose_name="dance")
+        add(0.28, [pos[0] - sway, pos[1], pos[2]], base_yaw - 0.35,
+            base_pitch, pose_name="dance")
+        add(0.55, [pos[0] + sway, pos[1], pos[2]], base_yaw + 0.35,
+            base_pitch, pose_name="dance")
+        add(0.82, [pos[0] - sway * 0.5, pos[1], pos[2]], base_yaw - 0.18,
+            base_pitch, pose_name="dance")
+        add(1.0, keys[0]["pos"], base_yaw, base_pitch, pose_name="dance")
     elif fight:
-        add(0.30, [pos[0], pos[1], pos[2] - 0.45], 0.0, 0.10)
-        add(0.55, [pos[0], pos[1], pos[2] + 0.15], 0.0, 0.04)
+        add(0.30, [pos[0], pos[1], pos[2] - 0.45], None, base_pitch + 0.10)
+        add(0.55, [pos[0], pos[1], pos[2] + 0.15], None, base_pitch + 0.04)
     else:
         sway = 0.06 if quadruped else 0.10
-        add(0.5, [pos[0] + sway, pos[1], pos[2]], 0.05, 0.0)
-        add(1.0, keys[0]["pos"], 0.0, 0.0)
+        add(0.5, [pos[0] + sway, pos[1], pos[2]])
+        add(1.0, keys[0]["pos"])
 
     if ends_standing and float(keys[-1].get("time") or 0.0) < 0.85:
         # "Sits on the couch, then stands up" must not hold the seat to the
@@ -1522,7 +1681,7 @@ def _action_path(window, start, start_side=0.0, end_side=0.0, quadruped=False):
         up["pos"] = list(up["pos"])
         up["pos"][1] = float(keys[0]["pos"][1])
         up["yaw"] = float(keys[-1].get("yaw") or 0.0)
-        up["pitch"] = 0.0
+        up["pitch"] = base_pitch
         up["pose"] = "stand"
         # Tag it: the seat pass moves this key, but never a stand beat that
         # lands on its own mark.
@@ -1709,6 +1868,24 @@ def _mention_is_negated(text, match):
     return bool(_NEGATED_MENTION_AFTER.search(after))
 
 
+_COLLECTIVE_MENTION_BEFORE = re.compile(
+    r"\b(?:every|each|all|any)\s+$", re.IGNORECASE,
+)
+
+
+def _mention_is_collective(text, match):
+    """Whether a prop word is set dressing rather than one staged object.
+
+    "Thick moss drape every branch" describes the woodland, not a branch the
+    shot stands on: staging one branch put a slab across the establishing
+    frame. A single, named branch still stages, so the altitude shots keep the
+    thing their actor stands on.
+    """
+    source = str(text or "")
+    before = source[max(0, match.start() - 40):match.start()]
+    return bool(_COLLECTIVE_MENTION_BEFORE.search(before))
+
+
 #: One beat stamp: ``[MM:SS.mmm]`` or a ``[start-end]`` range. The stamp
 #: carries a colon, so the beat sheet's ``[Shot 1]`` header is not a beat.
 _BEAT_STAMP_RE = re.compile(
@@ -1821,6 +1998,16 @@ def _apply_beat_timing(objects, beats, duration, start_state="", end_state=""):
         path = actor.get("path")
         first = path[0] if isinstance(path, list) and path else {}
         start = list(actor.get("pos") or first.get("pos") or [0.0, 0.0, 0.0])
+        original_path = path if isinstance(path, list) else []
+        # A beat at 0 that names travel describes the move the shot opens on,
+        # not an arrival already finished on frame 0. Keep the shot's own
+        # travel path and place the beat poses along it.
+        opening_travel = bool(
+            owned and float(owned[0]["time"]) <= 0.0
+            and _TRAVEL_VERBS.search(
+                _without_quoted_speech(owned[0]["text"]).lower()
+            )
+        )
         start_pose = _pose_name(first.get("pose") or actor.get("pose")) or "stand"
         keys = [{
             "time": 0.0, "pos": list(start),
@@ -1835,7 +2022,11 @@ def _apply_beat_timing(objects, beats, duration, start_state="", end_state=""):
         for beat in owned:
             body = _without_quoted_speech(beat["text"]).strip()
             texts.append(beat["text"])
-            mini, target = _action_path(body, mark, quadruped=quadruped)
+            mini, target = _action_path(
+                body, mark, quadruped=quadruped,
+                base_yaw=float(keys[-1].get("yaw") or 0.0),
+                base_pitch=float(keys[-1].get("pitch") or 0.0),
+            )
             pose = mini[-1]
             mark = list(pose["pos"])
             if target:
@@ -1845,12 +2036,25 @@ def _apply_beat_timing(objects, beats, duration, start_state="", end_state=""):
             # the pose. Reading the pose from the mini path alone would make
             # every turn stand a seated actor back up.
             beat_pose = _pose_name(pose.get("pose")) or start_pose
-            if not _BEAT_POSE_VERBS.search(body.lower()):
+            switches = bool(_BEAT_POSE_VERBS.search(body.lower())) or (
+                pose.get("pose") == "lie" and _falls_with_body(body)
+            )
+            if not switches:
                 beat_pose = keys[-1]["pose"]
+            key_pos = (
+                _object_mark_at({"path": original_path}, beat["time"])
+                if opening_travel else list(mark)
+            )
+            # A look, a posture and a walk lean the body by a few degrees. A
+            # chain of look beats must not add those up into a topple, so a
+            # beat that does not lie the actor down keeps a modest pitch.
+            key_pitch = float(pose.get("pitch") or 0.0)
+            if beat_pose != "lie":
+                key_pitch = max(-0.45, min(0.45, key_pitch))
             key = {
-                "time": beat["time"], "pos": list(mark),
+                "time": beat["time"], "pos": key_pos,
                 "yaw": float(pose.get("yaw") or 0.0),
-                "pitch": float(pose.get("pitch") or 0.0),
+                "pitch": key_pitch,
                 "pose": beat_pose,
             }
             if pose.get("_getup"):
@@ -1864,7 +2068,10 @@ def _apply_beat_timing(objects, beats, duration, start_state="", end_state=""):
             else:
                 keys.append(key)
         if keys[-1]["time"] < 1.0:
-            keys.append({**keys[-1], "time": 1.0})
+            final = {**keys[-1], "time": 1.0}
+            if opening_travel and original_path:
+                final["pos"] = _object_mark_at({"path": original_path}, 1.0)
+            keys.append(final)
         if actor is lead:
             # A frame-left to frame-right state still plays across the take.
             start_side = _frame_side(start_state)
@@ -3013,6 +3220,11 @@ def scene_layout(scene, text=None):
         pos = _layout_pos(obj.get("pos"))
         if pos is None:
             continue
+        # A floating piece is that shot's set, not the place's ground set.
+        # Carrying an elevated shot's branch put a slab in the air over every
+        # later shot of the place that plays on the floor.
+        if float(pos[1]) > 2.0:
+            continue
         # Two crates are two entries: key them by place order, not by label,
         # so one prop never replaces the other in the place set.
         counts[label] = counts.get(label, 0) + 1
@@ -3563,9 +3775,88 @@ def _subject_target(primary, norm_t):
     return mark
 
 
+def enforce_shot_framing(scene, camera):
+    """Correct a staged scene's lens and mark to the shot list's framing.
+
+    A text-model setup chooses its own lens and distance, so an "extreme wide"
+    can arrive at 40 degrees on a 20 metre mark while the shot list frames it
+    at 55 degrees and 14. The named size is the shot list's framing: its rung
+    distance and FOV are written onto every key, and each key is re-aimed at
+    the primary subject. The keys keep their own side of the subject and their
+    own height changes, so the written move still plays. A phrase that names
+    no size is left exactly as staged.
+    """
+    if not isinstance(scene, dict):
+        return scene
+    size = _named_shot_camera_size(camera)
+    if not size:
+        return scene
+    keys = [key for key in (scene.get("keyframes") or [])
+            if isinstance(key, dict)]
+    if not keys:
+        return scene
+    objects = [obj for obj in (scene.get("objects") or [])
+               if isinstance(obj, dict)]
+    characters = [
+        obj for obj in objects
+        if str(obj.get("kind") or "") in ("character", "quadruped")
+    ]
+    primary = characters[0] if characters else (objects[0] if objects else None)
+    if primary is None:
+        return scene
+    distance, fov = _CAMERA_FRAMES[size]
+    angle = _shot_camera_angle(camera)
+    if angle == "over-the-shoulder":
+        distance *= 0.82
+
+    def camera_height(subject):
+        eye = float(subject[1])
+        if angle == "low angle":
+            return max(0.45, eye - max(0.55, eye * 0.62))
+        if angle == "high angle":
+            return max(4.6, eye + 3.0)
+        if angle == "over-the-shoulder":
+            return eye + 0.08
+        if angle == "dutch angle":
+            return eye + 0.35
+        return eye
+
+    first = keys[0]
+    first_pos = first.get("pos") or [0.0, 1.6, 5.5]
+    try:
+        first_y = float(first_pos[1])
+    except (TypeError, ValueError, IndexError):
+        first_y = 1.6
+    for key in keys:
+        pos = key.get("pos") or [0.0, 1.6, 5.5]
+        try:
+            time = float(key.get("time") or 0.0)
+            px, py, pz = (float(pos[0]), float(pos[1]), float(pos[2]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        subject = _subject_target(primary, time)
+        dx = px - float(subject[0])
+        dz = pz - float(subject[2])
+        reach = math.hypot(dx, dz)
+        if reach < 0.05:
+            dx, dz, reach = 0.0, 1.0, 1.0
+        scale = distance / reach
+        new_pos = [
+            round(float(subject[0]) + dx * scale, 3),
+            round(max(0.3, camera_height(subject) + (py - first_y)), 3),
+            round(float(subject[2]) + dz * scale, 3),
+        ]
+        yaw, pitch = _look_angles(new_pos, _subject_target(primary, time))
+        key["pos"] = new_pos
+        key["yaw"] = round(yaw, 3)
+        key["pitch"] = round(max(-1.45, min(1.45, pitch)), 3)
+        key["fov"] = round(fov, 1)
+    return scene
+
+
 def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                       end_state="", cast=None, beats="", previous=None,
-                      heading="", previous_heading="", layout=None):
+                      heading="", previous_heading="", layout=None, plate=""):
     """Build a blocking scene from one shot's text, without an LLM.
 
     The attached previz UI's heuristic, kept deterministic: the shot type sets
@@ -3589,7 +3880,9 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     the two places: a location cut stops the carry, so the new set wins.
     ``layout`` is the scene's remembered set from the earlier shots in this
     place: a prop keeps its mark, and a character opens where the last shot
-    left them, unless this shot's own words move it.
+    left them, unless this shot's own words move it. ``plate`` is the place's
+    saved location plate, or just its name: the plate names the set as the
+    heading does, and the hour it was made at darkens the room.
     """
     text = str(prompt or "").strip()
     cast = [entry for entry in (cast or []) if isinstance(entry, dict)]
@@ -3616,12 +3909,20 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     # A location the shot cites is a place, not a beat: its name feeds the
     # environment words (interior, night, golden hour) and never the staging
     # text, so it cannot be read as a person or a prop.
-    environment = " ".join([text] + location_names).lower()
+    environment = " ".join(
+        [text] + location_names + [_plate_words(plate)],
+    ).lower()
     camera_text = str(camera or "").strip()
+    # A scene heading's INT./EXT. decides first: an "INT. WAREHOUSE" stands in
+    # a room even though the word list below never names one, and an
+    # "EXT. WAREHOUSE" stays outdoors. Without a heading, the words decide.
+    slug = re.search(r"\b(int|ext)\s*[./]", environment)
     is_interior = bool(re.search(
         r"\b(room|studio|interior|hallway|corridor|office|kitchen|laundromat|stairwell|indoor)\b",
         environment,
     ))
+    if slug:
+        is_interior = slug.group(1) == "int"
     is_night = bool(re.search(r"\b(night|dark|neon|midnight|moonlight|dim|shadow)\b", environment))
     is_golden = bool(re.search(r"\b(sunrise|sunset|golden[- ]hour|warm morning|warm evening)\b", environment))
     env = {
@@ -3630,6 +3931,13 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
         "groundColor": "#141a29" if is_night else "#262934" if is_interior else "#1f2937",
         "keyLightColor": "#ffb36b" if is_golden else "#60a5fa" if is_night else "#ffffff",
     }
+    if is_interior:
+        # The room comes from the place: the heading, the location names and
+        # the place's plate are all words about the set. Without a room word
+        # the shot gets the default room, never an open sky.
+        env["room"] = room_shell_for(
+            " ".join([environment, str(heading or "")]), night=is_night,
+        )
 
     groups = _character_groups(staging_text, cast=cast)
     total_cast = sum(group["count"] for group in groups)
@@ -3844,6 +4152,18 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
             cast, placed, staging_text, previous, cast=cast,
         )
     _anchor_screen_actors(cast, placed, text)
+    # A named colossal or elder tree is the set's scale, not a garden sapling.
+    # A hundred feet is about thirty metres: at twelve the tree read as a
+    # garden pine in the previz and the render ignored the scale word. A moss
+    # curtain hangs from a low branch instead of floating above the lens.
+    if re.search(r"\b(colossal|giant|huge|massive|elder)\b", low):
+        for obj in placed:
+            if obj.get("label") == "Tree":
+                # Height is thirty metres; width stays a trunk's, or the
+                # camera at the wide mark stands inside the canopy.
+                obj["scale"] = [6.0, 30.0, 6.0]
+            elif obj.get("label") == "Moon-Moss Curtain":
+                obj["pos"][1] = 6.0
     for obj in placed:
         obj.pop("_start", None)
         obj.pop("_carried", None)
@@ -3857,18 +4177,88 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     # A stack the shot's own words name is kept.
     _separate_marks(objects, text=staging_text)
 
+    # A shot that states a height above the floor is not on the ground. Raise
+    # the lead and stage the branch the words name, so the previz and the
+    # ControlNet keep the shot's altitude instead of flattening it.
+    height_match = re.search(
+        r"\b(\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten"
+        r"|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen"
+        r"|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
+        r"|hundred)\s*(feet|foot|ft|meters?|metres?|m)\s+"
+        r"(?:above|over)\s+(?:the\s+)?(?:\w+\s+)?(?:floor|ground)\b",
+        low,
+    )
+    if height_match and objects:
+        number_words = {
+            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+            "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+            "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+            "fifteen": 15, "sixteen": 16, "seventeen": 17,
+            "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
+            "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+            "eighty": 80, "ninety": 90, "hundred": 100,
+        }
+        raw_value = height_match.group(1).lower()
+        value = (
+            float(raw_value) if raw_value[0].isdigit()
+            else float(number_words.get(raw_value, 0))
+        )
+        unit = height_match.group(2).lower()
+        height = round(value * (0.3048 if unit in ("feet", "foot", "ft") else 1.0), 2)
+        lead_actor = objects[0]
+        lead_actor["pos"][1] = round(float(lead_actor["pos"][1]) + height, 3)
+        for key in lead_actor.get("path") or []:
+            if isinstance(key, dict) and isinstance(key.get("pos"), list):
+                key["pos"][1] = round(float(key["pos"][1]) + height, 3)
+        path = lead_actor.get("path") or []
+        start = path[0]["pos"] if path else lead_actor["pos"]
+        end = path[-1]["pos"] if path else lead_actor["pos"]
+        dx = abs(float(end[0]) - float(start[0]))
+        dz = abs(float(end[2]) - float(start[2]))
+        if dz >= dx:
+            branch_scale = [1.4, 0.4, round(max(4.0, dz + 2.0), 2)]
+        else:
+            branch_scale = [round(max(4.0, dx + 2.0), 2), 0.4, 1.4]
+        objects.append({
+            "name": "Branch_1", "kind": "box", "label": "Branch",
+            "pos": [
+                round((float(start[0]) + float(end[0])) / 2.0, 2),
+                round(height - 0.2, 2),
+                round((float(start[2]) + float(end[2])) / 2.0, 2),
+            ],
+            "yaw": 0.0, "pitch": 0.0, "scale": branch_scale,
+            "color": "#365314", "pose": "stand",
+        })
+
     primary = objects[0] if objects else staging_anchor
     target_y = float(primary["pos"][1]) + float(primary["scale"][1]) * 0.68
-    if not cast:
+    if not groups:
         # A prop-only or empty set has no actor height to aim at; keep the
-        # camera at a human eye line instead of sinking to a tabletop.
-        target_y = max(1.0, target_y)
+        # camera at a human eye line. Without a cap, a colossal tree's own
+        # 68% mark lifted the lens thirty metres and the previz framed the
+        # sky above a forest the shot wanted in frame.
+        target_y = min(3.0, max(1.0, target_y))
+
+    def _aim_point(norm_t):
+        # A prop-only set aims at the human eye line set above, not at 68%
+        # of a tree's own height: the tree mark is what put the lens thirty
+        # metres up and framed the sky.
+        point = _subject_target(primary, norm_t)
+        if not groups:
+            point[1] = target_y
+        return point
+
     # The camera phrase, not the action line, names the framing. The full text
     # is still the fallback for a hand-written prompt that has no camera field.
     focus = camera_text or text
     distance, fov = _CAMERA_FRAMES.get(
         _shot_camera_size(focus), (5.4, 45.0),
     )
+    # A named shot size is the shot list's framing: never widen it to keep a
+    # set piece in frame. A close-up crops the set by design, and moving the
+    # lens breaks the ControlNet's match to the shot. Only the fallback
+    # medium, which no camera phrase asked for, fits the whole set.
+    named_framing = bool(_named_shot_camera_size(focus))
     angle = _shot_camera_angle(focus)
     camera_y = target_y
     side = 0.0
@@ -3970,9 +4360,10 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                        + float(primary_path[-1]["pos"][0])) / 2.0
         except (KeyError, TypeError, ValueError, IndexError):
             pass
-    distance, fov = _fit_camera_to_objects(
-        objects, focus_x, float(primary["pos"][2]), distance, fov,
-    )
+    if not named_framing:
+        distance, fov = _fit_camera_to_objects(
+            objects, focus_x, float(primary["pos"][2]), distance, fov,
+        )
 
     # Keep a named desk or table out of the lens on a very close shot.
     for obj in placed:
@@ -3987,7 +4378,7 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     # The opening key already aims at the subject: a side offset, an over-the-
     # shoulder angle or a subject off centre would otherwise look past them.
     start_yaw, start_pitch = _look_angles(
-        camera_start, _subject_target(primary, 0.0),
+        camera_start, _aim_point(0.0),
     )
     keyframes = [{
         "time": 0.0,
@@ -4044,7 +4435,7 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                     subject[2] + math.cos(angle) * radius,
                 ]
                 key_yaw, key_pitch = _look_angles(
-                    key_pos, _subject_target(primary, key_time),
+                    key_pos, _aim_point(key_time),
                 )
                 keyframes.append({
                     "time": round(key_time, 4),
@@ -4097,7 +4488,7 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
         if aim:
             # A push, truck, pull, arc or follow re-aims the lens at the
             # subject, so a side move does not leave them at the frame edge.
-            yaw, pitch = _look_angles(pos, _subject_target(primary, end_time))
+            yaw, pitch = _look_angles(pos, _aim_point(end_time))
         keyframes.append({
             "time": end_time,
             "pos": [round(v, 3) for v in pos],
@@ -4121,6 +4512,21 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
             "pitch": keyframes[0]["pitch"],
             "fov": keyframes[0]["fov"],
         })
+    # A tracking shot is a moving camera. When the actor's path is still, the
+    # follow move has nothing to follow, so truck the lens a little instead of
+    # leaving a static frame under a camera phrase that names a move.
+    if (re.search(r"\btrack(?:s|ing)?\b", focus, re.IGNORECASE)
+            and len(keyframes) >= 2):
+        first, last = keyframes[0], keyframes[-1]
+        if (abs(float(last["pos"][0]) - float(first["pos"][0])) < 0.05
+                and abs(float(last["pos"][2]) - float(first["pos"][2])) < 0.05):
+            for key in keyframes[1:]:
+                key["pos"][0] = round(float(key["pos"][0]) + 1.2, 3)
+                key_yaw, key_pitch = _look_angles(
+                    key["pos"], _aim_point(float(key["time"])),
+                )
+                key["yaw"] = round(key_yaw, 3)
+                key["pitch"] = round(max(-1.45, min(1.45, key_pitch)), 3)
     elif len(keyframes) == 2 and re.search(
         r"\b(handheld|hand-held|shaky|verite)\b", focus, re.IGNORECASE,
     ):
@@ -4481,7 +4887,223 @@ def _shade(color, factor):
     return np.clip(np.asarray(color, dtype=np.float32) * float(factor), 0.0, 1.0)
 
 
-def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand"):
+# A hero mesh is a hand-made .glb file: the pack reads it without a glTF
+# package, so the depth pass needs nothing that ComfyUI does not already have.
+# Only the plain binary form is read. A Draco or meshopt file needs a decoder
+# this file cannot ship, so it draws the plain box like a missing file.
+_GLB_COMPONENTS = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I",
+                   5126: "f"}
+_GLB_TYPES = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+_GLB_UNSUPPORTED = ("KHR_draco_mesh_compression", "EXT_meshopt_compression")
+#: The depth pass thins a heavy mesh to this many triangles. A hero prop of
+#: 100k triangles would cost minutes per shot in a numpy rasterizer, and the
+#: guide only needs the silhouette.
+MESH_MAX_TRIANGLES = 6000
+_GLB_CACHE = {}
+
+
+def _glb_chunks(raw):
+    """The glTF document and the binary buffer of one .glb file."""
+    if len(raw) < 20 or raw[:4] != b"glTF":
+        raise ValueError("not a .glb file")
+    version, length = struct.unpack("<II", raw[4:12])
+    if version != 2:
+        raise ValueError("only glTF version 2 is supported")
+    offset = 12
+    end = min(len(raw), 12 + int(length))
+    document, binary = None, b""
+    while offset + 8 <= end:
+        chunk_length, chunk_type = struct.unpack("<I4s", raw[offset:offset + 8])
+        start = offset + 8
+        stop = min(end, start + int(chunk_length))
+        if chunk_type == b"JSON":
+            document = json.loads(raw[start:stop].decode("utf-8"))
+        elif chunk_type == b"BIN\x00":
+            binary = raw[start:stop]
+        offset = start + int(chunk_length)
+        offset += (4 - offset % 4) % 4
+    if not isinstance(document, dict):
+        raise ValueError("the .glb holds no glTF document")
+    return document, binary
+
+
+def _glb_accessor(document, binary, index):
+    """One accessor's values, as rows of numbers."""
+    accessors = document.get("accessors") or []
+    views = document.get("bufferViews") or []
+    accessor = accessors[int(index)]
+    view = views[int(accessor.get("bufferView") or 0)]
+    code = _GLB_COMPONENTS[int(accessor.get("componentType") or 5126)]
+    width = _GLB_TYPES[str(accessor.get("type") or "SCALAR")]
+    size = struct.calcsize(code)
+    count = int(accessor.get("count") or 0)
+    stride = int(view.get("byteStride") or 0) or size * width
+    base = int(view.get("byteOffset") or 0) + int(accessor.get("byteOffset") or 0)
+    if count <= 0 or base < 0 or base + stride * (count - 1) + size * width > len(binary):
+        raise ValueError("the .glb buffer is shorter than its accessor")
+    if stride == size * width:
+        flat = np.frombuffer(
+            binary, dtype=np.dtype(code), count=count * width, offset=base,
+        )
+        return flat.astype(np.float64).reshape(count, width)
+    values = np.empty((count, width), dtype=np.float64)
+    for row in range(count):
+        values[row] = struct.unpack_from(
+            "<%d%s" % (width, code), binary, base + row * stride,
+        )
+    return values
+
+
+def _glb_node_matrix(node):
+    """One node's local transform, ready for ``matrix @ point``."""
+    matrix = node.get("matrix")
+    if isinstance(matrix, (list, tuple)) and len(matrix) == 16:
+        # glTF stores a matrix in column-major order.
+        return np.array(matrix, dtype=np.float64).reshape(4, 4).T
+    translate = np.array(node.get("translation") or [0.0, 0.0, 0.0], dtype=np.float64)
+    scale = np.array(node.get("scale") or [1.0, 1.0, 1.0], dtype=np.float64)
+    quat = np.array(node.get("rotation") or [0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    length = float(np.linalg.norm(quat)) or 1.0
+    x, y, z, w = quat / length
+    rotation = np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ], dtype=np.float64) * scale[None, :]
+    transform = np.eye(4, dtype=np.float64)
+    transform[:3, :3] = rotation
+    transform[:3, 3] = translate
+    return transform
+
+
+def _glb_world_triangles(document, binary):
+    """Every triangle of a glTF document, in the file's own world space."""
+    meshes = document.get("meshes") or []
+    nodes = document.get("nodes") or []
+    scenes = document.get("scenes") or []
+    roots = [int(index) for index in (
+        (scenes[0].get("nodes") if scenes else None) or []
+    )]
+    if not roots:
+        children = {
+            int(child) for node in nodes for child in (node.get("children") or [])
+        }
+        roots = [index for index in range(len(nodes)) if index not in children]
+    chunks = []
+    stack = [(index, np.eye(4, dtype=np.float64)) for index in reversed(roots)]
+    while stack:
+        index, parent = stack.pop()
+        if not 0 <= index < len(nodes):
+            continue
+        node = nodes[index]
+        transform = parent @ _glb_node_matrix(node)
+        mesh_index = node.get("mesh")
+        if mesh_index is not None and 0 <= int(mesh_index) < len(meshes):
+            for primitive in meshes[int(mesh_index)].get("primitives") or []:
+                if int(primitive.get("mode", 4)) != 4:
+                    continue
+                attributes = primitive.get("attributes") or {}
+                if "POSITION" not in attributes:
+                    continue
+                points = _glb_accessor(document, binary, attributes["POSITION"])
+                if points.shape[1] < 3:
+                    continue
+                if primitive.get("indices") is not None:
+                    flat = _glb_accessor(document, binary, primitive["indices"])
+                    faces = flat.reshape(-1).astype(np.int64)
+                    faces = faces[:len(faces) // 3 * 3].reshape(-1, 3)
+                else:
+                    faces = np.arange(len(points), dtype=np.int64).reshape(-1, 3)
+                if not len(faces):
+                    continue
+                world = points[:, :3] @ transform[:3, :3].T + transform[:3, 3]
+                chunks.append((world, faces))
+        stack.extend(
+            (int(child), transform) for child in reversed(node.get("children") or [])
+        )
+    if not chunks:
+        raise ValueError("the .glb holds no triangles")
+    return chunks
+
+
+def _fit_mesh(chunks):
+    """Fit a mesh into the blocking unit box: x/z centred, y from the floor."""
+    vertices = np.concatenate([chunk[0] for chunk in chunks], axis=0)
+    faces = []
+    base = 0
+    for world, local in chunks:
+        faces.append(local + base)
+        base += len(world)
+    faces = np.concatenate(faces, axis=0)
+    low = np.min(vertices, axis=0)
+    high = np.max(vertices, axis=0)
+    span = float(np.max(np.maximum(high - low, 1e-6)))
+    fitted = (vertices - (low + high) * 0.5) / span
+    fitted[:, 1] -= float(np.min(fitted[:, 1]))
+    return fitted, faces
+
+
+def mesh_triangles(path):
+    """The cached triangles of one .glb, or ``None`` when it cannot be read.
+
+    A hero prop is optional: a missing, unreadable or compressed file draws
+    the object's plain box. The editor falls back the same way, so the stage
+    and the depth guide never show two shapes for one object.
+    """
+    text = str(path or "").strip()
+    if not text:
+        return None
+    if not os.path.isabs(text):
+        text = os.path.join(os.path.dirname(os.path.abspath(__file__)), text)
+    text = os.path.abspath(text)
+    if not text.lower().endswith(".glb"):
+        return None
+    try:
+        stat = os.stat(text)
+    except OSError:
+        return None
+    key = (text, int(stat.st_mtime_ns), int(stat.st_size))
+    cached = _GLB_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with open(text, "rb") as handle:
+            raw = handle.read()
+        document, binary = _glb_chunks(raw)
+        if any(
+            name in (document.get("extensionsRequired") or [])
+            for name in _GLB_UNSUPPORTED
+        ):
+            return None
+        vertices, faces = _fit_mesh(_glb_world_triangles(document, binary))
+    except (OSError, ValueError, KeyError, IndexError, TypeError, struct.error):
+        return None
+    if len(faces) > MESH_MAX_TRIANGLES:
+        # Even thinning keeps a triangle of every step of the file, so a prop
+        # keeps its outline instead of losing one end of itself.
+        step = len(faces) // MESH_MAX_TRIANGLES + 1
+        faces = faces[::step]
+    if len(_GLB_CACHE) > 16:
+        _GLB_CACHE.clear()
+    _GLB_CACHE[key] = (vertices, faces)
+    return vertices, faces
+
+
+def _mesh_local_tris(path, sx, sy, sz, color, seg_id):
+    """One hero mesh's triangles at the object's real size."""
+    mesh = mesh_triangles(path)
+    if mesh is None:
+        return []
+    vertices, faces = mesh
+    points = vertices * np.array([sx, sy, sz], dtype=np.float64)
+    return [
+        (points[face[0]], points[face[1]], points[face[2]], color, seg_id)
+        for face in faces
+    ]
+
+
+def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand",
+                      mesh=""):
     """One object's local triangles: a unit stand-in detailed by its label.
 
     Every part stays inside the object's own box (width/depth centred on the
@@ -4493,6 +5115,8 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand"):
     """
     origin = [0.0, 0.0, 0.0]
     pose = _pose_name(pose) or "stand"
+    # A hero mesh is never drawn from its label: the file is the silhouette.
+    label = "" if kind == "mesh" else label
     dark = _shade(color, 0.72)
     light = _shade(color, 1.12)
     local = []
@@ -4683,7 +5307,7 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand"):
             cylinder([x * sx, 0.0, z * sz],
                      radius * sx * 0.16, radius * sx * 0.12,
                      sy * top, 8, dark)
-            sphere([x * sx, sy * top, z * sz], radius * sx, 6, 10, main)
+            sphere([x * sx, sy * top, z * sz], radius * sx, 6, 10, color)
     elif label == "Shelf":
         for side in (-1.0, 1.0):
             box([side * sx * 0.46, sy * 0.50, 0.0], [sx * 0.08, sy, sz], dark)
@@ -4723,6 +5347,15 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand"):
                 np.array([p2[0] * sx, p2[1] * sy, p2[2] * sz]),
                 tri_color, tri_seg,
             ))
+    elif kind == "mesh":
+        # A hand-made hero prop. The mesh is fitted into the object's own box,
+        # so ``scale`` still means the prop's real size, and a file that
+        # cannot be read falls back to the same plain box the editor draws.
+        mesh_tris = _mesh_local_tris(mesh, sx, sy, sz, color, seg_id)
+        if mesh_tris:
+            local.extend(mesh_tris)
+        else:
+            box([0.0, sy * 0.5, 0.0], [sx, sy, sz])
     elif kind == "cone":
         # A standing cone, base on the floor, matching the editor's
         # ConeGeometry instead of lying along z through the ground.
@@ -4730,6 +5363,373 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand"):
     else:
         box([0.0, sy * 0.5, 0.0], [sx, sy, sz])
     return local
+
+
+def _plate_words(plate):
+    """The words one place plate adds: its name and the hour it was made at."""
+    if isinstance(plate, dict):
+        return " ".join([
+            str(plate.get("name") or ""), str(plate.get("time_of_day") or ""),
+        ])
+    return str(plate or "")
+
+
+def _room_door(width, height):
+    """A room's doorway: wide enough to read, and below the wall top."""
+    door_width = round(min(1.1, max(0.7, width * 0.35)), 3)
+    door_height = round(min(2.1, max(1.7, height - 0.3)), 3)
+    if width < 5.0:
+        # A narrow room has one way through: the lens looks straight at it.
+        offset = 0.0
+    else:
+        offset = round(max(0.0, min(
+            1.9, width * 0.12, width * 0.5 - door_width * 0.5 - 0.3,
+        )), 3)
+    return door_width, door_height, offset
+
+
+def _room_color(value, factor=1.0):
+    """One wall colour, darkened for a night place."""
+    text = _hex_color(value, DEFAULT_ROOM["color"])
+    channels = [int(text[index:index + 2], 16) for index in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(
+        max(0, min(255, int(round(channel * float(factor)))))
+        for channel in channels
+    )
+
+
+def room_shell_for(place, night=False):
+    """The room shell one place's own words ask for.
+
+    The shot's heading, its location names and the place's plate are all words
+    about the set, so a "WAREHOUSE" heading and a plate called "WAREHOUSE"
+    make the same room. A place with no room word keeps the default room,
+    never no room: an interior shot must not fall back to a skybox.
+    """
+    low = " ".join(str(place or "").lower().split())
+    room = dict(DEFAULT_ROOM)
+    for pattern, (width, back, front, height, color) in ROOM_PRESETS:
+        if re.search(pattern, low):
+            room.update({
+                "width": width, "back": back, "front": front,
+                "height": height, "color": color,
+            })
+            room["doorWidth"], room["doorHeight"], room["doorOffset"] = (
+                _room_door(width, height))
+            break
+    if night:
+        room["color"] = _room_color(room["color"], 0.78)
+    return room
+
+
+def _room_env(value):
+    """One room shell, clamped to the numbers both renderers can draw."""
+    source = value if isinstance(value, dict) else {}
+    room = dict(DEFAULT_ROOM)
+    for key, (low, high) in ROOM_LIMITS.items():
+        room[key] = round(_clamp(source.get(key, room[key]), low, high), 3)
+    room["color"] = _hex_color(source.get("color"), DEFAULT_ROOM["color"])
+    width, height = room["width"], room["height"]
+    # The door follows the room's own size, so a hand-set width cannot leave a
+    # doorway wider than its wall, or taller than the wall it is cut into.
+    door_width, door_height, door_offset = _room_door(width, height)
+    room["doorWidth"] = round(_clamp(
+        source.get("doorWidth", door_width), 0.6, width * 0.5), 3)
+    room["doorHeight"] = round(_clamp(
+        source.get("doorHeight", door_height), 1.4, height - 0.2), 3)
+    reach = width * 0.5 - room["doorWidth"] * 0.5 - 0.2
+    room["doorOffset"] = round(_clamp(
+        source.get("doorOffset", door_offset), -reach, reach), 3)
+    return room
+
+
+def room_panels(room):
+    """One room's shell as boxes: ``(name, centre, size)``, open at the front.
+
+    The back wall is three boxes around the doorway (a left panel, a right
+    panel and the lintel above the door), so the opening is a real hole and
+    the ControlNet's depth pass shows the gap. There is no ceiling and no
+    fourth wall: an overhead angle must still see the floor, so the room is
+    a film set with its roof struck. The editor builds these same boxes,
+    which keeps the stage and the depth guide on one room.
+    """
+    shell = _room_env(room)
+    half = shell["width"] * 0.5
+    back, front = shell["back"], shell["front"]
+    height = shell["height"]
+    depth = max(0.2, front - back)
+    thickness = 0.12
+    mid_z = back + depth * 0.5
+    wall_z = back - thickness * 0.5
+    door_left = shell["doorOffset"] - shell["doorWidth"] * 0.5
+    door_right = shell["doorOffset"] + shell["doorWidth"] * 0.5
+    panels = []
+    for name, x0, x1 in (("back_left", -half, door_left),
+                         ("back_right", door_right, half)):
+        if x1 - x0 <= 1e-3:
+            continue
+        panels.append((
+            name,
+            ((x0 + x1) * 0.5, height * 0.5, wall_z),
+            (x1 - x0, height, thickness),
+        ))
+    if height - shell["doorHeight"] > 1e-3:
+        panels.append((
+            "back_lintel",
+            (shell["doorOffset"], (shell["doorHeight"] + height) * 0.5, wall_z),
+            (shell["doorWidth"], height - shell["doorHeight"], thickness),
+        ))
+    for name, x in (("left_wall", -half - thickness * 0.5),
+                    ("right_wall", half + thickness * 0.5)):
+        panels.append((name, (x, height * 0.5, mid_z), (thickness, height, depth)))
+    return panels
+
+
+def room_warnings(scene):
+    """One warning for camera keys that sit outside the shot's room shell.
+
+    A camera past a side wall or behind the back wall looks at the wall instead
+    of the set, so the ControlNet's depth pass is a flat wall with the actors
+    behind it. A camera above the wall top or below the floor is outside the
+    set the same way. A camera in front of the open fourth wall is not
+    reported: that wall is struck on purpose, so a wide shot looks in.
+
+    The text only warns. It never moves a key, hides a wall or stops a render:
+    every one of these framings can be the shot the director wants. A place
+    with no room, or an exterior, has nothing to be outside of.
+    """
+    if not isinstance(scene, dict):
+        return []
+    env = scene.get("env") if isinstance(scene.get("env"), dict) else {}
+    if not env.get("interior"):
+        return []
+    room = _room_env(env.get("room"))
+    half = room["width"] * 0.5
+    back, front = room["back"], room["front"]
+    height = room["height"]
+    # The walls are 0.12 m thick and their inner faces are the room's planes,
+    # so a lens within a few centimetres of a plane still stands in the room.
+    slack = 0.05
+    total = 0
+    outside = []
+    for key in scene.get("keyframes") or []:
+        if not isinstance(key, dict):
+            continue
+        pos = key.get("pos")
+        if not isinstance(pos, (list, tuple)) or len(pos) < 3:
+            continue
+        try:
+            x, y, z = (float(pos[index]) for index in range(3))
+        except (TypeError, ValueError):
+            continue
+        total += 1
+        moment = float(key.get("time") or 0.0)
+        if x < -half - slack:
+            outside.append((moment, "%.1f m past the left wall" % (-half - x)))
+        elif x > half + slack:
+            outside.append((moment, "%.1f m past the right wall" % (x - half)))
+        elif z < back - slack:
+            outside.append((moment, "%.1f m behind the back wall" % (back - z)))
+        elif z > front + slack:
+            # The fourth wall is open: a camera there looks into the room.
+            continue
+        elif y > height + slack:
+            outside.append((moment, "%.1f m above the wall top" % (y - height)))
+        elif y < -slack:
+            outside.append((moment, "%.1f m below the floor" % (-y)))
+    if not outside:
+        return []
+    size = "%.1f x %.1f x %.1f m room" % (
+        room["width"], max(0.0, front - back), height,
+    )
+    moment, reason = outside[0]
+    if len(outside) == 1:
+        where = "its camera key at %.2f is %s of its %s" % (moment, reason, size)
+    else:
+        where = "%d of its %d camera keys sit outside its %s (%s at %.2f)" % (
+            len(outside), total, size, reason, moment,
+        )
+    return ["%s; the room will not frame the shot as it stands" % where]
+
+
+def _backdrop_env(value):
+    """One optional 360 backdrop: the equirectangular file and its turn.
+
+    The image is a still, so the scene stores only its path and the turn the
+    director gave it. Both renderers read the file themselves; an unreadable
+    file leaves the sky colour in place and never stops a render.
+    """
+    source = value if isinstance(value, dict) else {}
+    image = str(source.get("image") or "").strip()[:1024]
+    if not image:
+        return None
+    yaw = _clamp(source.get("yaw", 0.0), -math.pi * 2.0, math.pi * 2.0)
+    return {"image": image, "yaw": round(yaw, 3)}
+
+
+def camera_travel(scene):
+    """How far one shot's lens travels and turns from its first camera key.
+
+    Travel is the longest distance between the first key and any other key;
+    turn is the largest angle between the first key's aim and any other key's
+    aim. A shot whose lens stays inside the 360 backdrop's limit is locked
+    off: the picture can stand behind it without sliding against the set.
+    """
+    scene = normalize_scene(scene)
+    keys = scene.get("keyframes") or []
+    if len(keys) < 2:
+        return {"travel": 0.0, "turn": 0.0, "locked_off": True}
+
+    def forward(key):
+        yaw = float(key.get("yaw") or 0.0)
+        pitch = float(key.get("pitch") or 0.0)
+        return np.array([
+            -math.sin(yaw) * math.cos(pitch),
+            math.sin(pitch),
+            -math.cos(yaw) * math.cos(pitch),
+        ], dtype=np.float64)
+
+    first = keys[0]
+    base = np.array(first.get("pos") or [0.0, 0.0, 0.0], dtype=np.float64)
+    aim = forward(first)
+    travel = 0.0
+    turn = 0.0
+    for key in keys[1:]:
+        pos = np.array(key.get("pos") or [0.0, 0.0, 0.0], dtype=np.float64)
+        travel = max(travel, float(np.linalg.norm(pos - base)))
+        other = forward(key)
+        angle = math.degrees(math.acos(float(np.clip(np.dot(aim, other), -1.0, 1.0))))
+        turn = max(turn, angle)
+    return {
+        "travel": round(travel, 3),
+        "turn": round(turn, 2),
+        "locked_off": bool(
+            travel <= BACKDROP_MAX_TRAVEL_M and turn <= BACKDROP_MAX_TURN_DEG
+        ),
+    }
+
+
+def backdrop_warnings(scene):
+    """One warning when a 360 backdrop cannot stand behind this shot's lens.
+
+    A 360 capture is a still picture, so it is drawn only for a locked-off
+    shot: every camera key must stay within 0.5 m of the first and point
+    within 5 degrees of its first aim. A wider move would swing the picture
+    against the set. The text only warns: the backdrop stays in the scene and
+    the render runs without it, because the move can be the shot the director
+    wants. The tab shows the same limit beside its control.
+    """
+    if not isinstance(scene, dict):
+        return []
+    env = scene.get("env") if isinstance(scene.get("env"), dict) else {}
+    backdrop = env.get("backdrop") if isinstance(env.get("backdrop"), dict) else {}
+    if not str(backdrop.get("image") or "").strip():
+        return []
+    info = camera_travel(scene)
+    if info["locked_off"]:
+        return []
+    return [
+        "its 360 backdrop is not drawn: a locked-off shot may travel "
+        "%.1f m and turn %.1f degrees, and this camera travels %.2f m and "
+        "turns %.1f degrees" % (
+            BACKDROP_MAX_TRAVEL_M, BACKDROP_MAX_TURN_DEG,
+            info["travel"], info["turn"],
+        )
+    ]
+
+
+_BACKDROP_CACHE = {}
+
+
+def _backdrop_image(path):
+    """One equirectangular capture as a float RGB array, or None.
+
+    Pillow reads the file once per change: the cache is keyed by the path,
+    size and modification time, so a replaced capture is read again. A
+    missing file, an unreadable image or a build without Pillow leaves the
+    sky colour in place instead of stopping the render.
+    """
+    text = str(path or "").strip()
+    if not text:
+        return None
+    try:
+        info = os.stat(text)
+    except OSError:
+        return None
+    key = (text, info.st_mtime_ns, info.st_size)
+    if key in _BACKDROP_CACHE:
+        return _BACKDROP_CACHE[key]
+    try:
+        from PIL import Image
+        with Image.open(text) as handle:
+            picture = handle.convert("RGB")
+            picture.thumbnail(BACKDROP_IMAGE_MAX)
+            array = np.asarray(picture, dtype=np.float32) / 255.0
+    except Exception as error:
+        print("[Previz] 360 backdrop could not be read (%s): %s" % (text, error))
+        return None
+    if len(_BACKDROP_CACHE) >= 4:
+        _BACKDROP_CACHE.pop(next(iter(_BACKDROP_CACHE)))
+    _BACKDROP_CACHE[key] = array
+    return array
+
+
+def _backdrop_rgb(scene, pose, width, height):
+    """The 360 capture as a frame's background, or None when it is not drawn.
+
+    The picture sits on a sphere at the camera's first mark, so the tab draws
+    it the way this samples it: the same equirectangular mapping, the same
+    turn and the same locked-off rule. The depth buffer keeps the sky's zero,
+    because a backdrop is a picture and not a surface: the control video's
+    depth is about the set, and the capture must not flatten it.
+    """
+    env = scene.get("env") if isinstance(scene.get("env"), dict) else {}
+    backdrop = env.get("backdrop") if isinstance(env.get("backdrop"), dict) else {}
+    path = str(backdrop.get("image") or "").strip()
+    if not path or not camera_travel(scene)["locked_off"]:
+        return None
+    image = _backdrop_image(path)
+    if image is None:
+        return None
+    image_h, image_w = image.shape[:2]
+    if not image_w or not image_h:
+        return None
+    yaw = float(pose.get("yaw") or 0.0)
+    pitch = float(pose.get("pitch") or 0.0)
+    fov = float(pose.get("fov") or 45.0)
+    focal = (height * 0.5) / math.tan(
+        math.radians(max(10.0, min(120.0, fov))) * 0.5)
+    xs = (np.arange(width, dtype=np.float64) + 0.5 - width * 0.5) / focal
+    ys = (height * 0.5 - (np.arange(height, dtype=np.float64) + 0.5)) / focal
+    gx, gy = np.meshgrid(xs, ys)
+    # Undo the camera's pitch, then its yaw, so every pixel gives a world ray.
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    y1 = gy * cp + sp
+    z1 = gy * sp - cp
+    wx = gx * math.cos(yaw) + z1 * math.sin(yaw)
+    wz = -gx * math.sin(yaw) + z1 * math.cos(yaw)
+    wy = y1
+    # The sphere is turned by the backdrop's own yaw, so undo that turn.
+    turn = float(backdrop.get("yaw") or 0.0)
+    dx = wx * math.cos(turn) - wz * math.sin(turn)
+    dz = wx * math.sin(turn) + wz * math.cos(turn)
+    dy = wy
+    length = np.sqrt(gx * gx + gy * gy + 1.0)
+    u = (np.arctan2(dz, -dx) / (2.0 * math.pi)) % 1.0
+    v = np.arccos(np.clip(dy / length, -1.0, 1.0)) / math.pi
+    columns = np.clip((u * image_w).astype(np.int32), 0, image_w - 1)
+    rows = np.clip((v * image_h).astype(np.int32), 0, image_h - 1)
+    return image[rows, columns].astype(np.float32)
+
+
+def _room_shell_tris(room):
+    """The room's walls and doorway as triangles for the depth pass."""
+    shell = _room_env(room)
+    color = _hex_to_rgb01(shell["color"])
+    tris = []
+    for _, center, size in room_panels(shell):
+        tris += _make_box_tris(list(center), list(size), color, 2)
+    return tris
 
 
 def _build_scene_triangles(scene, norm_t, pose_translation_scale=1.0,
@@ -4748,14 +5748,9 @@ def _build_scene_triangles(scene, norm_t, pose_translation_scale=1.0,
             tris.append((p0, p1, p2, ground, 1))
             tris.append((p0, p2, p3, ground, 1))
     if env.get("interior", False):
-        wall = np.array([0.22, 0.26, 0.33], dtype=np.float32)
-        for wx in np.arange(-8.0, 8.0, 4.0):
-            p0 = np.array([wx, 0.0, -6.5])
-            p1 = np.array([wx + 4.0, 0.0, -6.5])
-            p2 = np.array([wx + 4.0, 6.0, -6.5])
-            p3 = np.array([wx, 6.0, -6.5])
-            tris.append((p0, p1, p2, wall, 2))
-            tris.append((p0, p2, p3, wall, 2))
+        # The walls and the doorway come from the shot's place, so a warehouse
+        # is not a kitchen and the lens keeps a set around the actor.
+        tris += _room_shell_tris(env.get("room"))
 
     objects = scene.get("objects", [])
     # Track targets follow the actors, never the set or the props. "primary"
@@ -4802,6 +5797,7 @@ def _build_scene_triangles(scene, norm_t, pose_translation_scale=1.0,
         local = _object_triangles(
             obj.get("kind", "box"), label,
             float(sx), float(sy), float(sz), color, seg_id, pose,
+            mesh=obj.get("mesh") or "",
         )
         tris += _transform_local_tris(local, pos, yaw, pitch, seg_id=seg_id)
     return tris
@@ -4853,7 +5849,7 @@ def _clip_near_plane(tri_cam, near_z=0.15):
 def _render_frame(scene, norm_t, width, height, depth_near=0.5, depth_far=20.0,
                   pose_translation_scale=1.0, track_targets="all_foreground",
                   track_points_per_actor="head_torso",
-                  include_background_lock_tracks=True):
+                  include_background_lock_tracks=True, include_backdrop=True):
     """One frame: lit RGB, normalised depth, raw z-buffer and segment ids."""
     pose = camera_at(scene, norm_t)
     # Background lock tracks keep the camera's authored move. Without them the
@@ -4878,6 +5874,12 @@ def _render_frame(scene, norm_t, width, height, depth_near=0.5, depth_far=20.0,
 
     sky = _hex_to_rgb01(scene.get("env", {}).get("skyColor", "#161b26"))
     rgb = np.broadcast_to(sky, (height, width, 3)).copy()
+    # A 360 capture stands behind a locked-off lens. The depth pass leaves it
+    # out: it is a picture, not a surface, and the control video reads depth.
+    if include_backdrop:
+        background = _backdrop_rgb(scene, pose, width, height)
+        if background is not None:
+            rgb = background
     z_buf = np.full((height, width), np.inf, dtype=np.float32)
     seg_buf = np.zeros((height, width), dtype=np.int32)
 
@@ -4981,14 +5983,44 @@ def render_depth_frames(scene, width, height, frame_count,
         _rgb, depth, _z, _seg = _render_frame(
             scene, index / float(count - 1), int(width), int(height),
             depth_near=depth_near, depth_far=depth_far,
+            include_backdrop=False,
         )
         frames[index] = np.stack([depth, depth, depth], axis=-1)
     return frames
 
 
-def render_previz_frame(scene, width, height):
-    """Frame 0 as a lit colour still: the storyboard's blocking reference."""
-    rgb, _depth, _z, _seg = _render_frame(normalize_scene(scene), 0.0, int(width), int(height))
+def render_previz_frames(scene, width, height, frame_count):
+    """The lit colour frames of one shot's blocking, as [N, H, W, 3] float32.
+
+    The scene is normalized once, so a long debug video does not re-read the
+    set for every frame. Frame 0 and the last frame are the same pictures
+    ``render_previz_frame`` gives at time 0 and 1.
+    """
+    scene = normalize_scene(scene)
+    count = max(2, int(frame_count))
+    width = max(1, int(width))
+    height = max(1, int(height))
+    frames = np.empty((count, height, width, 3), dtype=np.float32)
+    for index in range(count):
+        rgb, _depth, _z, _seg = _render_frame(
+            scene, index / float(count - 1), width, height,
+        )
+        frames[index] = rgb
+    return frames
+
+
+def render_previz_frame(scene, width, height, time=0.0):
+    """One lit colour still of the scene; frame 0 is the storyboard reference.
+
+    ``time`` runs from 0 at the first frame to 1 at the last, so a caller can
+    ask for the blocking picture at the end of a shot whose camera moves. The
+    value is clamped, and an unreadable one keeps frame 0.
+    """
+    try:
+        at = min(1.0, max(0.0, float(time)))
+    except (TypeError, ValueError):
+        at = 0.0
+    rgb, _depth, _z, _seg = _render_frame(normalize_scene(scene), at, int(width), int(height))
     return rgb
 
 
@@ -5034,8 +6066,81 @@ def _draw_composition_guides(frame):
         frame[max(0, y - 1):min(height, y + 1), :, :] = colour
 
 
+#: The range a scene with nothing in front of the camera falls back to. It is
+#: only reached by an empty set, because a built scene always has geometry.
+_AUTO_DEPTH_FALLBACK = (0.5, 20.0)
+
+
+def _auto_depth_range(scene, depth_near=0.0, depth_far=0.0,
+                      pose_translation_scale=1.0,
+                      track_targets="all_foreground",
+                      track_points_per_actor="head_torso",
+                      include_background_lock_tracks=True):
+    """The depth range the scene itself spans, for a tab value of 0.
+
+    A fixed range is a guess about the set: 0.5-20 puts everything past 20
+    units on one flat white plane, and a close shot loses its foreground to
+    the same clip. So 0 means "read the shot": the camera path and the
+    geometry give the nearest and farthest point the pass can see, and the
+    range takes that span with a margin. A positive tab value still wins, so
+    an override is used exactly as written.
+    """
+    near = max(0.0, float(depth_near or 0.0))
+    far = max(0.0, float(depth_far or 0.0))
+    if near > 0.0 and far > 0.0:
+        return near, max(far, near + 0.1)
+    depths = []
+    for norm_t in (0.0, 0.5, 1.0):
+        pose = camera_at(scene, norm_t)
+        cam_pos = np.array(pose["pos"], dtype=np.float64)
+        yaw = float(pose["yaw"])
+        pitch = float(pose["pitch"])
+        # The pass scales a camera translation when the background lock tracks
+        # are off; the range has to measure the camera the pass actually uses.
+        if not include_background_lock_tracks:
+            scale = max(0.0, min(4.0, float(pose_translation_scale or 1.0)))
+            if scale != 1.0:
+                keys = scene.get("keyframes") or []
+                anchor = np.array(
+                    keys[0].get("pos") if keys else [0.0, 1.6, 6.0],
+                    dtype=np.float64,
+                )
+                cam_pos = anchor + (cam_pos - anchor) * scale
+        try:
+            triangles = _build_scene_triangles(
+                scene, norm_t,
+                pose_translation_scale=pose_translation_scale,
+                track_targets=track_targets,
+                track_points_per_actor=track_points_per_actor,
+            )
+        except Exception:
+            continue
+        for triangle in triangles:
+            points = _world_to_cam(
+                np.array([triangle[0], triangle[1], triangle[2]],
+                         dtype=np.float64),
+                cam_pos, yaw, pitch,
+            )
+            for point in points:
+                # A point behind the camera has no depth on screen.
+                if float(point[2]) < 0.0:
+                    depths.append(-float(point[2]))
+    if not depths:
+        return (near or _AUTO_DEPTH_FALLBACK[0],
+                far or _AUTO_DEPTH_FALLBACK[1])
+    low = min(depths)
+    high = max(depths)
+    if near <= 0.0:
+        near = max(0.05, round(low * 0.9, 3))
+    # The far plane keeps just enough margin to hold the deepest point on the
+    # depth ramp instead of clipping the back wall to white.
+    if far <= 0.0:
+        far = max(near + 0.1, round(max(high * 1.1, low + 1.0), 3))
+    return near, far
+
+
 def depth_tensor(scene, width, height, frame_count, out_width=None, out_height=None,
-                 depth_near=0.5, depth_far=20.0, pose_translation_scale=1.0,
+                 depth_near=0.0, depth_far=0.0, pose_translation_scale=1.0,
                  track_targets="all_foreground",
                  track_points_per_actor="head_torso",
                  include_background_lock_tracks=True,
@@ -5056,6 +6161,13 @@ def depth_tensor(scene, width, height, frame_count, out_width=None, out_height=N
     import torch.nn.functional as functional
 
     scene = normalize_scene(scene)
+    depth_near, depth_far = _auto_depth_range(
+        scene, depth_near, depth_far,
+        pose_translation_scale=pose_translation_scale,
+        track_targets=track_targets,
+        track_points_per_actor=track_points_per_actor,
+        include_background_lock_tracks=include_background_lock_tracks,
+    )
     count = max(2, int(frame_count))
     out_width = max(64, int(out_width or width))
     out_height = max(64, int(out_height or height))
@@ -5085,6 +6197,9 @@ def depth_tensor(scene, width, height, frame_count, out_width=None, out_height=N
             track_targets=track_targets,
             track_points_per_actor=track_points_per_actor,
             include_background_lock_tracks=include_background_lock_tracks,
+            # The control guide reads the set's depth and edges. A 360 capture
+            # is a background picture, so it must not add sky edges here.
+            include_backdrop=False,
         )
         guide = depth
         if apply_edges:

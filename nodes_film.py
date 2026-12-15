@@ -71,6 +71,12 @@ from .core import (
 from .h3_latent_upscale import latent_upscale_model_names, upscale_h3_latent
 
 
+#: Short edge the tokenizer reads from a reference video. The VAE copy is sized
+#: by the audio-safe budget; the text encoder reads the clip's own pixels up to
+#: this edge, so a location plate is not reduced to a few hundred pixels wide.
+REFERENCE_VIDEO_TOKEN_SHORT_EDGE = 1024
+
+
 _BACKGROUND_REMOVAL_MODELS = {}
 
 
@@ -405,11 +411,31 @@ class H3Conditioner:
                 audio_latent = cross_shot_video_audio
                 ref_audio_t = int(audio_latent.shape[-1])
                 ref_items.append({"type": "audio"})
-            sample_idx = list(range(0, frames.shape[0], FPS // 2))
-            qwen_frames = frames[sample_idx]
+            # The video the VAE reads is sized by the audio-safe budget, which
+            # can leave a location plate a few hundred pixels wide. The
+            # tokenizer reads the clip's own pixels instead: a place shown at
+            # 864x352 in two frames is too little for the text encoder to bind
+            # <Video 1> to, and the render invents a new set. Sample at least
+            # four moments (up to the stock 2 fps for a long clip) and keep the
+            # source resolution, capped at the token short edge.
+            counted = _h3_reference_video_frames(video_frames)
+            source_h, source_w = int(video_frames.shape[1]), int(video_frames.shape[2])
+            token_scale = min(
+                1.0, REFERENCE_VIDEO_TOKEN_SHORT_EDGE / float(max(1, min(source_h, source_w)))
+            )
+            token_w = max(CANVAS_MULTIPLE, int(round(source_w * token_scale / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE)
+            token_h = max(CANVAS_MULTIPLE, int(round(source_h * token_scale / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE)
+            qwen_source = _resize(video_frames[:counted], token_w, token_h, "disabled")
+            step = max(1, min(FPS // 2, max(1, int(qwen_source.shape[0]) // 4)))
+            sample_idx = list(range(0, int(qwen_source.shape[0]), step))
+            qwen_frames = qwen_source[sample_idx]
+            print(
+                "[H3Conditioner]   reference video %s tokenizer: %d frame(s) at %dx%d"
+                % (name, len(sample_idx), token_w, token_h)
+            )
             ref_items.append({
                 "type": "video", "data": qwen_frames,
-                "timestamps": [i / 2.0 for i in range(len(sample_idx))],
+                "timestamps": [round(index / float(FPS), 3) for index in sample_idx],
             })
             ref_blocks.append({
                 "kind": "video_audio" if ref_audio_t else "video",
@@ -7903,8 +7929,14 @@ def frame_change_profile(out_frames, src_frames, max_side: int = 128):
     return out_change / np.maximum(src_change, 1e-4), out_change, src_change
 
 
-def reconcile_decoded_frames(decoded: torch.Tensor, frame_count: int) -> torch.Tensor:
-    """Fit a video VAE's decoded frame count back onto the input frame count, 1:1 by index."""
+def reconcile_decoded_frames(decoded: torch.Tensor, frame_count: int,
+                             pad_only: bool = False) -> torch.Tensor:
+    """Fit a video VAE's decoded frame count back onto the input frame count, 1:1 by index.
+
+    ``pad_only`` never resamples in time: a short decode is padded with its last frame. The
+    windowed upscale uses it, because a stretch there mixes every frame of the window with its
+    neighbours and the frames it keeps come out ghosted.
+    """
     decoded_count = int(decoded.shape[0])
     missing = int(frame_count) - decoded_count
     if missing == 0:
@@ -7918,7 +7950,7 @@ def reconcile_decoded_frames(decoded: torch.Tensor, frame_count: int) -> torch.T
     # input frame j, which is what makes chunk seams register. Only a real frame-count change (a VAE
     # running on another frame grid) is still stretched.
     boundary_trim = max(4, int(frame_count) // 8)
-    if 0 < missing <= boundary_trim:
+    if 0 < missing and (pad_only or missing <= boundary_trim):
         return torch.cat([decoded, decoded[-1:].expand(missing, *decoded.shape[1:])], dim=0)
     if -boundary_trim <= missing < 0:
         return decoded[:int(frame_count)]
@@ -10142,7 +10174,7 @@ class H3UpscaleEngine:
 
     def _diffuse_sequence(self, vae, model, positive, negative, images, steps, cfg, sampler_name, scheduler,
                           denoise, seed, noise_offset=0.0, pin_frames=0,
-                          conditioning_tile=None):
+                          conditioning_tile=None, pad_short_decode=False):
         """Diffuse an IMAGE batch as one temporal sequence; images are [T,H,W,C]."""
         seed = int(seed) & 0xffffffffffffffff
         frame_count = images.shape[0]
@@ -10294,7 +10326,9 @@ class H3UpscaleEngine:
         # per input frame back without moving content between frames
         # (see reconcile_decoded_frames).
         decoded_count = int(decoded.shape[0])
-        decoded = reconcile_decoded_frames(decoded, frame_count)
+        decoded = reconcile_decoded_frames(
+            decoded, frame_count, pad_only=bool(pad_short_decode),
+        )
         if decoded_count != int(frame_count):
             # Worth saying: a chunk's last frames are the next chunk's first frames, and this
             # is where what the VAE handed back can disagree with what was asked for.
@@ -10309,7 +10343,97 @@ class H3UpscaleEngine:
                              tile_width, tile_height, tile_padding, steps, cfg, sampler_name,
                              scheduler, denoise, seed, latent_noise_offset, lock_scale,
                              t_mix, t_edge, t_detail, align_to_source, tile_diffusion,
-                             pin_frames=0):
+                             pin_frames=0, temporal_window=0, temporal_overlap=0,
+                             temporal_overlap_after=None):
+        """Diffuse the clip one temporal window at a time.
+
+        Each window is a separate sampler run over `temporal_window` frames plus context on each
+        side; only the frames the window owns are kept, so the clip is covered exactly. The
+        window plus its context is an H3 grid length (see H3_FRAME_GRID_BASE): a length off that
+        grid is cut back by the render, and the short decode is then stretched over the frames it
+        was asked for, which mixes every frame of the window with its neighbours.
+
+        Every window after the first starts from the frames this pass already rendered, and pins
+        them, so it continues one picture instead of redrawing the clean upscale. This is what
+        keeps a long latent upscale inside the card: one whole-clip sample encodes, samples and
+        decodes every frame at once. `temporal_window = 0` keeps the one-render behaviour.
+        """
+        frame_count = int(images.shape[0])
+        window = max(0, int(temporal_window or 0))
+        if denoise < 0.01 or not tile_diffusion:
+            return images.clone()
+        if window <= 0 or frame_count <= window:
+            return self._upscale_video_batch_window(
+                images, vae, model, positive, negative, tile_width, tile_height,
+                tile_padding, steps, cfg, sampler_name, scheduler, denoise, seed,
+                latent_noise_offset, lock_scale, t_mix, t_edge, t_detail,
+                align_to_source, tile_diffusion, pin_frames=pin_frames,
+            )
+        before = max(0, min(int(temporal_overlap or 0), window))
+        after = (before if temporal_overlap_after is None
+                 else max(0, int(temporal_overlap_after)))
+        # One render length for the whole clip: the window plus its context, capped at the clip.
+        render = min(frame_count, window + before + after)
+        out = torch.empty(tuple(images.shape), dtype=torch.float32, device="cpu")
+        start = 0
+        made = 0
+        while start < frame_count:
+            stop = min(frame_count, start + window)
+            first = max(0, start - before)
+            last = min(frame_count, stop + after)
+            # A window at the start or the end of the clip would otherwise render short and get
+            # cut back onto a shorter grid step. Keep the render on the grid by taking more of
+            # the clip as context instead.
+            if last - first < render:
+                if start > 0:
+                    first = max(0, last - render)
+                if last - first < render:
+                    last = min(frame_count, first + render)
+            source = images[first:last]
+            pin = int(pin_frames) if first == 0 else 0
+            if start > 0:
+                # Every leading frame of this window is already rendered and on screen. Use
+                # those pixels as the continuation and pin them, exactly as the base render
+                # continues from its previous chunk.
+                have = start - first
+                if have > 0:
+                    source = source.clone()
+                    source[:have] = out[start - have:start].to(
+                        device=source.device, dtype=source.dtype,
+                    )
+                    pin = have
+            made += 1
+            part = self._upscale_video_batch_window(
+                source, vae, model, positive, negative, tile_width,
+                tile_height, tile_padding, steps, cfg, sampler_name, scheduler,
+                denoise, seed, latent_noise_offset, lock_scale, t_mix,
+                t_edge, t_detail, align_to_source, tile_diffusion,
+                pin_frames=pin,
+            )
+            logger.info(
+                "[H3 Upscale] latent diffusion window %d: frames %d-%d of %d, "
+                "%d frame(s) of context before and %d after; the sampler runs on %d "
+                "frame(s)%s",
+                made, start + 1, stop, frame_count, start - first, last - stop,
+                last - first,
+                " and continues the frames already rendered" if start > 0 else "",
+            )
+            out[start:stop] = part[start - first:start - first + (stop - start)]
+            part = None
+            start = stop
+        logger.info(
+            "[H3 Upscale] latent diffusion: %d frame(s) in %d window(s) of %d frame(s), "
+            "%d frame(s) per render",
+            frame_count, made, window, render,
+        )
+        return out.to(device=images.device, dtype=torch.float32)
+
+    def _upscale_video_batch_window(self, images, vae, model, positive, negative,
+                                    tile_width, tile_height, tile_padding, steps, cfg,
+                                    sampler_name, scheduler, denoise, seed,
+                                    latent_noise_offset, lock_scale, t_mix, t_edge,
+                                    t_detail, align_to_source, tile_diffusion,
+                                    pin_frames=0):
         """Run matching spatial tiles across every frame in one temporal H3 diffusion call."""
         frame_count, target_h, target_w, channels = images.shape
         if denoise < 0.01 or not tile_diffusion:
@@ -10335,6 +10459,7 @@ class H3UpscaleEngine:
                     sampler_name, scheduler, denoise, seed + tile_index,
                     noise_offset=latent_noise_offset, pin_frames=pin_frames,
                     conditioning_tile=(y1, y2, x1, x2, target_h, target_w),
+                    pad_short_decode=True,
                 )
                 tile_index += 1
                 if decoded_sequence.shape[1:3] != (curr_h, curr_w):
@@ -10376,15 +10501,78 @@ class H3UpscaleEngine:
             final_images[..., 3:] = images[..., 3:]
         return final_images
 
+    @staticmethod
+    def _h3_render_plan(owned_frames, context_frames):
+        """Context before/after one pixel diffusion window, and its render length.
+
+        An H3 render is a grid length (see H3_FRAME_GRID_BASE). A window that asks for any
+        other length is cut back to the grid, and the short decode is then stretched over the
+        frames it asked for, which mixes every frame with its neighbours. Taking slightly more
+        context on each side puts the render back on the grid, and the split is at most one
+        frame uneven so the owned window stays where the latent decode put it.
+        """
+        owned = max(1, int(owned_frames))
+        context = max(0, int(context_frames))
+        render = h3_frame_grid_cover(owned + 2 * context)
+        before = max(0, (render - owned) // 2)
+        after = max(0, render - owned - before)
+        return before, after, render
+
+    def _latent_window_steps(self, total, target_h, target_w,
+                             window_frames="auto", overlap_frames="auto"):
+        """Latent steps one window owns and the context steps on each side of it.
+
+        The window comes from the same memory estimate the pixel chunks use, because
+        the window is decoded and, with latent_segment_upscale on, sampled as one
+
+        render. It starts and ends on a packing period (FRAME_PER_TOKEN), so its frames
+        line up with the clip and consecutive windows cover it exactly.
+
+        `window_frames` and `overlap_frames` are the Upscale tab's pickers, in frames.
+        "auto" keeps the memory estimate and LATENT_SEGMENT_OVERLAP. A picked number
+        wins and is snapped onto the packing period, so the windows still cover the
+        clip exactly and no frame is dropped or shown twice.
+        """
+        def picked(value):
+            text = str("auto" if value is None else value).strip().lower()
+            if not text or text == "auto":
+                return None
+            try:
+                return max(0, int(float(text)))
+            except (TypeError, ValueError):
+                return None
+
+        frames_total = video_frames_for_latents(total)
+        room = auto_pixel_batch_frames(frames_total, target_h, target_w)
+        budget = max(H3_FRAME_GRID_BASE,
+                     min(int(room or PIXEL_BATCH_CHUNK), PIXEL_BATCH_CHUNK))
+        period = max(1, len(FRAME_PER_TOKEN))
+        overlap = (max(0, int(LATENT_SEGMENT_OVERLAP)) // period) * period
+        owned = max(H3_FRAME_GRID_BASE, budget - 2 * video_frames_for_latents(overlap))
+        window = self._tokens_for_frames(owned)
+        chosen_window = picked(window_frames)
+        if chosen_window:
+            window = self._tokens_for_frames(chosen_window)
+        window = max(period, ((window + period - 1) // period) * period)
+        window = min(window, max(period, total))
+        chosen_overlap = picked(overlap_frames)
+        if chosen_overlap is not None:
+            steps = self._tokens_for_frames(chosen_overlap) if chosen_overlap else 0
+            overlap = ((steps + period - 1) // period) * period
+        overlap = min(overlap, max(0, window - period))
+        return window, overlap
+
     def _latent_upscale_segments(self, samples, vae, latent_upscale_model,
-                                 target_lat_h, target_lat_w, target_h, target_w):
+                                 target_lat_h, target_lat_w, target_h, target_w,
+                                 window_frames="auto", overlap_frames="auto"):
         """Resize and decode a long latent one overlapping window at a time.
 
         The geometry is the one h3_upscale_mode = latent segments uses: a window is sized
         from the same memory estimate and every window carries LATENT_SEGMENT_OVERLAP
         latent steps of context on each side. Only the frames a window owns are kept, so
-        the windows tile the clip exactly. Returns a CPU frame batch, or None when the
-        whole latent fits one window and the caller should take the single-pass path.
+        the windows tile the clip exactly. Returns a CPU frame batch, or None when         the whole latent fits one window and the caller should take the single-pass path.
+        Otherwise it returns (frames, window steps, overlap steps), and the pixel
+        diffusion reuses that same window plan.
 
         A window is a separate resizer and decode call, so its output can differ slightly
         from a whole-clip pass at a seam; the context is what keeps the join on the same
@@ -10394,18 +10582,9 @@ class H3UpscaleEngine:
         if total < 1:
             return None
         frames_total = video_frames_for_latents(total)
-        room = auto_pixel_batch_frames(frames_total, target_h, target_w)
-        budget = max(H3_FRAME_GRID_BASE,
-                     min(int(room or PIXEL_BATCH_CHUNK), PIXEL_BATCH_CHUNK))
-        # The packing pattern (FRAME_PER_TOKEN) repeats, so a window has to start on a
-        # period boundary, exactly as the saved-segments path does.
-        period = max(1, len(FRAME_PER_TOKEN))
-        overlap = (max(0, int(LATENT_SEGMENT_OVERLAP)) // period) * period
-        owned = max(H3_FRAME_GRID_BASE, budget - 2 * video_frames_for_latents(overlap))
-        window = self._tokens_for_frames(owned)
-        window = max(period, ((window + period - 1) // period) * period)
-        window = min(window, max(period, total))
-        overlap = min(overlap, max(0, window - period))
+        window, overlap = self._latent_window_steps(
+            total, target_h, target_w, window_frames, overlap_frames,
+        )
         if window >= total:
             return None
         logger.info(
@@ -10458,14 +10637,17 @@ class H3UpscaleEngine:
             "[H3 Upscale] latent windows: %d frame(s) from %d window(s)",
             written, made,
         )
-        return frames
+        return frames, window, overlap
 
     def _latent_upscale_images(self, latent, image, vae, scale_to_megapixels, latent_upscale_model,
-                               latent_segment_upscale: bool = False):
+                               latent_segment_upscale: bool = False,
+                               latent_window_frames="auto", latent_overlap_frames="auto"):
         """h3_upscale_mode = latent: resize the H3 latent with the learned 3D resizer, then decode.
 
         The latent input wins; without it the image is encoded with the vae first. Returns
-        (frames [T,H,W,3], target_h, target_w) in pixel space.
+        (frames [T,H,W,3], target_h, target_w, window) in pixel space. `window` is the
+        (steps, context) plan the segmented path used, or None for one whole-clip pass;
+        the pixel diffusion takes its windows from it so both stages cover the same frames.
         """
         if vae is None:
             raise ValueError(
@@ -10518,11 +10700,15 @@ class H3UpscaleEngine:
             segmented = self._latent_upscale_segments(
                 samples, vae, latent_upscale_model,
                 target_lat_h, target_lat_w, target_h, target_w,
+                window_frames=latent_window_frames,
+                overlap_frames=latent_overlap_frames,
             )
             if segmented is not None:
-                device = image.device if image is not None else torch.device("cpu")
-                return (segmented.to(device=device, dtype=torch.float32),
-                        target_h, target_w)
+                frames, window, overlap = segmented
+                # Keep the clip on the CPU: the windows were decoded one at a time,
+                # and the pixel diffusion reads one window at a time as well, so the
+                # whole clip never has to live on the card.
+                return frames, target_h, target_w, (window, overlap)
 
         upscaled = upscale_h3_latent(
             samples,
@@ -10556,7 +10742,7 @@ class H3UpscaleEngine:
             int(samples.shape[-1]), int(samples.shape[-2]), target_lat_w, target_lat_h,
             frames.shape[0], int(samples.shape[2]),
         )
-        return frames.to(device=device, dtype=torch.float32), target_h, target_w
+        return frames.to(device=device, dtype=torch.float32), target_h, target_w, None
 
     # ------------------------------------------------------------------------------------------
     def _decode_latent_audio(self, latent, audio_vae):
@@ -12215,6 +12401,7 @@ class H3UpscaleEngine:
         shared_face_plan=None, precomputed_face_cache=None,
         latent_noise_offset: float = 0.0, tone_lock: float = 1.0, sam3_prompt: str = "head", face_structure_lock: float = 0.8, reference_pose_match: bool = True, reference_flow_align: bool = True, face_chroma_lock: float = 0.9, face_seamless_blend: bool = True, frontal_only_threshold: float = 0.0, locks_follow_denoise: bool = True, redraw_only: bool = False, align_to_source: bool = True, chroma_lock: float = 0.9, edge_protect: float = 0.85, diffusion_mix: float = 1.0,
         latent_segment_upscale: bool = False,
+        latent_window_frames="auto", latent_overlap_frames="auto",
         **kwargs
     ):
         # H3 tile diffusion always runs without guidance (cfg 1.0) and the node has no
@@ -12258,13 +12445,35 @@ class H3UpscaleEngine:
         tile_h = (tile_height // 16) * 16
         padding = (tile_padding // 16) * 16
 
+        # A latent window is also the pixel render window: the diffusion after the resize
+        # runs on the same frame span the resizer and the decoder used, so a long clip is
+        # sampled one window at a time instead of as one clip.
+        diffusion_window = diffusion_overlap = diffusion_overlap_after = 0
         if mode == "latent":
             # Learned 3D latent resize, then decode: the base image comes out of the latent.
-            resized_images, target_h, target_w = self._latent_upscale_images(
+            (resized_images, target_h, target_w,
+             latent_window) = self._latent_upscale_images(
                 latent, image, vae, scale_to_megapixels, latent_upscale_model,
                 latent_segment_upscale=bool(latent_segment_upscale),
+                latent_window_frames=latent_window_frames,
+                latent_overlap_frames=latent_overlap_frames,
             )
             batch_size, c = resized_images.shape[0], resized_images.shape[-1]
+            if latent_window is not None:
+                window_steps, overlap_steps = latent_window
+                diffusion_window = video_frames_for_latents(window_steps)
+                context_frames = video_frames_for_latents(overlap_steps)
+                (diffusion_overlap, diffusion_overlap_after,
+                 diffusion_render) = self._h3_render_plan(
+                    diffusion_window, context_frames,
+                )
+                logger.info(
+                    "[H3 Upscale] latent diffusion: %d frame(s) owned, %d frame(s) of "
+                    "context before and %d after; %d frame(s) per render (an H3 grid "
+                    "length)",
+                    diffusion_window, diffusion_overlap, diffusion_overlap_after,
+                    diffusion_render,
+                )
         else:
             target_w, target_h = scale_to_megapixel_target(w, h, scale_to_megapixels)
             if mode == "off":
@@ -12329,6 +12538,8 @@ class H3UpscaleEngine:
                 scheduler, denoise, seed, latent_noise_offset, lock_scale,
                 t_mix, t_edge, t_detail, align_to_source, tile_diffusion,
                 pin_frames=pin_frames,
+                temporal_window=diffusion_window, temporal_overlap=diffusion_overlap,
+                temporal_overlap_after=diffusion_overlap_after,
             )
         else:
             output_batch = []

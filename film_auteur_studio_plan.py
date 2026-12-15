@@ -1106,6 +1106,50 @@ def split_spatial_states(action):
     )
 
 
+#: A second place inside one shot line: a new heading after a full stop or a
+#: cut cue's colon. The match is the space between them, so the heading itself
+#: stays at the start of its part. A heading at the very start is the shot's
+#: own and does not split.
+_INLINE_SCENE_SLUG = re.compile(
+    r"(?<=[.:])\s+(?=(?:INT\.|EXT\.|INT\.\/EXT\.|EXT\.\/INT\.|EXT\/INT\.|"
+    r"I\/E\.|EST\.))",
+    re.IGNORECASE,
+)
+#: A cut cue belongs to neither shot: it is the join, and the two headings
+#: either side of it say where each shot plays.
+_CUT_CUE_TAIL = re.compile(
+    r"\s*(?:CUT TO|SMASH CUT TO|MATCH CUT TO|DISSOLVE TO|FADE TO)\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+
+def split_shot_places(line):
+    """A shot line split where it names another place.
+
+    One shot plays in one set: its blocking, its camera path and its location
+    plate all belong to that place. A line that reads "EXT. FOREST - DAY. She
+    runs. CUT TO: INT. HOUSE - DAY. She stops." used to render one shot in the
+    first set for its whole length, because the later heading never reached
+    the planner. Each part keeps the heading that owns it, so each becomes its
+    own shot with its own set and blocking.
+    """
+    text = " ".join(str(line or "").split())
+    if not text:
+        return [""]
+    parts = []
+    start = 0
+    for match in _INLINE_SCENE_SLUG.finditer(text):
+        if match.start() <= 0:
+            continue
+        parts.append(
+            _CUT_CUE_TAIL.sub("", text[start:match.start()]).strip(" ,;"),
+        )
+        start = match.start()
+    parts.append(text[start:].strip(" ,;"))
+    kept = [part for part in parts if part]
+    return kept or [text]
+
+
 def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
                total_seconds=None, warnings=None):
     """Placeholders for every shot the prompt describes.
@@ -1207,40 +1251,53 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
         texts = dict(shot_lines(section))
         numbers = sorted(texts)
         for local in range(count):
-            index += 1
             number = numbers[local] if local < len(numbers) else local + 1
             line = texts.get(number, "")
-            camera, action = split_shot_camera(line)
-            if line and not camera:
-                # A line that names no camera still renders with one: the
-                # plan's neutral fallback, so a cut between two camera-less
-                # lines is not a cut between two identical framings. The
-                # variation pass moves the second shot off it.
-                camera = _FALLBACK_CAMERA
-            # The heading names the place the shot plays in. It is kept on the
-            # shot itself so shot-to-shot decisions never have to read it back
-            # out of prose: continuity compares two shots' places, not their
-            # wording.
-            heading, _rest = split_scene_heading(line)
-            heading = " ".join(heading.split())
-            start_state, end_state, action = split_spatial_states(action)
-            shot = {
-                "id": "shot_%03d" % index,
-                "index": index,
-                "section": section_index + 1,
-                "label": "Shot %d" % index,
-                "prompt": section.strip(),
-                "camera": camera,
-                "camera_position": "",
-                "action": action,
-                "start_state": start_state,
-                "end_state": end_state,
-                "duration": round(max(0.5, durations[local]), 3),
-                "status": "placeholder",
-            }
-            if heading:
-                shot["heading"] = heading
-            shots.append(shot)
+            # A line that moves to another place is that many shots: one pass
+            # plays one set, so the second heading starts a new shot instead of
+            # being folded into the first shot's action text.
+            places = split_shot_places(line)
+            seconds = max(0.5, durations[local])
+            share = round(seconds / len(places), 3)
+            for part_index, part in enumerate(places):
+                index += 1
+                camera, action = split_shot_camera(part)
+                if part and not camera:
+                    # A line that names no camera still renders with one: the
+                    # plan's neutral fallback, so a cut between two camera-less
+                    # lines is not a cut between two identical framings. The
+                    # variation pass moves the second shot off it.
+                    camera = _FALLBACK_CAMERA
+                # The heading names the place the shot plays in. It is kept on
+                # the shot itself so shot-to-shot decisions never have to read
+                # it back out of prose: continuity compares two shots' places,
+                # not their wording.
+                heading, _rest = split_scene_heading(part)
+                heading = " ".join(heading.split())
+                start_state, end_state, action = split_spatial_states(action)
+                # A split line keeps the whole slot's length: every part but
+                # the last takes an equal share, and the last takes the rest.
+                part_seconds = (
+                    share if part_index < len(places) - 1
+                    else round(seconds - share * (len(places) - 1), 3)
+                )
+                shot = {
+                    "id": "shot_%03d" % index,
+                    "index": index,
+                    "section": section_index + 1,
+                    "label": "Shot %d" % index,
+                    "prompt": section.strip(),
+                    "camera": camera,
+                    "camera_position": "",
+                    "action": action,
+                    "start_state": start_state,
+                    "end_state": end_state,
+                    "duration": round(max(0.5, part_seconds), 3),
+                    "status": "placeholder",
+                }
+                if heading:
+                    shot["heading"] = heading
+                shots.append(shot)
     return shots
 
 

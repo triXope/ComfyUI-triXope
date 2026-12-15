@@ -35,15 +35,18 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import glob
 import hashlib
 import inspect
 import io as _io_streams
 import json
+import logging
 import math
 import mimetypes
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.request
@@ -353,6 +356,22 @@ def _latent_upscale_models():
 
 
 UPSCALE_MODES = ("Off", "Latent", "Pixel", "Both")
+
+# A latent upscale window is rendered on H3's frame grid, so the window picker offers
+# those lengths (22 + 17k frames) and nothing in between. Auto keeps the memory
+# estimate, which is what sizes a window on the card actually in use.
+LATENT_WINDOW_FRAME_OPTIONS = ["auto"] + [str(22 + 17 * step) for step in range(21)]
+# Context on each side of a window. 0 turns it off; the rest step up to a window's own
+# length. Auto keeps the engine's LATENT_SEGMENT_OVERLAP.
+LATENT_OVERLAP_FRAME_OPTIONS = [
+    "auto", "0", "8", "16", "22", "39", "56", "73", "90", "107", "124",
+]
+# Base sampling offers the same window and overlap lengths as the latent upscale.
+SAMPLING_WINDOW_FRAME_OPTIONS = LATENT_WINDOW_FRAME_OPTIONS
+SAMPLING_OVERLAP_FRAME_OPTIONS = LATENT_OVERLAP_FRAME_OPTIONS
+# Auto keeps the engine's own choice for the window and the studio's old overlap.
+SAMPLING_AUTO_WINDOW_FRAMES = 124
+SAMPLING_AUTO_OVERLAP_FRAMES = 39
 
 
 def _pixel_upscale_models():
@@ -776,14 +795,46 @@ class FilmAuteurStudio(io.ComfyNode):
                                          "clip's visible tail. The tail is a reference, never a "
                                          "continuation, and a hard cut starts an independent "
                                          "new shot."),
-                io.Int.Input("cross_shot_context_frames", default=192, min=22, max=192, step=17),
+                io.Int.Input(
+                    "cross_shot_context_frames", default=44, min=22, max=192, step=17,
+                    tooltip=(
+                        "Frames of the previous clip carried as the tail reference. "
+                        "The render uses at most %d frames (about 1.8 s at 24 fps): "
+                        "a longer tail plays the old take instead of this shot."
+                        % CROSS_SHOT_TAIL_MAX_FRAMES
+                    ),
+                ),
                 io.Boolean.Input("voice_continuity", default=True,
                                  tooltip="Carry the previous shot's audio when cross-shot context is on."),
-                io.Boolean.Input("sliding_windows", default=True,
-                                 tooltip="Sample shots in sequential AV windows and carry overlap as context."),
-                io.Combo.Input("window_frames_mode", options=["automatic", "manual"], default="automatic"),
-                io.Int.Input("window_frames", default=124, min=22, max=362, step=17),
-                io.Int.Input("overlap_frames", default=39, min=22, max=192, step=17),
+                io.Boolean.Input(
+                    "context_windows", default=True,
+                    display_name="Context Windows",
+                    tooltip=(
+                        "Sample each shot in overlapping H3 windows that carry "
+                        "the previous window's picture and sound as context. "
+                        "Turn it off to sample the whole shot in one pass."
+                    ),
+                ),
+                io.Combo.Input(
+                    "window_frames", options=SAMPLING_WINDOW_FRAME_OPTIONS,
+                    default="auto", display_name="Window Frames",
+                    tooltip=(
+                        "Frames each base-sampling window owns, in H3 grid "
+                        "lengths: 22, 39, 56, 73, and so on. Auto sizes the "
+                        "window from the shot length and the overlap. Used only "
+                        "when Context Windows is on."
+                    ),
+                ),
+                io.Combo.Input(
+                    "overlap_frames", options=SAMPLING_OVERLAP_FRAME_OPTIONS,
+                    default="auto", display_name="Overlap Frames",
+                    tooltip=(
+                        "Frames of context kept between base-sampling windows. "
+                        "More context smooths the joins and costs render time. "
+                        "0 turns it off; Auto uses 39 frames. Used only when "
+                        "Context Windows is on."
+                    ),
+                ),
                 io.Combo.Input(
                     "transition_mode",
                     options=["auto", "continue", "cut", "prompt"],
@@ -829,6 +880,22 @@ class FilmAuteurStudio(io.ComfyNode):
                                tooltip="Target size of each shot after the upscale pass. Ignored in Off mode and when a Latent pass has no latent_upscale_model."),
                 io.Boolean.Input("latent_segment_upscale", default=True,
                                  tooltip="Resize and decode a long shot's latent one overlapping window at a time. Each window keeps only the frames it owns; audio, trims and duration stay the same. Turn off to resize the whole latent in one pass."),
+                io.Combo.Input("latent_window_frames", options=LATENT_WINDOW_FRAME_OPTIONS,
+                               default="auto",
+                               tooltip=(
+                                   "Frames each latent upscale window owns, in H3 grid "
+                                   "lengths: 22, 39, 56, 73, and so on. Auto sizes every "
+                                   "window from the free memory estimate. A larger window "
+                                   "means fewer joins and a longer render at once."
+                               )),
+                io.Combo.Input("latent_overlap_frames", options=LATENT_OVERLAP_FRAME_OPTIONS,
+                               default="auto",
+                               tooltip=(
+                                   "Frames of context kept on each side of a latent "
+                                   "upscale window. More context smooths the joins and "
+                                   "costs render time. 0 turns the context off. Auto "
+                                   "uses the engine's own overlap."
+                               )),
                 io.Int.Input("tile_width", default=8192, min=128, max=8192, step=16,
                              tooltip="Tile width for the diffusion pass that refines each decoded shot."),
                 io.Int.Input("tile_height", default=8192, min=128, max=8192, step=16,
@@ -1217,17 +1284,20 @@ class FilmAuteurStudio(io.ComfyNode):
                     ),
                 ),
                 io.Float.Input(
-                    "depth_near", default=0.5, min=0.05, max=100.0, step=0.05,
+                    "depth_near", default=0.0, min=0.0, max=100.0, step=0.05,
                     tooltip=(
-                        "Near plane of the Blocking depth pass. Raise it when the "
-                        "control video clips the foreground to white."
+                        "Near plane of the Blocking depth pass. 0 reads the range "
+                        "from the shot's own blocking scene, so a close shot and a "
+                        "wide exterior both keep their depth. Set a number only to "
+                        "override that range."
                     ),
                 ),
                 io.Float.Input(
-                    "depth_far", default=20.0, min=0.1, max=500.0, step=0.5,
+                    "depth_far", default=0.0, min=0.0, max=500.0, step=0.5,
                     tooltip=(
-                        "Far plane of the Blocking depth pass. Raise it for wide "
-                        "exteriors, lower it to keep distant actors readable."
+                        "Far plane of the Blocking depth pass. 0 reads the range "
+                        "from the shot's own blocking scene; a fixed 20 clips every "
+                        "set deeper than 20 units to a flat white plane."
                     ),
                 ),
                 io.Float.Input(
@@ -1248,10 +1318,12 @@ class FilmAuteurStudio(io.ComfyNode):
                     ),
                 ),
                 io.Float.Input(
-                    "strength", default=1.0, min=0.0, max=10.0, step=0.01,
+                    "strength", default=0.55, min=0.0, max=10.0, step=0.01,
                     tooltip=(
                         "Apply MiniMax H3 Fun ControlNet strength for the Blocking "
-                        "control pass. 0 turns the patch off for every shot."
+                        "control pass. 0 turns the patch off for every shot. 0.55 "
+                        "suits a short turbo-LoRA schedule; 1.0 holds the frame "
+                        "flat until the last step."
                     ),
                 ),
                 io.Float.Input(
@@ -1259,8 +1331,12 @@ class FilmAuteurStudio(io.ComfyNode):
                     tooltip="First fraction of the sampling schedule where the Blocking control applies.",
                 ),
                 io.Float.Input(
-                    "end_percent", default=1.0, min=0.0, max=1.0, step=0.001,
-                    tooltip="Last fraction of the sampling schedule where the Blocking control applies.",
+                    "end_percent", default=0.55, min=0.0, max=1.0, step=0.001,
+                    tooltip=(
+                        "Last fraction of the sampling schedule where the Blocking "
+                        "control applies. 0.55 lets the last steps draw light and "
+                        "detail; 1.0 keeps the control to the end of the pass."
+                    ),
                 ),
                 # Appended after the apply window so every earlier widget keeps
                 # its saved positional value. The ControlNet tab draws it above
@@ -1340,6 +1416,20 @@ class FilmAuteurStudio(io.ComfyNode):
                         "on shots whose prompt names a registered character. Shots "
                         "with no character skip the pass. With no registered "
                         "characters every shot runs it, as before."
+                    ),
+                ),
+                # Appended last so every earlier widget keeps its saved
+                # positional value. The Advanced tab draws it under a Debug
+                # heading; it only writes the review folder and never changes
+                # the picture or a shot's render digest.
+                io.Boolean.Input(
+                    "debug_bundle", default=False,
+                    tooltip=(
+                        "Write a debug_bundle folder inside the project folder "
+                        "on every render: h3_project.json, script.txt, beats.txt, "
+                        "run.log with the studio, H3 and upscale lines, and each "
+                        "shot's blocking, first and last frame. Off by default; "
+                        "the picture does not change."
                     ),
                 ),
             ],
@@ -1472,6 +1562,8 @@ class FilmAuteurStudio(io.ComfyNode):
         regenerates only that character's AI voice and leaves its image alone.
         """
         node_id = str(getattr(getattr(cls, "hidden", None), "unique_id", "") or "")
+        # A failed earlier run could have left the debug console capture on.
+        _debug_capture_stop()
         # The prompt object identifies this execution, which is what makes a
         # stop cover every call this prompt makes to the node.
         _begin_run(node_id, getattr(getattr(cls, "hidden", None), "prompt", None))
@@ -2900,6 +2992,682 @@ def _register_project_root(project_path):
     root = _clean_project_path(project_path)
     if root:
         _PROJECT_ROOTS.add(os.path.normcase(os.path.realpath(root)))
+
+
+DEBUG_BUNDLE_DIR = "debug_bundle"
+
+
+def _debug_bundle_on(settings):
+    """True when the Advanced tab's Debug switch is on."""
+    value = settings.get("debug_bundle") if isinstance(settings, dict) else None
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _debug_bundle_start(project_path, node_id=""):
+    """Make debug_bundle in the project folder and start a fresh run log."""
+    root = _project_root(project_path)
+    if not root and node_id:
+        # A workflow that never saved a project still gets a bundle, in the
+        # same output tree its other media would use.
+        try:
+            import folder_paths
+            root = os.path.join(
+                folder_paths.get_output_directory(), "film_auteur_studio",
+                _safe_component(node_id, "node"),
+            )
+            os.makedirs(root, exist_ok=True)
+        except OSError:
+            root = ""
+    if not root:
+        return ""
+    directory = os.path.join(root, DEBUG_BUNDLE_DIR)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "run.log"), "w", encoding="utf-8") as handle:
+            handle.write("triXope debug bundle\n")
+        # A new run starts with an empty shot list, so the review never
+        # inherits the last run's report or checks a shot this run skipped.
+        try:
+            os.remove(os.path.join(directory, "review.txt"))
+        except OSError:
+            pass
+        with open(os.path.join(directory, "rendered.json"), "w", encoding="utf-8") as handle:
+            json.dump({"shots": []}, handle, indent=2)
+    except OSError as error:
+        print("[FilmAuteurStudio] debug bundle not created: %s" % error)
+        return ""
+    return directory
+
+
+_DEBUG_LOG_BUSY = threading.local()
+
+
+def _debug_bundle_log(directory, message):
+    """Append one timestamped line to debug_bundle/run.log."""
+    if not directory or getattr(_DEBUG_LOG_BUSY, "on", False):
+        return
+    _DEBUG_LOG_BUSY.on = True
+    line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
+    try:
+        with open(os.path.join(directory, "run.log"), "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except OSError as error:
+        print("[FilmAuteurStudio] debug log not written: %s" % error)
+    finally:
+        _DEBUG_LOG_BUSY.on = False
+
+
+def _debug_bundle_text(directory, name, text):
+    """Write one text file into the bundle; the render must never fail on it."""
+    if not directory:
+        return
+    try:
+        with open(os.path.join(directory, name), "w", encoding="utf-8") as handle:
+            handle.write(str(text or ""))
+    except OSError as error:
+        print("[FilmAuteurStudio] debug file %s not written: %s" % (name, error))
+
+
+def _debug_bundle_json(directory, name, value):
+    if not directory:
+        return
+    try:
+        with open(os.path.join(directory, name), "w", encoding="utf-8") as handle:
+            json.dump(value, handle, indent=2, default=str)
+    except (OSError, TypeError, ValueError) as error:
+        print("[FilmAuteurStudio] debug file %s not written: %s" % (name, error))
+
+
+_DEBUG_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_DEBUG_CAPTURE = {
+    "handler": None, "root_level": None, "old_stdout": None, "tee": None,
+}
+
+
+def _debug_clean_line(line):
+    """One console line without colour codes or trailing blanks."""
+    return _DEBUG_ANSI.sub("", str(line)).replace("\r", "").strip()
+
+
+class _DebugBundleHandler(logging.Handler):
+    """Copy logger lines, such as the H3 and upscale lines, into the bundle."""
+
+    def __init__(self, directory):
+        super().__init__(level=logging.NOTSET)
+        self.directory = directory
+
+    def emit(self, record):
+        try:
+            message = _debug_clean_line(self.format(record))
+        except Exception:
+            return
+        if message:
+            _debug_bundle_log(self.directory, "log %s: %s" % (record.name, message))
+
+
+class _DebugBundleTee:
+    """Pass console writes through and copy complete lines into the bundle."""
+
+    def __init__(self, stream, directory):
+        self._stream = stream
+        self._directory = directory
+        self._pending = ""
+        self._lock = threading.Lock()
+
+    def write(self, text):
+        try:
+            self._stream.write(text)
+        except Exception:
+            pass
+        if not text:
+            return 0
+        with self._lock:
+            self._pending += str(text).replace("\r", "\n")
+            while "\n" in self._pending:
+                line, self._pending = self._pending.split("\n", 1)
+                line = _debug_clean_line(line)
+                if line:
+                    _debug_bundle_log(self._directory, "console %s" % line[:2000])
+        return len(text)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _debug_capture_start(directory):
+    """Copy the run's logger and console output into debug_bundle/run.log."""
+    _debug_capture_stop()
+    if not directory:
+        return
+    try:
+        handler = _DebugBundleHandler(directory)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        root = logging.getLogger()
+        previous = root.level
+        if previous == logging.NOTSET or previous > logging.INFO:
+            # INFO carries the window counts; the level goes back afterwards.
+            root.setLevel(logging.INFO)
+        root.addHandler(handler)
+        stream = sys.stdout
+        tee = _DebugBundleTee(stream, directory)
+        _DEBUG_CAPTURE.update(
+            handler=handler, root_level=previous, old_stdout=stream, tee=tee,
+        )
+        sys.stdout = tee
+    except Exception as error:
+        print("[FilmAuteurStudio] debug log capture not started: %s" % error)
+
+
+def _debug_capture_stop():
+    """Stop copying the console and logger output into the bundle."""
+    handler = _DEBUG_CAPTURE.get("handler")
+    root_level = _DEBUG_CAPTURE.get("root_level")
+    stream = _DEBUG_CAPTURE.get("old_stdout")
+    tee = _DEBUG_CAPTURE.get("tee")
+    if handler is not None:
+        try:
+            logging.getLogger().removeHandler(handler)
+            handler.close()
+        except Exception:
+            pass
+    if root_level is not None:
+        logging.getLogger().setLevel(root_level)
+    if tee is not None and sys.stdout is tee and stream is not None:
+        sys.stdout = stream
+        try:
+            tee.flush()
+        except Exception:
+            pass
+    _DEBUG_CAPTURE.update(
+        handler=None, root_level=None, old_stdout=None, tee=None,
+    )
+
+
+def _debug_frame_array(frame):
+    """One frame of a batch as an HxWx3 array in 0..1, on the CPU."""
+    import numpy as np
+
+    array = frame
+    for method in ("detach", "cpu", "numpy"):
+        call = getattr(array, method, None)
+        if callable(call):
+            array = call()
+    array = np.asarray(array, dtype=np.float32)
+    while array.ndim > 3:
+        array = array[0]
+    if array.ndim == 2:
+        array = np.repeat(array[..., None], 3, axis=-1)
+    if array.shape[-1] > 3:
+        array = array[..., :3]
+    return np.clip(array, 0.0, 1.0)
+
+
+def _debug_bundle_image(directory, name, frame):
+    """Save one frame as a PNG in the bundle."""
+    if not directory:
+        return ""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        array = _debug_frame_array(frame)
+        path = os.path.join(directory, name)
+        Image.fromarray(
+            (np.clip(array, 0.0, 1.0) * 255.0).round().astype("uint8"), "RGB"
+        ).save(path, "PNG")
+        return path
+    except Exception as error:
+        print("[FilmAuteurStudio] debug image %s not written: %s" % (name, error))
+        return ""
+
+
+def _debug_bundle_rendered(directory, shot_id):
+    """Record one shot this run rendered, so the review checks only those."""
+    shot_id = str(shot_id or "").strip()
+    if not directory or not shot_id:
+        return
+    path = os.path.join(directory, "rendered.json")
+    shots = []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        shots = [
+            str(item) for item in data.get("shots") or []
+            if str(item).strip()
+        ]
+    except (OSError, ValueError, AttributeError):
+        shots = []
+    if shot_id not in shots:
+        shots.append(shot_id)
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"shots": shots}, handle, indent=2)
+    except OSError as error:
+        print("[FilmAuteurStudio] debug shot list not written: %s" % error)
+
+
+def _debug_bundle_shot_images(directory, shot, frames):
+    """Save a shot's first and last rendered frame in the bundle."""
+    if not directory or frames is None:
+        return
+    shot_id = str(shot.get("id") or "shot")
+    try:
+        first = frames[0]
+        last = frames[-1]
+    except Exception as error:
+        _debug_bundle_log(directory, "shot %s frames not read: %s" % (shot_id, error))
+        return
+    _debug_bundle_image(directory, "%s_first.png" % shot_id, first)
+    _debug_bundle_image(directory, "%s_last.png" % shot_id, last)
+
+
+def _debug_bundle_previz(directory, shot, aspect_ratio):
+    """Save the blocking picture the storyboard references, as a PNG."""
+    if not directory or not isinstance(shot, dict):
+        return
+    blocking = _shot_blocking(shot, recorded_prompt=True)
+    if blocking is None:
+        _debug_bundle_log(directory, "shot %s has no blocking scene" % shot.get("id"))
+        return
+    try:
+        from .nodes_previz import render_previz_frame
+        width, height = _previz_film_size(aspect_ratio)
+        frame = render_previz_frame(blocking["scene"], width, height)
+    except Exception as error:
+        _debug_bundle_log(
+            directory, "shot %s previz not drawn: %s" % (shot.get("id"), error),
+        )
+        return
+    _debug_bundle_image(directory, "%s_previz.png" % shot.get("id"), frame)
+
+
+def _debug_bundle_video(directory, name, frames, fps=24):
+    """Write one image batch as an H.264 MP4 in the bundle.
+
+    The bundle is a debugging aid, so a missing encoder or a bad batch must
+    leave the render alone: the error is logged and the function returns an
+    empty path. The picture is cropped by at most one row or column to keep
+    both sides even, which is what the widely playable 4:2:0 profile needs.
+    """
+    if not directory or frames is None:
+        return ""
+    path = ""
+    try:
+        import av
+        import numpy as np
+
+        batch = frames
+        for method in ("detach", "cpu", "numpy"):
+            call = getattr(batch, method, None)
+            if callable(call):
+                batch = call()
+        batch = np.asarray(batch, dtype=np.float32)
+        if batch.ndim == 3:
+            batch = batch[None, ...]
+        if batch.ndim != 4 or batch.shape[0] < 1:
+            raise ValueError("frames must be NxHxWxC; received %s" % (batch.shape,))
+        height = int(batch.shape[1]) - int(batch.shape[1]) % 2
+        width = int(batch.shape[2]) - int(batch.shape[2]) % 2
+        if height < 2 or width < 2:
+            raise ValueError("frames are too small to encode: %dx%d" % (width, height))
+        batch = np.clip(batch[:, :height, :width, :3], 0.0, 1.0)
+        target = os.path.join(directory, name)
+        path = target
+        container = av.open(target, "w", format="mp4")
+        try:
+            stream = container.add_stream(
+                "libx264", rate=max(1, int(fps)),
+                options={"crf": "20", "preset": "veryfast"},
+            )
+            stream.width = width
+            stream.height = height
+            stream.pix_fmt = "yuv420p"
+            for frame in batch:
+                video_frame = av.VideoFrame.from_ndarray(
+                    (frame * 255.0).round().astype("uint8"), format="rgb24",
+                )
+                for packet in stream.encode(video_frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        finally:
+            container.close()
+        return target
+    except Exception as error:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        print("[FilmAuteurStudio] debug video %s not written: %s" % (name, error))
+        _debug_bundle_log(
+            directory, "debug video %s not written: %s" % (name, error),
+        )
+        return ""
+
+
+def _debug_bundle_previz_video(directory, shot, aspect_ratio, fps=24):
+    """Save the whole blocking animation as one MP4, not only frame 0."""
+    if not directory or not isinstance(shot, dict):
+        return ""
+    blocking = _shot_blocking(shot, recorded_prompt=True)
+    if blocking is None:
+        _debug_bundle_log(
+            directory, "shot %s has no blocking scene for its previz video"
+            % shot.get("id"),
+        )
+        return ""
+    try:
+        from .nodes_previz import render_previz_frames
+        width, height = _previz_film_size(aspect_ratio)
+        duration = float(shot.get("duration") or 0.0)
+        frame_count = max(
+            2, int(round(max(0.5, duration) * max(1, int(fps)))),
+        )
+        frames = render_previz_frames(
+            blocking["scene"], width, height, frame_count,
+        )
+    except Exception as error:
+        print(
+            "[FilmAuteurStudio] shot %s previz video not drawn: %s"
+            % (shot.get("id"), error)
+        )
+        _debug_bundle_log(
+            directory, "shot %s previz video not drawn: %s"
+            % (shot.get("id"), error),
+        )
+        return ""
+    return _debug_bundle_video(
+        directory, "%s_previz.mp4" % shot.get("id"), frames, fps,
+    )
+
+
+def _debug_bundle_shot_video(directory, shot, source):
+    """Copy one rendered shot into the bundle under its index and shot id."""
+    if not directory or not source or not isinstance(shot, dict):
+        return ""
+    try:
+        import shutil
+
+        path = _asset_path({"file": str(source)})
+        if not path or not os.path.isfile(path):
+            _debug_bundle_log(
+                directory, "shot %s video not copied: file is missing"
+                % shot.get("id"),
+            )
+            return ""
+        index = int(shot.get("index") or 1)
+        target = os.path.join(
+            directory, "%02d_%s.mp4" % (index, shot.get("id") or "shot"),
+        )
+        if os.path.abspath(path) != os.path.abspath(target):
+            shutil.copy2(path, target)
+        return target
+    except Exception as error:
+        print(
+            "[FilmAuteurStudio] shot %s video not copied: %s"
+            % (shot.get("id"), error)
+        )
+        _debug_bundle_log(
+            directory, "shot %s video not copied: %s" % (shot.get("id"), error),
+        )
+        return ""
+
+
+def _debug_bundle_reference_file(directory, name, asset, max_width=960):
+    """Save one reference picture as a small PNG, so the bundle stays light."""
+    if not directory or not isinstance(asset, dict):
+        return ""
+    path = _asset_path(asset)
+    if not path or not os.path.isfile(path):
+        _debug_bundle_log(
+            directory, "reference %s not saved: file is missing" % name,
+        )
+        return ""
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            image.thumbnail(
+                (int(max_width), int(max_width)),
+                getattr(Image, "Resampling", Image).LANCZOS,
+            )
+            target = os.path.join(directory, name)
+            image.save(target, "PNG")
+        return target
+    except Exception as error:
+        _debug_bundle_log(directory, "reference %s not saved: %s" % (name, error))
+        return ""
+
+
+def _debug_bundle_references(directory, shot, prompt, image_refs, video_refs,
+                             video_frames):
+    """Save the pictures and location stills this shot attaches.
+
+    The reference files are the material the prompt cites, so a review can put
+    them next to the rendered frame and see whether the faces, props and place
+    followed. Pictures are copied at a readable size; a location clip becomes
+    its own first frame, which is the still H3 takes from it.
+    """
+    if not directory or not isinstance(shot, dict):
+        return
+    shot_id = str(shot.get("id") or "shot")
+    saved = {}
+    for index, asset in enumerate(image_refs or [], 1):
+        name = "%s_picture_%d.png" % (shot_id, index)
+        if _debug_bundle_reference_file(directory, name, asset):
+            saved[("Picture", index)] = name
+    for key, frames in sorted((video_frames or {}).items()):
+        if frames is None:
+            continue
+        try:
+            index = int(str(key).rsplit("_", 1)[-1])
+        except (TypeError, ValueError):
+            continue
+        try:
+            frame = frames[0]
+        except Exception:
+            frame = frames
+        name = "%s_video_%d.png" % (shot_id, index)
+        if _debug_bundle_image(directory, name, frame):
+            saved[("Video", index)] = name
+    if not saved:
+        return
+    known = {}
+    for line in _shot_reference_lines(prompt, image_refs, video_refs):
+        label = line.split(":", 1)[0]
+        known[label] = line
+    lines = []
+    for (kind, index), name in sorted(saved.items()):
+        label = "%s %d" % (kind, index)
+        line = known.get(label)
+        if line is None:
+            assets = (
+                list(image_refs or [])
+                if kind == "Picture" else list(video_refs or [])
+            )
+            asset = assets[index - 1] if 0 < index <= len(assets) else {}
+            line = "%s: %s" % (label, asset.get("name") or "?")
+        lines.append("%s -> %s" % (line, name))
+    _debug_bundle_text(directory, "%s_references.txt" % shot_id, "\n".join(lines) + "\n")
+
+
+def _debug_contact_font(size):
+    """A readable font when the host has one; the default font otherwise."""
+    from PIL import ImageFont
+
+    for name in ("arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf"):
+        try:
+            return ImageFont.truetype(name, int(size))
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def _debug_contact_fit(image, width, height):
+    """Fit one picture inside a cell without a crop, on a dark mat."""
+    from PIL import Image
+
+    image = image.convert("RGB")
+    scale = min(width / float(image.width), height / float(image.height))
+    if scale < 1.0:
+        image = image.resize(
+            (max(1, int(round(image.width * scale))),
+             max(1, int(round(image.height * scale)))),
+            getattr(Image, "Resampling", Image).LANCZOS,
+        )
+    cell = Image.new("RGB", (int(width), int(height)), (12, 12, 12))
+    cell.paste(image, ((int(width) - image.width) // 2, (int(height) - image.height) // 2))
+    return cell
+
+
+def _debug_contact_number(path):
+    """The number at the end of a bundle picture name, for a stable order."""
+    match = re.search(r"_(\d+)\.png$", os.path.basename(path))
+    return int(match.group(1)) if match else 0
+
+
+def _debug_bundle_contact(directory, shot):
+    """One contact sheet per shot: references, previz, first and last frame."""
+    if not directory or not isinstance(shot, dict):
+        return ""
+    shot_id = str(shot.get("id") or "shot")
+    refs = []
+    for pattern, label in (("%s_picture_*.png", "PIC"), ("%s_video_*.png", "VID")):
+        paths = sorted(
+            glob.glob(os.path.join(directory, pattern % shot_id)),
+            key=_debug_contact_number,
+        )
+        for path in paths:
+            refs.append((path, "%s %d" % (label, _debug_contact_number(path))))
+    frames = []
+    for name, label in (("previz", "PREVIZ"), ("first", "FIRST"), ("last", "LAST")):
+        path = os.path.join(directory, "%s_%s.png" % (shot_id, name))
+        if os.path.isfile(path):
+            frames.append((path, label))
+    if not refs and not frames:
+        return ""
+    try:
+        from PIL import Image, ImageDraw
+
+        cell_w, cell_h, label_h, gap, margin = 320, 200, 22, 10, 16
+        title_h = 34
+        columns = max(1, min(5, len(refs)), len(frames))
+        rows = [refs[start:start + columns] for start in range(0, len(refs), columns)]
+        rows = [row for row in rows if row]
+        if frames:
+            rows.append(frames)
+        width = margin * 2 + columns * cell_w + (columns - 1) * gap
+        height = margin * 2 + title_h
+        height += len(rows) * (cell_h + label_h)
+        height += max(0, len(rows) - 1) * gap
+        sheet = Image.new("RGB", (width, height), (20, 20, 20))
+        draw = ImageDraw.Draw(sheet)
+        title_font = _debug_contact_font(20)
+        label_font = _debug_contact_font(15)
+        draw.text((margin, margin), shot_id, fill=(240, 240, 240), font=title_font)
+        draw.text(
+            (margin + 120, margin + 3),
+            "references %d / previz / first / last" % len(refs),
+            fill=(170, 170, 170), font=_debug_contact_font(14),
+        )
+        y = margin + title_h
+        for row in rows:
+            row_w = len(row) * cell_w + (len(row) - 1) * gap
+            x = (width - row_w) // 2
+            for path, label in row:
+                with Image.open(path) as image:
+                    cell = _debug_contact_fit(image, cell_w, cell_h)
+                sheet.paste(cell, (x, y))
+                text_w = draw.textlength(label, font=label_font)
+                draw.text(
+                    (x + (cell_w - text_w) / 2.0, y + cell_h + 3),
+                    label, fill=(205, 205, 205), font=label_font,
+                )
+                x += cell_w + gap
+            y += cell_h + label_h + gap
+        target = os.path.join(directory, "%s_contact.png" % shot_id)
+        sheet.save(target, "PNG")
+        return target
+    except Exception as error:
+        _debug_bundle_log(
+            directory, "shot %s contact sheet not written: %s" % (shot_id, error),
+        )
+        return ""
+
+
+def _debug_review_module():
+    """Load tools/review_bundle.py without adding tools to sys.path."""
+    import importlib.util
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "tools", "review_bundle.py",
+    )
+    spec = importlib.util.spec_from_file_location("_triXope_review_bundle", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _debug_write_review(directory):
+    """Write review.txt beside the bundle, from the review analyzer."""
+    if not directory:
+        return
+    try:
+        # The analyzer imports the builder by its plain module name. Reuse the
+        # package's own copy when the studio runs inside ComfyUI, so the
+        # framing table and the scene renderer are the objects the render used.
+        package = __package__ or ""
+        for name in ("nodes_previz", "film_auteur_camera"):
+            module = sys.modules.get(package + "." + name) if package else None
+            if module is not None:
+                sys.modules.setdefault(name, module)
+        analyzer = _debug_review_module()
+        text, errors, warnings = analyzer.report(directory)
+        target = os.path.join(directory, "review.txt")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+        print(
+            "[FilmAuteurStudio] debug review: %d error(s), %d warning(s) -> %s"
+            % (errors, warnings, target)
+        )
+        _debug_bundle_log(
+            directory, "review: %d error(s), %d warning(s)" % (errors, warnings),
+        )
+    except (Exception, SystemExit) as error:
+        print("[FilmAuteurStudio] debug review not written: %s" % error)
+
+
+def _debug_bundle_project(directory, project, settings):
+    """Write the project record the bundle was made from."""
+    if not directory:
+        return
+    record = dict(project) if isinstance(project, dict) else {}
+    _debug_bundle_json(directory, PROJECT_FILE_NAME, {
+        "kind": PROJECT_FILE_KIND,
+        "version": _PROJECT_FILE_VERSION,
+        "name": record.get("name") or "",
+        "settings": settings if isinstance(settings, dict) else {},
+        "project": record,
+    })
 
 
 def _output_paths(node_id, category, project_path="", create=True):
@@ -6360,6 +7128,8 @@ def _upscale_images(images, positive, model, vae, settings, *,
             upscale_model=pixel_pass_model,
             latent_upscale_model=latent_model if engine_mode == "latent" else "None",
             latent_segment_upscale=bool(settings.get("latent_segment_upscale", True)),
+            latent_window_frames=str(settings.get("latent_window_frames") or "auto"),
+            latent_overlap_frames=str(settings.get("latent_overlap_frames") or "auto"),
             scale_to_megapixels=float(scale_megapixels),
             tile_width=int(settings.get("tile_width", 8192) or 8192),
             tile_height=int(settings.get("tile_height", 8192) or 8192),
@@ -9516,12 +10286,13 @@ def _h3_transition_mode(mode):
 
 
 _RENDER_SETTING_KEYS = (
-    "steps", "sampler_name", "scheduler", "denoise", "window_frames_mode",
-    "window_frames", "overlap_frames", "sliding_windows", "cross_shot_context",
+    "steps", "sampler_name", "scheduler", "denoise", "context_windows",
+    "window_frames", "overlap_frames", "cross_shot_context",
     "cross_shot_context_frames", "voice_continuity", "transition_mode",
     "transition_prompt", "enforce_cuts", "ref_image_size", "ref_alpha",
     "aspect_ratio", "megapixels", "fps", "scale_to_megapixels",
     "upscale_mode", "latent_upscale_model", "latent_segment_upscale",
+    "latent_window_frames", "latent_overlap_frames",
     "pixel_upscale_model",
     "upscaling_mode", "enable_dlss5", "enable_face_detailer",
     "enable_colorfx", "segment_crf", "audio_drive",
@@ -9607,10 +10378,41 @@ def _warn_outdated_nodes_film():
     )
 
 
+def _picked_frame_count(value, default):
+    """A dropdown's frame count, or the default for auto and old values."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _sampling_window_args(window_frames, overlap_frames, context_windows):
+    """The base pass's window pickers -> H3 window arguments.
+
+    The pickers are dropdowns; an older workflow can still hold a stored
+    integer. Auto sizes the window from the shot and the overlap, so the engine
+    ignores the window number in that mode. With context off the whole shot is
+    one pass, so the picked lengths are not checked against each other.
+    """
+    sliding_windows = bool(context_windows)
+    overlap = _picked_frame_count(overlap_frames, SAMPLING_AUTO_OVERLAP_FRAMES)
+    picked = str(window_frames if window_frames is not None else "").strip().lower()
+    if picked in ("", "auto"):
+        return (SAMPLING_AUTO_WINDOW_FRAMES, overlap, "automatic",
+                sliding_windows)
+    window = _picked_frame_count(picked, SAMPLING_AUTO_WINDOW_FRAMES)
+    if sliding_windows and window <= overlap:
+        raise ValueError(
+            "Window Frames (%d) must be larger than Overlap Frames (%d); pick a "
+            "larger window, a smaller overlap, or Auto." % (window, overlap)
+        )
+    return window, overlap, "manual", sliding_windows
+
+
 def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_videos,
                    ref_audios, keyframe, seed, steps, sampler_name, scheduler, denoise,
                    aspect_ratio, megapixels, length_seconds, window_frames,
-                   overlap_frames, window_frames_mode, sliding_windows,
+                   overlap_frames, context_windows,
                    ref_image_size, ref_alpha, transition_mode, transition_prompt,
                    enforce_cuts, cross_shot_context_frames, voice_continuity,
                    audio_drive=False, drive_audio=None, story_beats="",
@@ -9618,6 +10420,10 @@ def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_video
     """One H3 video pass for one planned shot."""
     from .nodes_film import H3FilmEngine
     transition_mode = _h3_transition_mode(transition_mode)
+    (window_frames, overlap_frames, window_frames_mode,
+     sliding_windows) = _sampling_window_args(
+        window_frames, overlap_frames, context_windows
+    )
     ref_alpha = _safe_reference_alpha(ref_alpha)
     ref_token_short_edge = _reference_token_short_edge(refs)
     arguments = dict(
@@ -10588,16 +11394,106 @@ def _storyboard_shot_camera(prompt):
 def _storyboard_camera_phrase(shot, prompt=""):
     """The camera phrase this shot frames with: the plan's own, else its shot line."""
     camera = " ".join(str((shot or {}).get("camera") or "").split())
-    return camera or _storyboard_shot_camera(prompt)
+    return _single_camera_move(camera) or _storyboard_shot_camera(prompt)
 
 
-def _select_shot_references(assets, prompt, time_of_day=""):
+#: The words that name a camera move rather than a framing. A phrase with one
+#: of these is where the shot's action with the camera starts.
+_CAMERA_MOVE_WORD_RE = re.compile(
+    r"\b(push(?:es|ing)?|pull(?:s|ing)?|zoom(?:s|ing)?|pan(?:s|ning)?|"
+    r"tilt(?:s|ing)?|track(?:s|ing)?|truck(?:s|ing)?|dolly|dollies|"
+    r"crane(?:s)?|arc(?:s)?|orbit(?:s)?|circl(?:e|es|ing)|whip(?:s)?|"
+    r"follow(?:s|ing)?|pedestal(?:s|ing)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _single_camera_move(phrase):
+    """The one camera move a shot performs, with the framing words before it.
+
+    A phrase that names two moves ("a wide shot, push in, then truck right") is
+    two actions in one shot. H3 follows the first move it reads and drops the
+    rest, while the blocking pass can play both, so the picture and the words
+    disagree about what the camera does. The first move, and the framing words
+    that introduce it, are what both are given. A phrase with no move at all
+    is returned as written, because a framing alone is not a move to cut.
+    """
+    text = " ".join(str(phrase or "").split())
+    if not text:
+        return ""
+    parts = [
+        part.strip() for part in re.split(
+            r"\s*(?:,|;|\.|\bthen\b|\band then\b)\s*", text,
+        ) if part.strip()
+    ]
+    if len(parts) < 2 or not any(_CAMERA_MOVE_WORD_RE.search(part) for part in parts):
+        return text
+    moves = [
+        index for index, part in enumerate(parts)
+        if _CAMERA_MOVE_WORD_RE.search(part)
+    ]
+    if moves[0] == 0:
+        # The move word can name the shot itself ("a tracking Shot") rather
+        # than start a second action. Keep the framing words after it, and
+        # stop at a second move if the phrase really performs two.
+        end = moves[1] if len(moves) > 1 else len(parts)
+        return ", ".join(parts[:end])
+    return ", ".join(parts[:moves[0] + 1])
+
+
+_SHOT_LINE_BLOCK_RE = re.compile(
+    r"(?ms)^\[Shot\s+\d+\].*?(?=\n\s*\n|\Z)",
+)
+
+
+def _cite_shot_subjects(prompt):
+    """Name every attached video subject in the shot's own description line.
+
+    A definition on its own is a label the description never uses. H3 keeps
+    that reference only weakly, and a location video is the usual casualty: it
+    is attached as <Video 1>, defined, and never named in the action, so the
+    render invents a new set instead of using the plate. Each attached video
+    subject the shot line does not name gets one sentence at the end of that
+    line, where the action and the camera are read.
+    """
+    text = str(prompt or "")
+    definitions = _prompt_subject_definitions(text)
+    videos = [entry for entry in definitions if entry["kind"] == "video"]
+    if not videos:
+        return text
+    match = _SHOT_LINE_BLOCK_RE.search(text)
+    if match is None:
+        return text
+    line = match.group(0)
+    missing = []
+    for entry in videos:
+        label = "<Subject %d>" % entry["subject"]
+        if label not in line and label not in missing:
+            missing.append(label)
+    if not missing:
+        return text
+    sentence = (
+        " The place, its set dressing and its light are exactly those of %s:"
+        " where the action text and the reference differ, the reference decides"
+        " how the place looks. Do not invent or restyle what it does not show."
+        " Do not copy the reference camera move."
+        % ", ".join(missing)
+    )
+    return text[:match.end()] + sentence + text[match.end():]
+
+
+def _select_shot_references(assets, prompt, time_of_day="", place=""):
     """Pick cited character/prop images and cited location videos for one shot.
 
     A location video is attached only when it was made at the shot's locked
     hour: a night run must not load a daylight plate and relight the scene.
     A location with no recorded hour still passes, so projects saved before
     the hour was recorded keep their references.
+
+    ``place`` is the shot's own place key. The plate for that place is
+    attached even when the shot's line never cites it: without it, a shot in
+    a new set had no set reference, and the carried tail of the shot before
+    it kept the old place on screen.
     """
     wanted = _normalise_time_of_day(time_of_day)
     if wanted and isinstance(assets, dict):
@@ -10619,7 +11515,68 @@ def _select_shot_references(assets, prompt, time_of_day=""):
         assets, text, ("location_list",), "video",
     )
     text = _clean_prompt_references(text, image_definitions + video_definitions)
-    return image_refs, video_refs, text
+    if place:
+        plate = _place_plate_asset(assets, place, time_of_day)
+        if plate is not None and plate not in video_refs:
+            video_refs.append(plate)
+            text = _with_place_plate_definition(text, plate, len(video_refs))
+    return image_refs, video_refs, _cite_shot_subjects(text)
+
+
+def _place_plate_asset(assets, place, time_of_day=""):
+    """The saved location plate for one place, at the shot's hour when known.
+
+    Names match the way the plate's own hour is matched: a plate called
+    "HOUSE" is the plate for a heading "EXT. HOUSE - NIGHT", with or without
+    the scene prefix. A project with no plate for the place gets ``None``, so
+    a place the film never made a set for cannot attach another place's video.
+    """
+    key = _normalise_reference_name(place)
+    if not key or not isinstance(assets, dict):
+        return None
+    wanted = _normalise_time_of_day(time_of_day)
+    for asset in assets.get("location_list") or []:
+        if not isinstance(asset, dict):
+            continue
+        name = _normalise_reference_name(asset.get("name"))
+        # The plate's own name has to sit inside the place, as the hour lock
+        # matches them: "HOUSE" is the plate for "INT. HOUSE", while a plate
+        # for the "GUEST HOUSE" is not the plate for every house in the film.
+        if not name or name not in key:
+            continue
+        if wanted and not _location_time_matches(
+                _reference_time_of_day(asset), wanted):
+            continue
+        return asset
+    return None
+
+
+def _with_place_plate_definition(prompt, plate, number):
+    """Name an attached place plate in the prompt, so H3 reads it as the set.
+
+    The plate is attached by position, and the definition says what that
+    position holds. Its subject number is one past the highest already used,
+    so the new line cannot collide with a definition the writer wrote.
+    """
+    name = " ".join(str(plate.get("name") or "").split())
+    if not name:
+        return prompt
+    text = str(prompt or "")
+    numbers = [
+        int(value) for value in re.findall(r"<Subject\s+(\d+)>", text, re.IGNORECASE)
+    ]
+    line = "<Subject %d> is %s in <Video %d>" % (
+        (max(numbers) + 1) if numbers else 1, name, max(1, int(number)),
+    )
+    if line in text:
+        return text
+    header = re.search(r"(?m)^\s*subject_definitions\s*:", text)
+    if header is not None:
+        end = text.find("\n", header.end())
+        if end < 0:
+            return text.rstrip() + "\n" + line
+        return text[:end + 1] + line + "\n" + text[end + 1:]
+    return "subject_definitions:\n%s\n\n%s" % (line, text.lstrip())
 
 
 def _shot_reference_lines(prompt, image_refs, video_refs):
@@ -10907,6 +11864,10 @@ def _guard_continuity(project, values, assets, settings, uses_references=True):
 # frame, so the join keeps that original frame and skips the duplicate.
 # A longer crossfade visibly double-exposed the two takes.
 CROSS_SHOT_MIN_FRAMES = 22
+# A tail is a look at the cut, not a re-run of the shot before it. Past about
+# two seconds H3 starts playing the old take instead of the new one, so a
+# longer request is capped here and the shot keeps its own action.
+CROSS_SHOT_TAIL_MAX_FRAMES = 44
 # A clip always keeps at least this much of its media on screen.
 _MIN_SHOT_SECONDS = 0.5
 
@@ -11282,6 +12243,172 @@ def _cross_shot_source(shots, position):
         if not earlier.get("segment") or not _asset_exists({"file": earlier.get("segment")}):
             continue
         return earlier
+    return None
+
+
+def _render_start_warnings(settings):
+    """Settings that will not do what the tab promises, as console warnings.
+
+    None of these stops a render: each one is a look the user may want. They
+    are printed once at the start of the pass, because the failure they name
+    (a flat frame, a schedule that never resolves) is only visible afterwards,
+    and the run takes long enough that guessing is expensive.
+    """
+    settings = settings if isinstance(settings, dict) else {}
+    messages = []
+    turbo = str(settings.get("turbo_lora") or "").strip().lower()
+    has_turbo = turbo not in ("", "none")
+    try:
+        steps = int(settings.get("steps", 20) or 20)
+    except (TypeError, ValueError, OverflowError):
+        steps = 20
+    try:
+        denoise = float(settings.get("denoise", 1.0))
+    except (TypeError, ValueError, OverflowError):
+        denoise = 1.0
+    if has_turbo and steps > 16:
+        messages.append(
+            "turbo LoRA with %d steps: the LoRA resolves in about 8-12 steps, "
+            "so the extra steps add render time, not detail" % steps
+        )
+    if not has_turbo and steps < 16:
+        messages.append(
+            "%d steps with no turbo LoRA leaves the schedule unfinished; 20 or "
+            "more is the normal length" % steps
+        )
+    if has_turbo and denoise < 0.99:
+        messages.append(
+            "denoise %.2f on a turbo LoRA starts from a partly noisy frame; "
+            "1.0 is the schedule the LoRA was trained for" % denoise
+        )
+    control = _controlnet_settings(settings)
+    if control["enable_controlnet"]:
+        if control["strength"] > 0.7:
+            messages.append(
+                "ControlNet strength %.2f holds every frame on the depth pass; "
+                "0.55 still follows blocking and lets the last steps draw light"
+                % control["strength"]
+            )
+        if control["end_percent"] > 0.85:
+            messages.append(
+                "ControlNet applies to %.0f%% of the schedule; past about 55%% "
+                "the control wins over the prompt and the frame stays flat"
+                % (control["end_percent"] * 100.0)
+            )
+        if control["include_canny_edges"]:
+            messages.append(
+                "Include Canny Edges adds line detail to the depth pass; on a "
+                "turbo schedule it renders as a flat drawing"
+            )
+    return messages
+
+
+def _shot_room_warnings(shots):
+    """Camera keys that sit outside a shot's room, for the start-of-pass rail.
+
+    The settings rails above are about one render; this one is about a scene.
+    A camera past a side wall or behind the back wall makes the depth pass a
+    flat wall with the actors behind it, and a run is long enough that finding
+    that out afterwards is expensive. The message only warns: nothing here
+    moves a key or skips a shot, because each framing can be the shot the
+    director wants.
+    """
+    try:
+        from .nodes_previz import room_warnings
+    except Exception:
+        return []
+    messages = []
+    for position, shot in enumerate(shots or [], 1):
+        if not isinstance(shot, dict):
+            continue
+        blocking = _shot_blocking(shot, recorded_prompt=True)
+        scene = blocking.get("scene") if isinstance(blocking, dict) else None
+        if not isinstance(scene, dict):
+            continue
+        for text in room_warnings(scene):
+            messages.append(
+                "shot %s: %s" % (shot.get("index") or position, text)
+            )
+    return messages
+
+
+def _shot_backdrop_warnings(shots):
+    """Shots whose 360 backdrop sits behind a lens that is not locked off.
+
+    A 360 capture is a still picture, so it is drawn only for a locked-off
+    shot: the lens may travel 0.5 m and turn 5 degrees from its first key.
+    A shot past that keeps its backdrop and renders without it. The message
+    only warns: nothing here moves a key or drops the picture, because the
+    move can be the shot the director wants.
+    """
+    try:
+        from .nodes_previz import backdrop_warnings
+    except Exception:
+        return []
+    messages = []
+    for position, shot in enumerate(shots or [], 1):
+        if not isinstance(shot, dict):
+            continue
+        blocking = _shot_blocking(shot, recorded_prompt=True)
+        scene = blocking.get("scene") if isinstance(blocking, dict) else None
+        if not isinstance(scene, dict):
+            continue
+        for text in backdrop_warnings(scene):
+            messages.append(
+                "shot %s: %s" % (shot.get("index") or position, text)
+            )
+    return messages
+
+
+def _context_tail_frames(settings):
+    """The tail length one render uses, and the length it was asked for.
+
+    The two differ only when the request is past the cap, which the caller
+    reports. A missing or unreadable value is the tab's own default.
+    """
+    settings = settings if isinstance(settings, dict) else {}
+    try:
+        requested = int(settings.get("cross_shot_context_frames", 192) or 192)
+    except (TypeError, ValueError, OverflowError):
+        requested = 192
+    requested = max(CROSS_SHOT_MIN_FRAMES, requested)
+    return min(requested, CROSS_SHOT_TAIL_MAX_FRAMES), requested
+
+
+def _same_place(first, second):
+    """True unless both shots name a place and the places differ.
+
+    An unknown place is not elsewhere, so a shot with no place keeps the tail:
+    only two known, different places are a cut to a new set.
+    """
+    left = _shot_place_key(first)
+    right = _shot_place_key(second)
+    if not left or not right:
+        return True
+    return left == right
+
+
+def _tail_source(shots, position, shot=None):
+    """The clip this shot may carry a tail from, or ``None`` across a place.
+
+    The tail is a reference, and across a cut it must not be the new set: a
+    shot in another place carried the old place's tail, which held the room on
+    screen and kept its sound under the cut. The earlier clip is still the
+    source inside one place, so continuity there is unchanged.
+    """
+    source = _cross_shot_source(shots, position)
+    if source is None:
+        return None
+    shot = shot if isinstance(shot, dict) else {
+        "id": None,
+    }
+    if _same_place(source, shot):
+        return source
+    print(
+        "[FilmAuteurStudio] shot %s moves to %s; not carrying shot %s's %s tail"
+        % (shot.get("id"), _shot_place_key(shot) or "another place",
+           source.get("id"), _shot_place_key(source) or "earlier")
+    )
     return None
 
 
@@ -11976,12 +13103,9 @@ def _apply_shot_extension(
             aspect_ratio=str(settings.get("aspect_ratio") or "21:9 (Ultrawide)"),
             megapixels=float(settings.get("megapixels", 0.55) or 0.55),
             length_seconds=seconds + _EXTENSION_OVERLAP_SECONDS,
-            window_frames=int(settings.get("window_frames", 124) or 124),
-            overlap_frames=int(settings.get("overlap_frames", 39) or 39),
-            window_frames_mode=str(
-                settings.get("window_frames_mode") or "automatic"
-            ),
-            sliding_windows=bool(settings.get("sliding_windows", True)),
+            window_frames=str(settings.get("window_frames") or "auto"),
+            overlap_frames=str(settings.get("overlap_frames") or "auto"),
+            context_windows=bool(settings.get("context_windows", True)),
             ref_image_size=str(settings.get("ref_image_size") or "mixed"),
             ref_alpha=_safe_reference_alpha(settings.get("ref_alpha")),
             transition_mode="auto", transition_prompt="",
@@ -12822,6 +13946,21 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     megapixels = float(settings.get("megapixels", 0.55) or 0.55)
     base_seed = int(settings.get("seed", 0) or 0)
     project_path = project.get("project_path") or ""
+    debug_dir = ""
+    if _debug_bundle_on(settings) and not preview:
+        _debug_capture_stop()
+        debug_dir = _debug_bundle_start(project_path, node_id)
+        if debug_dir:
+            _debug_bundle_text(debug_dir, "script.txt", screenplay)
+            _debug_bundle_text(debug_dir, "beats.txt", values.get("story_beats") or "")
+            _debug_bundle_log(
+                debug_dir,
+                "run start: %d shot(s), %s fps, %s, mode=%s"
+                % (len(shots), settings.get("fps"), settings.get("aspect_ratio"),
+                   resolved_mode),
+            )
+            _debug_bundle_project(debug_dir, project, settings)
+            _debug_capture_start(debug_dir)
 
     try:
         from .nodes_film import aspect_megapixel_size
@@ -12842,10 +13981,17 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     live_av_latent = None
     live_av_shot = ""
     context_on = bool(settings.get("cross_shot_context", True))
-    context_frames = max(
-        CROSS_SHOT_MIN_FRAMES,
-        int(settings.get("cross_shot_context_frames", 192) or 192),
-    )
+    for warning in _render_start_warnings(settings):
+        print("[FilmAuteurStudio] warning: %s" % warning)
+    for warning in _shot_room_warnings(shots) + _shot_backdrop_warnings(shots):
+        print("[FilmAuteurStudio] warning: %s" % warning)
+    context_frames, requested_tail = _context_tail_frames(settings)
+    if context_frames != requested_tail:
+        print(
+            "[FilmAuteurStudio] cross-shot tail capped at %d frames (requested %d): "
+            "a longer tail plays the previous take instead of this shot"
+            % (context_frames, requested_tail)
+        )
 
     ref_hash = _reference_hash(assets)
     location_hash = _hash_text("|".join(
@@ -12915,7 +14061,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 scene_times.get(shot.get("id")) or _shot_time_of_day(shot)
             )
             image_refs, video_refs, selected_prompt = _select_shot_references(
-                assets, shot_prompt, shot_time,
+                assets, shot_prompt, shot_time, place=_shot_place_key(shot),
             )
             if selected_prompt:
                 shot_prompt = selected_prompt
@@ -12927,6 +14073,18 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             shot_seconds = float(shot.get("duration") or 5.0)
         except (TypeError, ValueError):
             shot_seconds = 5.0
+        _debug_bundle_log(
+            debug_dir,
+            "shot %s start: %.2fs camera=%r setup: steps=%s denoise=%s "
+            "upscale_mode=%s latent_window=%s latent_overlap=%s" % (
+                shot.get("id"), shot_seconds, str(shot.get("camera") or ""),
+                settings.get("steps"), settings.get("denoise"),
+                settings.get("upscale_mode"), settings.get("latent_window_frames"),
+                settings.get("latent_overlap_frames"),
+            ),
+        )
+        _debug_bundle_previz(debug_dir, shot, aspect_ratio)
+        _debug_bundle_previz_video(debug_dir, shot, aspect_ratio, fps)
         keyframe, key_hash = None, "none"
         if use_keyframes and preview:
             # A planned prompt only needs to know whether a storyboard exists,
@@ -12959,7 +14117,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         # its section, including across place and hour changes: the tail is a
         # reference, never a continuation, which the hard-cut note says.
         context_source = (
-            _cross_shot_source(shots, shot_position)
+            _tail_source(shots, shot_position, shot)
             if (context_on and local_number > 1) else None
         )
         # The writer's prompt keeps its own overall_soundscape. FilmAuteurH3
@@ -13086,6 +14244,9 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             image_refs = _extension_reference_assets(image_refs)
         refs = _load_selected_reference_batch(image_refs)
         ref_videos = _load_location_reference_batch(video_refs, base_w, base_h)
+        _debug_bundle_references(
+            debug_dir, shot, shot_prompt, image_refs, video_refs, ref_videos,
+        )
         ref_audios = None
         if not (audio_drive or not use_references):
             voice_text = shot_prompt + "\n" + str(shot_beats or "")
@@ -13301,12 +14462,9 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 denoise=float(settings.get("denoise", 1.0) or 1.0),
                 aspect_ratio=aspect_ratio, megapixels=megapixels,
                 length_seconds=shot_seconds,
-                window_frames=int(settings.get("window_frames", 124) or 124),
-                overlap_frames=int(settings.get("overlap_frames", 39) or 39),
-                window_frames_mode=str(
-                    settings.get("window_frames_mode") or "automatic"
-                ),
-                sliding_windows=bool(settings.get("sliding_windows", True)),
+                window_frames=str(settings.get("window_frames") or "auto"),
+                overlap_frames=str(settings.get("overlap_frames") or "auto"),
+                context_windows=bool(settings.get("context_windows", True)),
                 ref_image_size=str(settings.get("ref_image_size") or "mixed"),
                 ref_alpha=_safe_reference_alpha(settings.get("ref_alpha")),
                 transition_mode=str(settings.get("transition_mode") or "auto"),
@@ -13396,6 +14554,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 fps=fps, crf=int(settings.get("segment_crf", 16) or 16),
                 project_path=project_path, audio=shot_audio,
             )
+            _debug_bundle_shot_video(debug_dir, shot, asset["file"])
+            _debug_bundle_shot_images(debug_dir, shot, frames)
+            _debug_bundle_contact(debug_dir, shot)
+            _debug_bundle_rendered(debug_dir, shot.get("id"))
             shot["status"] = "rendered"
             shot["segment"] = asset["file"]
             shot["segment_url"] = asset["video_url"]
@@ -13453,6 +14615,9 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 "url": asset["video_url"], "duration": shot_seconds,
             })
             print("[FilmAuteurStudio] shot %s rendered -> %s" % (shot.get("id"), asset["file"]))
+            _debug_bundle_log(
+                debug_dir, "shot %s rendered: %s" % (shot.get("id"), asset["file"]),
+            )
         except Exception as error:
             if _interrupted() or _is_interrupt(error):
                 _stop_current_prompt()
@@ -13465,6 +14630,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             shot["status"] = "error"
             shot["error"] = str(error)
             print("[FilmAuteurStudio] shot %s failed: %s" % (shot.get("id"), error))
+            _debug_bundle_log(debug_dir, "shot %s failed: %s" % (shot.get("id"), error))
         finally:
             frames = positive = latent = sampled = shot_audio = None
             refs = ref_videos = ref_audios = keyframe = None
@@ -13483,6 +14649,11 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     assets["segments"] = segments
     project["assets"] = assets
     _publish_project(node_id, project)
+    if debug_dir:
+        _debug_capture_stop()
+        _debug_bundle_project(debug_dir, project, settings)
+        _debug_bundle_log(debug_dir, "run end: %d segment(s)" % len(segments))
+        _debug_write_review(debug_dir)
     return json.dumps(segments)
 
 
@@ -19699,6 +20870,90 @@ def _system_stats_payload(project_path=""):
     return stats
 
 
+#: One hand-made hero mesh may be this large. A .glb of a hero prop is a few
+#: megabytes; the cap keeps a mistaken video file out of the project.
+MESH_MAX_BYTES = 64 * 1024 * 1024
+# A 360 capture is a still picture, so it is far smaller than a mesh. The
+# upload keeps one copy in the project's backdrops folder.
+BACKDROP_MAX_BYTES = 32 * 1024 * 1024
+_BACKDROP_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _save_blocking_mesh(project, raw, filename):
+    """Copy one hand-made .glb into the project's meshes folder.
+
+    The file the user picked is only read. The project receives its own copy,
+    named after the file and its content, so importing the same file twice
+    leaves one mesh and the blocking scene can name it by path.
+    """
+    root = _clean_project_path((project or {}).get("project_path"))
+    if not root or not os.path.isdir(root):
+        raise ValueError("save this project to a folder before importing a mesh")
+    if not raw:
+        raise ValueError("the selected file is empty")
+    if len(raw) > MESH_MAX_BYTES:
+        raise ValueError("that mesh is too large to load")
+    if raw[:4] != b"glTF":
+        raise ValueError("that file is not a .glb")
+    stem = _safe_component(
+        os.path.splitext(os.path.basename(str(filename or "")))[0], "mesh",
+    )
+    directory = os.path.join(root, "meshes")
+    os.makedirs(directory, exist_ok=True)
+    tag = hashlib.sha1(raw).hexdigest()[:8]
+    path = os.path.join(directory, "%s_%s.glb" % (stem, tag))
+    with open(path, "wb") as handle:
+        handle.write(raw)
+    return {"path": path, "name": os.path.basename(path)}
+
+
+def _backdrop_image_type(raw):
+    """The image extension one file's own bytes prove, or ``""``.
+
+    The extension alone is not proof: a video renamed to .jpg would reach
+    Pillow and fail at render time. These are the signatures of the three
+    still formats the Blocking tab and the rasterizer both read.
+    """
+    if len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if len(raw) >= 3 and raw[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"):
+        return ".webp"
+    return ""
+
+
+def _save_blocking_backdrop(project, raw, filename):
+    """Copy one 360 capture into the project's backdrops folder.
+
+    The picked file is only read. The project receives its own copy, named
+    after the file and its content, so importing the same picture twice
+    leaves one backdrop and a shot can name it by path.
+    """
+    root = _clean_project_path((project or {}).get("project_path"))
+    if not root or not os.path.isdir(root):
+        raise ValueError(
+            "save this project to a folder before importing a 360 backdrop"
+        )
+    if not raw:
+        raise ValueError("the selected file is empty")
+    if len(raw) > BACKDROP_MAX_BYTES:
+        raise ValueError("that image is too large to load")
+    extension = _backdrop_image_type(raw)
+    if not extension:
+        raise ValueError("that file is not a .jpg, .png or .webp image")
+    stem = _safe_component(
+        os.path.splitext(os.path.basename(str(filename or "")))[0], "backdrop",
+    )
+    directory = os.path.join(root, "backdrops")
+    os.makedirs(directory, exist_ok=True)
+    tag = hashlib.sha1(raw).hexdigest()[:8]
+    path = os.path.join(directory, "%s_%s%s" % (stem, tag, extension))
+    with open(path, "wb") as handle:
+        handle.write(raw)
+    return {"path": path, "name": os.path.basename(path)}
+
+
 def _register_routes():
     global _ROUTES_REGISTERED
     if _ROUTES_REGISTERED:
@@ -19984,6 +21239,166 @@ def _register_routes():
             except ValueError as error:
                 return web.json_response({"error": str(error)}, status=400)
             return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    if "/film_auteur_studio/mesh_upload" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/mesh_upload")
+        async def upload_blocking_mesh(request: web.Request) -> web.Response:
+            import asyncio
+
+            try:
+                form = await request.post()
+            except Exception as error:
+                return web.json_response(
+                    {"error": "the mesh upload is not readable: %s" % error},
+                    status=400,
+                )
+            upload = form.get("mesh")
+            if upload is None or not getattr(upload, "file", None):
+                return web.json_response({"error": "choose a .glb file"}, status=400)
+            raw = upload.file.read(MESH_MAX_BYTES + 1)
+            if len(raw) > MESH_MAX_BYTES:
+                return web.json_response(
+                    {"error": "that mesh is too large to load"}, status=400,
+                )
+            try:
+                project = json.loads(str(form.get("project") or ""))
+            except ValueError:
+                return web.json_response(
+                    {"error": "the project must travel with the mesh"}, status=400,
+                )
+            if not isinstance(project, dict):
+                return web.json_response(
+                    {"error": "the project must travel with the mesh"}, status=400,
+                )
+            try:
+                payload = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: _save_blocking_mesh(
+                        project, raw, str(form.get("name") or ""),
+                    ),
+                )
+            except ValueError as error:
+                return web.json_response(
+                    {"error": str(error)}, status=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            except Exception as error:
+                return web.json_response(
+                    {"error": "cannot load the mesh: %s" % error},
+                    status=500, headers={"Cache-Control": "no-store"},
+                )
+            return web.json_response(
+                payload, headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/mesh" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/mesh")
+        async def read_blocking_mesh(request: web.Request) -> web.Response:
+            import asyncio
+
+            path = str(request.query.get("path") or "").strip()
+            if not path.lower().endswith(".glb") or not os.path.isfile(path):
+                return web.json_response({"error": "choose a .glb file"}, status=404)
+            try:
+                size = os.path.getsize(path)
+            except OSError as error:
+                return web.json_response({"error": str(error)}, status=404)
+            if size > MESH_MAX_BYTES:
+                return web.json_response(
+                    {"error": "that mesh is too large to load"}, status=400,
+                )
+            # Reading the file is disk work: keep it off the event loop.
+            def read() -> bytes:
+                with open(path, "rb") as handle:
+                    return handle.read()
+
+            try:
+                raw = await asyncio.get_running_loop().run_in_executor(None, read)
+            except OSError as error:
+                return web.json_response({"error": str(error)}, status=404)
+            return web.Response(
+                body=raw, content_type="model/gltf-binary",
+                headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/backdrop_upload" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/backdrop_upload")
+        async def upload_blocking_backdrop(request: web.Request) -> web.Response:
+            import asyncio
+
+            try:
+                form = await request.post()
+            except Exception as error:
+                return web.json_response(
+                    {"error": "the image upload is not readable: %s" % error},
+                    status=400,
+                )
+            upload = form.get("image")
+            if upload is None or not getattr(upload, "file", None):
+                return web.json_response(
+                    {"error": "choose a 360 image file"}, status=400,
+                )
+            raw = upload.file.read(BACKDROP_MAX_BYTES + 1)
+            if len(raw) > BACKDROP_MAX_BYTES:
+                return web.json_response(
+                    {"error": "that image is too large to load"}, status=400,
+                )
+            try:
+                project = json.loads(str(form.get("project") or ""))
+            except ValueError:
+                return web.json_response(
+                    {"error": "the project must travel with the image"}, status=400,
+                )
+            if not isinstance(project, dict):
+                return web.json_response(
+                    {"error": "the project must travel with the image"}, status=400,
+                )
+            try:
+                payload = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: _save_blocking_backdrop(
+                        project, raw, str(form.get("name") or ""),
+                    ),
+                )
+            except ValueError as error:
+                return web.json_response(
+                    {"error": str(error)}, status=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            except Exception as error:
+                return web.json_response(
+                    {"error": "cannot load the image: %s" % error},
+                    status=500, headers={"Cache-Control": "no-store"},
+                )
+            return web.json_response(
+                payload, headers={"Cache-Control": "no-store"},
+            )
+
+    if "/film_auteur_studio/backdrop" not in existing:
+        @PromptServer.instance.routes.get("/film_auteur_studio/backdrop")
+        async def read_blocking_backdrop(request: web.Request) -> web.Response:
+            path = str(request.query.get("path") or "").strip()
+            extension = os.path.splitext(path)[1].lower()
+            if extension not in _BACKDROP_EXTENSIONS or not os.path.isfile(path):
+                return web.json_response(
+                    {"error": "choose a 360 image file"}, status=404,
+                )
+            try:
+                size = os.path.getsize(path)
+            except OSError as error:
+                return web.json_response({"error": str(error)}, status=404)
+            if size > BACKDROP_MAX_BYTES:
+                return web.json_response(
+                    {"error": "that image is too large to load"}, status=400,
+                )
+            content_type = mimetypes.guess_type(path)[0] or ""
+            if not content_type.startswith("image/"):
+                return web.json_response(
+                    {"error": "choose a 360 image file"}, status=404,
+                )
+            # The tab draws this picture on its own sphere, so the browser
+            # must not reuse an older copy after a new import.
+            return web.FileResponse(
+                path, headers={"Cache-Control": "no-store"},
+            )
 
     if "/film_auteur_studio/reference_upload" not in existing:
         @PromptServer.instance.routes.post("/film_auteur_studio/reference_upload")
@@ -20346,6 +21761,55 @@ def _register_routes():
                 payload, headers={"Cache-Control": "no-store"},
             )
 
+    if "/film_auteur_studio/blocking_retry" not in existing:
+        @PromptServer.instance.routes.post("/film_auteur_studio/blocking_retry")
+        async def blocking_retry(request: web.Request) -> web.Response:
+            import asyncio
+
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response(
+                    {"error": "blocking request must be JSON"}, status=400,
+                )
+            shot = body.get("shot") if isinstance(body, dict) else None
+            if not isinstance(shot, dict) or not str(shot.get("id") or "").strip():
+                return web.json_response(
+                    {"error": "a shot with an id is required"}, status=400,
+                )
+            assets, stored = _blocking_route_context(body)
+            llm = _blocking_llm_settings({
+                "blocking_llm": body.get("blocking_llm"),
+                "text_clip": body.get("text_clip"),
+            })
+            # A stop from an older rebuild belongs to that rebuild, not this
+            # one: start this job with a clear stop.
+            _BLOCKING_CANCEL.clear()
+            node_id = str(body.get("node_id") or "")
+            # The job may have to wait for a prompt that holds the lock. Say
+            # so now, so the tab names the retry as the next process.
+            _publish_blocking_job("waiting", node_id)
+            try:
+                payload = await asyncio.get_running_loop().run_in_executor(
+                    None, _blocking_retry_job,
+                    shot, assets, stored, llm,
+                    str(body.get("story_beats") or ""), node_id,
+                )
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            except BaseException as error:
+                if _is_interrupt(error):
+                    return web.json_response(
+                        {"cancelled": True},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if isinstance(error, Exception):
+                    return web.json_response({"error": str(error)}, status=500)
+                raise
+            return web.json_response(
+                payload, headers={"Cache-Control": "no-store"},
+            )
+
     if "/film_auteur_studio/file" not in existing:
         @PromptServer.instance.routes.get("/film_auteur_studio/file")
         async def serve_project_file(request: web.Request) -> web.StreamResponse:
@@ -20611,6 +22075,31 @@ def _shot_subject_labels(shot, stored=None):
     return labels
 
 
+_ANIMATE_PRONOUN_RE = re.compile(
+    r"\b(?:he|she|him|her|his|they|them|their)\b", re.IGNORECASE,
+)
+
+
+def _shot_cited_subject_numbers(shot, stored=None):
+    """The <Subject N> numbers this shot's own text cites.
+
+    The project's label map covers the whole film, so the blocking builder
+    must not treat every label as this shot's cast. Only the numbers written
+    in the shot's own fields are cited; a name written in words is found by
+    ``_blocking_asset_cast`` instead.
+    """
+    if not isinstance(shot, dict):
+        return set()
+    fields = ("heading", "description", "action", "start_state", "end_state",
+              "camera", "beats")
+    text = " ".join(str(shot.get(key) or "") for key in fields)
+    return {
+        int(number) for number in re.findall(
+            r"<Subject\s+(\d+)>", text, re.IGNORECASE,
+        )
+    }
+
+
 def _shot_blocking_prompt(shot, stored=None):
     """The shot text a heuristic blocking scene is built from.
 
@@ -20778,17 +22267,37 @@ def _blocking_cast(shot, assets=None, stored=None):
     if not isinstance(shot, dict):
         return []
     labels = _shot_subject_labels(shot, stored)
+    # Only the labels this shot's own text cites are its cast. The label map
+    # covers the whole film, so taking all of it staged every character and
+    # prop in every setup: a landscape shot got the lead and the hare, and the
+    # ControlNet then asked the render for people the shot never names. A
+    # label the shot names in words still joins through the asset lists below.
+    numbers = _shot_cited_subject_numbers(shot, stored)
+    text = _shot_blocking_prompt(shot, stored)
     cast = [
         {"name": info["name"], "kind": info["kind"]}
-        for info in labels.values()
+        for number, info in labels.items()
         if info["kind"] in ("character", "location", "prop")
+        and (number in numbers or _names_in_text([info["name"]], text))
     ]
     known = {entry["name"].casefold() for entry in cast}
-    for entry in _blocking_asset_cast(assets, _shot_blocking_prompt(shot, stored)):
+    for entry in _blocking_asset_cast(assets, text):
         if entry["name"].casefold() in known:
             continue
         known.add(entry["name"].casefold())
         cast.append(entry)
+    if not any(str(entry.get("kind") or "") in ("character", "quadruped")
+               for entry in cast):
+        # A legacy line that only says "she" cites no label. When the film
+        # has exactly one character, that is the lead the pronoun means; a
+        # second character makes the line genuinely ambiguous, so no actor is
+        # invented rather than staging the wrong person.
+        characters = [
+            info for info in labels.values() if info["kind"] == "character"
+        ]
+        if len(characters) == 1 and _ANIMATE_PRONOUN_RE.search(
+                _without_quoted_speech(text)):
+            cast.append({"name": characters[0]["name"], "kind": "character"})
     descriptions = _blocking_prop_descriptions(assets)
     stand_ins = _blocking_prop_stand_ins(assets)
     for entry in cast:
@@ -20844,7 +22353,7 @@ def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.
     from .nodes_previz import (
         _apply_beat_timing, _apply_end_state_continuity,
         _apply_screen_continuity, _same_location, _separate_marks,
-        blocking_llm_prompt, scene_from_llm,
+        blocking_llm_prompt, enforce_shot_framing, scene_from_llm,
     )
 
     writer = ScreenplayFormatterNode()
@@ -20889,6 +22398,11 @@ def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.
     # own words name is kept.
     _separate_marks(objects, text=text)
     scene["objects"] = objects
+    # A text model picks its own lens: an "extreme wide" came back at 40
+    # degrees on a 20 metre mark while the shot list asked for 55 at 14. The
+    # named size is the shot list's framing, so it is written over the reply's
+    # camera while the reply's staging and move stay as staged.
+    scene = enforce_shot_framing(scene, camera)
     return scene
 
 
@@ -20943,7 +22457,7 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
             flush=True,
         )
     try:
-        from .nodes_previz import scene_from_prompt
+        from .nodes_previz import _shot_location, scene_from_prompt
     except Exception as error:
         raise RuntimeError("blocking previz is unavailable: %s" % error)
     # Props travel too: a caps prop name followed by an action verb ("CHAIR
@@ -20955,13 +22469,18 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
     # predates beat timing still reads its own block without waiting for a run.
     beats = _shot_beat_line(shot, shot.get("story_beats"), shot.get("shot_count"))
     duration = float(shot.get("duration") or 6.0)
+    # The place's plate names the set as well as its look: its name and the
+    # hour it was made at reach the builder with the heading.
+    plate = _place_plate_asset(
+        assets, _shot_location(str(shot.get("heading") or "")),
+    )
     settings = llm if isinstance(llm, dict) else {}
     mode = str(settings.get("mode") or "off").strip().lower()
     if mode in ("clip", "ollama"):
         try:
             return _blocking_scene_from_text_model(
                 text, cast, settings,
-                camera=str(shot.get("camera") or ""),
+                camera=_single_camera_move(shot.get("camera")),
                 duration=duration, beats=beats,
                 previous=shot.get("previous"),
                 heading=str(shot.get("heading") or ""),
@@ -20980,7 +22499,7 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
     return scene_from_prompt(
         text,
         duration=duration,
-        camera=str(shot.get("camera") or ""),
+        camera=_single_camera_move(shot.get("camera")),
         start_state=str(shot.get("start_state") or ""),
         end_state=str(shot.get("end_state") or ""),
         cast=cast,
@@ -20989,6 +22508,7 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
         heading=str(shot.get("heading") or ""),
         previous_heading=str(shot.get("previous_heading") or ""),
         layout=shot.get("scene_layout"),
+        plate=plate,
     )
 
 
@@ -21056,6 +22576,66 @@ def _blocking_migrate_payload(shot, blocking, assets=None, stored=None):
     record["blocking"] = blocking
     _ensure_shot_blocking([record], assets, stored)
     return {"blocking": record.get("blocking") or blocking}
+
+
+def _blocking_retry_payload(shot, assets=None, stored=None, llm=None,
+                           story_beats=""):
+    """One shot's setup, built again from its own text.
+
+    The retry is the small door beside Generate Camera Setups: only this shot
+    is restaged, so a shot that came out wrong is fixed without touching the
+    rest of the film. A shot without an id cannot be put back, so it is
+    refused instead of guessed at.
+    """
+    if not isinstance(shot, dict) or not str(shot.get("id") or "").strip():
+        raise ValueError("a shot with an id is required")
+    record = dict(shot)
+    record.pop("blocking", None)
+    # The whole-film beat sheet needs the film's shot count to find this
+    # shot's block. A retry sends one shot, so resolve its line here and store
+    # it on the record: the builder then reads the right beats without the
+    # sheet being matched against a one-shot film.
+    beats = _shot_beat_line(
+        shot, shot.get("story_beats"), shot.get("shot_count"),
+    )
+    record.pop("story_beats", None)
+    if beats:
+        record["beats"] = beats
+    else:
+        record.pop("beats", None)
+    # The record now carries the shot's own beat line, so the builder must
+    # not match the whole film's sheet against a one-shot list.
+    _ensure_shot_blocking([record], assets, stored, llm, story_beats=None)
+    blocking = record.get("blocking")
+    if not isinstance(blocking, dict):
+        raise RuntimeError("the shot's setup could not be built")
+    return {"id": str(shot.get("id") or ""), "blocking": blocking}
+
+
+def _blocking_retry_job(shot, assets=None, stored=None, llm=None,
+                        story_beats="", node_id=""):
+    """Rebuild one shot's blocking after the job already running.
+
+    The retry asks the server directly, outside ComfyUI's prompt queue, so it
+    waits for the running job like Generate Camera Setups does. ``node_id``
+    lets the tab's corner pill name the retry while it waits and while it runs.
+    """
+    with _JOB_LOCK:
+        if _BLOCKING_CANCEL.is_set():
+            _publish_blocking_job("idle", node_id)
+            return {"cancelled": True}
+        _publish_blocking_job("running", node_id)
+        try:
+            payload = _blocking_retry_payload(
+                shot, assets, stored, llm, story_beats,
+            )
+            # A Stop pressed during the parse keeps this shot's setup: no
+            # half-built setup goes back, exactly as a stopped rebuild does.
+            if _BLOCKING_CANCEL.is_set():
+                return {"cancelled": True}
+            return payload
+        finally:
+            _publish_blocking_job("idle", node_id)
 
 
 def _blocking_regenerate_job(shots, assets=None, stored=None, llm=None,
@@ -21200,6 +22780,18 @@ def _merge_action_paths(scene, generated):
     return normalize_scene(old)
 
 
+#: The generated-scene schema. A new number makes the next queue rebuild every
+#: generated setup that still matches its baseline, while an edited setup is
+#: kept. Version 5 reads the shot's own camera size and angle for the framing,
+#: so a version-4 setup can sit at the wrong distance and lens. Version 6
+#: stages only the cast the shot cites, enforces the shot list's lens on a
+#: text-model scene, and refreshes the camera of a staging edit whose keys
+#: were never touched. Version 7 carries each beat's facing from the last key,
+#: so a walk is not spun to camera between beats, and reads a falling hair or
+#: light as scenery instead of laying the actor down.
+BLOCKING_SCENE_VERSION = 7
+
+
 def _blocking_scene_edits(scene, fingerprints=None):
     """What changed in a scene since it was generated: ``other`` and/or ``camera``.
 
@@ -21236,13 +22828,16 @@ def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None,
     * an untouched generated scene is rebuilt in place. A scene from a build
       that recorded fingerprints must still match them exactly; a scene from
       before that must match the current builder's own output exactly. A
-      version-4 scene that still matches its baseline is rebuilt too, so the
-      place's shared scene layout reaches a project made before it;
+      version-4 scene that still matches its baseline is rebuilt too, so a
+      setup with the old camera framing gets the shot's own framing;
     * a scene whose only recorded edit is the camera keeps its camera keys and
-      takes the regenerated staging and action paths, which is what version 4
-      adds;
-    * any other edited scene is kept exactly and marked edited, so the
-      version-4 upgrade cannot rebuild it again;
+      takes the regenerated staging and action paths;
+    * a scene whose staging was edited but whose camera keys were never touched
+      keeps every object and path and takes the shot list's camera keys, so a
+      hand-moved prop cannot leave an extreme wide at a 40 degree lens;
+    * any other edited scene is kept exactly and marked edited. A kept camera
+      that still disagrees with the shot list is marked ``framing_stale`` for
+      the review and the console, and is never moved;
     * a legacy scene has no baseline, so it is kept whole and only gains the
       action paths its characters lack, shifted to their own marks.
 
@@ -21261,7 +22856,7 @@ def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None,
     if (str(blocking.get("built") or "") == "studio"
             or not isinstance(scene, dict)):
         return False
-    if version >= 4:
+    if version >= BLOCKING_SCENE_VERSION:
         # A scene of this build is rebuilt only when the place already staged
         # a set. A single-shot place has nothing to align, and rebuilding it
         # without the project's asset lists would lose its recorded cast.
@@ -21285,6 +22880,7 @@ def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None,
     if not (isinstance(fingerprints, dict) and fingerprints.get("generated")):
         fingerprints = blocking
     edits = _blocking_scene_edits(scene, fingerprints)
+    camera_kept = False
     if edits["recorded"] and not edits["other"] and not edits["camera"]:
         # The scene still matches the baseline it was generated from, so it is
         # untouched even if this build's builder has since changed: rebuild.
@@ -21294,28 +22890,74 @@ def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None,
         # A legacy scene that happens to match the current builder exactly.
         blocking["scene"] = generated
         blocking.pop("edited", None)
+    elif edits["recorded"] and not edits["camera"]:
+        # The staging was edited but the camera keys were never touched. Keep
+        # every object and path the director placed, and take the new camera
+        # keys: the shot list's framing is not an edit to lose.
+        staged = json.loads(json.dumps(scene))
+        staged["keyframes"] = json.loads(json.dumps(generated["keyframes"]))
+        blocking["scene"] = staged
+        blocking["edited"] = True
     elif edits["recorded"] and edits["camera"] and not edits["other"]:
         staged = json.loads(json.dumps(generated))
         staged["keyframes"] = scene.get("keyframes") or generated["keyframes"]
         blocking["scene"] = staged
         blocking["edited"] = True
+        camera_kept = True
     elif edits["recorded"]:
         # A hand-edited setup with a baseline: keep it exactly.
         blocking["edited"] = True
+        camera_kept = True
     elif blocking.get("edited") is True:
         # A legacy setup the editor already marked as hand-edited: keep it
         # exactly too. There is no baseline to merge against.
-        pass
+        camera_kept = True
     else:
         # Legacy setup with no baseline or edit marker: keep every object and
         # camera key and only add the action paths the old builder never wrote.
         blocking["scene"] = _merge_action_paths(scene, generated)
         blocking["edited"] = True
+        camera_kept = True
     blocking["built"] = "heuristic"
     blocking["prompt"] = _shot_blocking_prompt(shot, stored)
-    blocking["version"] = 4
+    blocking["version"] = BLOCKING_SCENE_VERSION
     blocking.update(baseline)
+    if camera_kept and not _blocking_framing_matches(blocking.get("scene"), shot):
+        # A key the director moved is never moved back. Say plainly that this
+        # setup's camera no longer matches the shot list, so the review can
+        # show it instead of the mismatch being a silent surprise.
+        blocking["framing_stale"] = True
+        print(
+            "[FilmAuteurStudio] shot %s keeps its hand-edited camera; it "
+            "does not match the shot-list framing" % shot.get("id")
+        )
+    else:
+        blocking.pop("framing_stale", None)
     return json.dumps(blocking, sort_keys=True, default=str) != before
+
+
+def _blocking_framing_matches(scene, shot):
+    """Whether a scene's opening lens follows the shot list's named framing.
+
+    Only the opening key is checked: a push-in or zoom changes the lens on a
+    later key by design. A shot that names no size is always a match.
+    """
+    try:
+        from .nodes_previz import _CAMERA_FRAMES, _named_shot_camera_size
+    except Exception:
+        return True
+    camera = " ".join(str((shot or {}).get("camera") or "").split())
+    size = _named_shot_camera_size(camera)
+    if not size:
+        return True
+    keys = scene.get("keyframes") if isinstance(scene, dict) else None
+    if not isinstance(keys, list) or not keys or not isinstance(keys[0], dict):
+        return True
+    wanted = float(_CAMERA_FRAMES.get(size, (0.0, 45.0))[1])
+    try:
+        return abs(float(keys[0].get("fov") or 0.0) - wanted) <= 0.6
+    except (TypeError, ValueError):
+        return False
 
 
 def _blocking_scene_untouched(scene, blocking):
@@ -21550,7 +23192,7 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
                 if str(blocking.get("built") or "") != "heuristic":
                     # A record that does not even claim to be generated is the
                     # director's own: keep it exactly.
-                    blocking["version"] = 4
+                    blocking["version"] = BLOCKING_SCENE_VERSION
                     blocking["edited"] = True
                     if isinstance(blocking.get("scene"), dict):
                         previous_scene = blocking["scene"]
@@ -21564,10 +23206,10 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
                 blocking["scene"] = normalize_scene(blocking["scene"])
             except Exception:
                 pass
-            # Version 4 rebuilds an untouched generated scene with the current
-            # cast/prop reader: version 3 scenes could stage a negated noun or
-            # a continuity note. An edited scene keeps its work; see
-            # ``_upgrade_blocking_scene``.
+            # Version 5 rebuilds an untouched generated scene with the current
+            # camera framing: a version-4 scene can frame an extreme wide at
+            # 40 degrees and 20 units while the shot list asks 55 at 14. An
+            # edited scene keeps its work; see ``_upgrade_blocking_scene``.
             try:
                 _upgrade_blocking_scene(
                     build_shot, blocking, assets, stored, llm,
@@ -21604,7 +23246,7 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
             "scene": scene,
             "prompt": prompt,
             "built": "heuristic",
-            "version": 4,
+            "version": BLOCKING_SCENE_VERSION,
             # The names this scene's cast came from, so the ghost check knows
             # an actor is real even when the shot's verb is not in its lists.
             "cast": [
@@ -21695,13 +23337,13 @@ _CONTROLNET_DEFAULTS = {
     "include_canny_edges": False,
     "mask_target": "primary",
     "mask_grow_px": 0,
-    "depth_near": 0.5,
-    "depth_far": 20.0,
+    "depth_near": 0.0,
+    "depth_far": 0.0,
     "canny_low_threshold": 0.18,
     "canny_high_threshold": 0.38,
-    "strength": 1.0,
+    "strength": 0.55,
     "start_percent": 0.0,
-    "end_percent": 1.0,
+    "end_percent": 0.55,
 }
 
 
@@ -21744,14 +23386,39 @@ def _controlnet_settings(settings):
         "include_canny_edges": flag("include_canny_edges"),
         "mask_target": choice("mask_target", ("primary", "all_foreground")),
         "mask_grow_px": int(number("mask_grow_px", 0.0, 24.0)),
-        "depth_near": number("depth_near", 0.05, 100.0),
-        "depth_far": number("depth_far", 0.1, 500.0),
+        "depth_near": number("depth_near", 0.0, 100.0),
+        "depth_far": number("depth_far", 0.0, 500.0),
         "canny_low_threshold": number("canny_low_threshold", 0.0, 1.0),
         "canny_high_threshold": number("canny_high_threshold", 0.0, 1.0),
         "strength": number("strength", 0.0, 10.0),
         "start_percent": number("start_percent", 0.0, 1.0),
         "end_percent": number("end_percent", 0.0, 1.0),
     }
+
+
+def _blocking_needs_upgrade(blocking):
+    """True when a generated setup predates the current builder.
+
+    Only a scene that still matches the baseline it was generated from is
+    rebuilt. A director's edit is never a target: the queue keeps it exactly,
+    even when its camera no longer matches the shot list, and the review warns
+    about the mismatch instead.
+    """
+    if not isinstance(blocking, dict):
+        return False
+    if str(blocking.get("built") or "") != "heuristic":
+        return False
+    if blocking.get("edited") is True:
+        return False
+    try:
+        version = int(blocking.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version >= BLOCKING_SCENE_VERSION:
+        return False
+    if not _blocking_scene_ready(blocking):
+        return True
+    return _blocking_scene_untouched(blocking.get("scene"), blocking)
 
 
 def _queue_blocking_targets(action, settings, shots, stored=None):
@@ -21772,7 +23439,8 @@ def _queue_blocking_targets(action, settings, shots, stored=None):
             continue
         if not str(shot.get("id") or "").strip():
             continue
-        if _shot_blocking(shot, stored) is not None:
+        blocking = _shot_blocking(shot, stored)
+        if blocking is not None and not _blocking_needs_upgrade(blocking):
             continue
         targets.append(shot)
     return targets

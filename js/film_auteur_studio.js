@@ -153,6 +153,7 @@ const LABELS = {
   monitor_disk: "Monitor Disk",
   monitor_ram: "Monitor RAM",
   monitor_vram: "Monitor VRAM",
+  debug_bundle: "Debug",
 };
 // The real controls and their help copy read these names from here, so a
 // renamed action cannot leave the instructions describing a button that is gone.
@@ -725,9 +726,9 @@ assignTab("models", "video_model image_model_file h3_clip text_clip video_vae_fi
 assignTab("write", WRITE_SETTINGS.join(" "));
 assignTab("references", "audio_drive audio_drive_mode");
 assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha fps");
-assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity sliding_windows window_frames_mode window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
+assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity context_windows window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
 assignTab("controlnet", "enable_controlnet pose_translation_scale track_targets track_points_per_actor include_background_lock_tracks include_frame0_composition_guides include_canny_edges mask_target mask_grow_px depth_near depth_far canny_low_threshold canny_high_threshold strength start_percent end_percent");
-assignTab("upscale", "upscale_mode latent_upscale_model latent_segment_upscale pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
+assignTab("upscale", "upscale_mode latent_upscale_model latent_segment_upscale latent_window_frames latent_overlap_frames pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
 assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard face_detailer_smart");
 assignTab("dlss", "enable_dlss5 upscaling_mode nr_preset nr_style nr_intensity local_tone_strength local_structure_strength skin_structure_strength automatic_mask dlss_model_preset motion scene_change_threshold warmup_frames runtime_dir verify_neural_rendering");
 assignTab("colorfx", "enable_colorfx enable_color_correction enable_lut_processing enable_enhancements enable_blur_effects enable_stylistic_effects tone_lock chroma_lock hdr_intensity shadow_intensity highlight_intensity gamma brightness contrast saturation enhance_color lut_name lut_strength lut_log_process sharpness edge_enhance_strength detail_enhance_strength blur_radius gaussian_blur_radius radial_blur_strength radial_blur_center_x radial_blur_center_y radial_blur_focus_spread radial_blur_steps chromatic_aberration_r_x chromatic_aberration_r_y chromatic_aberration_b_x chromatic_aberration_b_y chromatic_blur_amount simple_film_grain_intensity simple_film_grain_monochrome scanline_intensity vignette_intensity vignette_center_x vignette_center_y soft_light_opacity soft_light_blur_radius");
@@ -756,6 +757,7 @@ const SECTION_START = {
   chromatic_aberration_r_x: "Stylistic Effects",
   monitor_cpu: "System monitors",
   face_detailer_smart: "Smart mode",
+  debug_bundle: "Debug bundle",
 };
 
 const TAB_HELP = {
@@ -812,8 +814,10 @@ const TAB_HELP = {
       "A selected actor or the camera shows colour-coded move axes and pitch/yaw rings in Top/Side; drag a handle for a constrained move or rotation.",
       "The inspector sets the selected actor's name, primitive, size, yaw and colour. + Add item stages a new actor or prop at the playhead, in front of the camera; Del removes the selected one, and an empty set is allowed.",
       "A staged prop also shows a Stand-in row with the shape it uses. Pick another shape to fix it here; the pick is the same one the Assets tab saves, and Auto returns the prop to the text guess on its next Reset.",
-      "+ Key adds the camera's pose (or the selected actor's position) at the playhead; − Key removes it. Drag the track to scrub, drag a middle key to retime it, and click a key to jump to it.",
-      "Dragging an end key inward leaves a hold at that end, so the scene still starts and ends with the shot; ↺ Reset restores the whole setup from the shot list (Undo brings your staging back).",
+      "+ Key adds the camera's pose (or the selected actor's position) at the playhead; − Key removes it. Drag the track to scrub and drag a middle key to retime it. Click a key to select it: the playhead snaps to it, its pose fills the inspector, and every edit goes to that key until you drag the playhead away.",
+      "Dragging an end key inward leaves a hold at that end, so the scene still starts and ends with the shot; ↺ Reset puts this shot's whole setup back to the state it was last generated in (Undo brings your staging back).",
+      "A 360 capture can stand behind a shot as an optional backdrop: import it from the camera row, then turn it with Yaw. It is drawn only for a locked-off shot, where the lens may travel 0.5 m and turn 5 degrees from its first key. A wider move keeps the picture in the setup and leaves it out of the render; the run's warning rail says so.",
+      "↻ on a bin, or ↻ Retry shot in its detail head, rebuilds just that shot's setup from its own text. Every other shot keeps its blocking, and the retry waits for a running job like Generate Camera Setups does.",
       "A shot's duration is the shot's own: the Blocking tab edits motion and keyframe placement, never its length.",
       "The camera's depth pass becomes the ControlNet control video when the shot is rendered; the ControlNet tab shapes its track, mask, depth and Canny settings, and frame 0 is attached to the shot's storyboard as its blocking reference picture.",
       "Editing a shot's blocking re-renders its storyboard and clip the next time either is generated; finished files stay until then.",
@@ -903,7 +907,8 @@ const TAB_HELP = {
     summary: "Sampling and shot continuity controls for every shot render.",
     points: [
       "Seed, steps, sampler, scheduler and denoise set how each shot is sampled.",
-      "Shot-to-shot context, frame windows and voice continuity decide what a shot carries from earlier shots.",
+      "Shot-to-shot context and voice continuity decide what a shot carries from earlier shots.",
+      "Context Windows samples each shot in overlapping H3 windows. Window Frames and Overlap Frames set their lengths; Auto sizes the window from the shot and uses 39 frames of overlap.",
       "Transition Mode controls how H3 joins windows inside a shot: auto, continue, cut, or prompt.",
       "Transition Prompt is the instruction read when Transition Mode is prompt, and Control After Generate changes the seed after each queued run (fixed, increment, decrement or randomize).",
       "Enforce Cuts adds a hard-cut note to every shot after the first in its section.",
@@ -983,6 +988,7 @@ const TAB_HELP = {
       "Blocking LLM is the Blocking tab's optional parse: when it is on, Generate Camera Setups and a Queue all that builds a missing setup stage each shot with the Models tab's text model, and any error falls back to the offline builder. Off uses the offline builder alone.",
       "Flush Models, Flush Cache and Flush Vram unload models, free ComfyUI's cached memory and empty the CUDA allocator cache after each finished shot.",
       "The System monitors checkboxes show or hide the CPU, Disk, RAM and VRAM readings in the view bar. All four are on by default.",
+      "Debug writes a debug_bundle folder in the project folder on each render: the project file, the script, the beats, a run log, each shot's blocking, previz video, first and last frame, and a copy of the rendered shot. It is off by default and the picture does not change.",
     ],
   },
 };
@@ -1340,6 +1346,7 @@ const CSS = `
 .h3t-blocking-transport{display:flex;align-items:center;gap:6px;flex:0 0 auto;font:11px/1.3 system-ui,sans-serif;flex-wrap:wrap}
 .h3t-blocking-transport button{background:#293246;border:1px solid #3b4761;color:#f1f5f9;border-radius:4px;padding:3px 8px;font:11px/1.3 system-ui,sans-serif;cursor:pointer}
 .h3t-blocking-transport button:hover{background:#313c54}
+.h3t-blocking-transport button:disabled{opacity:.45;cursor:default}
 .h3t-blocking-spacer{flex:1 1 auto}
 .h3t-blocking-track{padding:2px 6px;border-radius:3px;background:#1e293b;color:#38bdf8;font:600 10.5px/1.3 system-ui,sans-serif}
 .h3t-blocking-time{font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#cbd5e1;margin-left:auto}
@@ -1350,6 +1357,9 @@ const CSS = `
 .h3t-blocking-key{position:absolute;top:5px;width:10px;height:14px;margin-left:-5px;background:#38bdf8;border:1px solid #0b1220;border-radius:2px;pointer-events:auto;cursor:ew-resize;box-shadow:0 0 4px rgba(56,189,248,.55)}
 .h3t-blocking-key:hover{background:#7dd3fc}
 .h3t-blocking-key[data-locked="1"]{cursor:ew-resize;background:#64748b;box-shadow:none}
+/* A clicked key is the key the next edit writes to, so it reads as selected
+   even beside the red playhead that snaps onto it. */
+.h3t-blocking-key[data-selected="1"]{background:#fbbf24;border-color:#451a03;box-shadow:0 0 6px rgba(251,191,36,.9);z-index:5}
 .h3t-blocking-bins{width:100%}
 .h3t-blocking-bins .h3t-refs{align-items:start;grid-auto-rows:max-content}
 .h3t-blocking-bin[data-clickable="1"]{cursor:pointer}
@@ -1361,6 +1371,10 @@ const CSS = `
 .h3t-blocking-bin .h3t-ref-thumb{flex:0 0 auto;height:auto;aspect-ratio:16/9}
 .h3t-blocking-bin .h3t-ref-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 .h3t-blocking-badge{position:absolute;left:5px;top:5px;z-index:2;background:rgba(10,12,16,.82);border:1px solid #38414f;border-radius:4px;color:#c3cddd;font-size:9px;padding:1px 5px;text-transform:uppercase;letter-spacing:.04em;pointer-events:none}
+.h3t-blocking-retry{position:absolute;right:5px;top:5px;z-index:3;background:rgba(10,12,16,.82);border:1px solid #3f5a7d;border-radius:4px;color:#dbeafe;font:700 11px/1.2 system-ui,sans-serif;padding:1px 6px;cursor:pointer}
+.h3t-blocking-retry:hover:not(:disabled){background:#1e2a44;border-color:#6fa8ff;color:#eff6ff}
+.h3t-blocking-retry:disabled{opacity:.5;cursor:default}
+.h3t-blocking-retry-detail{margin-left:0}
 .h3t-blocking-bin-line{display:block;color:#8f9fb5;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
 /* The label gets its own line so the whole shot number shows, whatever the
    heading's length. */
@@ -1387,7 +1401,12 @@ const CSS = `
 .h3t-blocking-del{background:#991b1b;color:#fecaca;border:1px solid #b91c1c;border-radius:3px;padding:2px 6px;font:10.5px/1.3 system-ui,sans-serif;cursor:pointer}
 .h3t-blocking-add{background:#1e3a2f;color:#bbf7d0;border:1px solid #2f6b4d;border-radius:3px;padding:2px 8px;font:10.5px/1.3 system-ui,sans-serif;cursor:pointer}
 .h3t-blocking-add:hover:not(:disabled){background:#24523f;border-color:#3f8f67;color:#dcfce7}
+.h3t-blocking-mesh-import{background:#1e2a44;color:#bfdbfe;border:1px solid #2f4f7f;border-radius:3px;padding:2px 8px;font:10.5px/1.3 system-ui,sans-serif;cursor:pointer}
+.h3t-blocking-mesh-import:hover:not(:disabled){background:#26375a;border-color:#3f6da8;color:#dbeafe}
+.h3t-blocking-mesh{flex:1 1 auto}
+.h3t-blocking-mesh input{width:100%;min-width:120px}
 .h3t-blocking-note{color:#64748b;font:10px/1.3 system-ui,sans-serif}
+.h3t-blocking-backdrop .h3t-blocking-note{flex:1 1 100%}
 .h3t-blocking-description{display:flex;flex-direction:column;gap:2px;border-top:1px solid #262d38;padding-top:5px;margin-top:1px}
 .h3t-blocking-description>b{color:#94a3b8;font:600 9.5px/1.3 system-ui,sans-serif;text-transform:uppercase;letter-spacing:.05em}
 .h3t-blocking-description>p{margin:0;color:#c3cddd;font:11px/1.45 system-ui,sans-serif;white-space:pre-wrap}
@@ -9979,7 +9998,7 @@ async function blockingInitialData(node, shot) {
   return data;
 }
 
-// The one-time version-4 upgrade lives on the node, where the generated scene
+// The one-time version-7 upgrade lives on the node, where the generated scene
 // and its fingerprints are both available. It returns the whole blocking
 // record so a hand-edited setup keeps its camera keys, its objects and its
 // provenance instead of being replaced by a freshly generated scene.
@@ -10101,6 +10120,11 @@ async function regenerateBlocking(node, button) {
     // captured above would leave the setups on objects the editor no longer
     // shows, and the save would store the new shots without them. A replaced
     // film reuses the ids, so the shot text must match too.
+    //
+    // Drop the open editor before the swap: its destroy flushes the last
+    // edit, and that flush must land on the old setup, not overwrite the one
+    // this rebuild just built.
+    destroyBlockingEditor(state);
     const currentShots = Array.isArray(state.project?.shots)
       ? state.project.shots : [];
     for (const shot of currentShots) {
@@ -10111,9 +10135,7 @@ async function regenerateBlocking(node, button) {
       shot.blocking = blocking;
       count += 1;
     }
-    // Every editor holds the scene the reset replaced: drop it and go back to
-    // the bins, which then draw the new setups.
-    destroyBlockingEditor(state);
+    // Go back to the bins, which then draw the new setups.
     state.blockingOpen = "";
     if (state.paneBlocking?.dataset) delete state.paneBlocking.dataset.blockingGrid;
     scheduleWrite(node);
@@ -10134,18 +10156,112 @@ async function regenerateBlocking(node, button) {
   }
 }
 
-// Version 4 rebuilds generated scenes with the current cast/prop reader: a
-// version-3 scene could stage a negated noun or a continuity note. A project
-// saved by an older build still carries those scenes, so the tab asks the node
-// to upgrade each pending record once: the node rebuilds only a scene proven
-// untouched and keeps the director's edits. Studio scenes are kept.
+// ↻ on one bin rebuilds that shot alone, so a setup that came out wrong is
+// fixed without restaging the rest of the film. It asks first, because it
+// replaces the staging the director made in this one shot.
+function requestBlockingRetry(node, shot, button) {
+  if (!shot || !String(shot.id || "").trim()) return;
+  const label = blockingShotLabel(shot);
+  openConfirm(node, {
+    title: `Regenerate ${label}'s blocking?`,
+    body: (
+      `This rebuilds only ${label}'s setup from its own shot text. `
+      + "Every other shot keeps its blocking. Staging you edited in this shot "
+      + "is replaced, and this cannot be undone."
+    ),
+    confirmLabel: "Regenerate this shot",
+    onConfirm: () => {
+      closeConfirm(node);
+      void retryBlockingShot(node, shot, button);
+    },
+  });
+}
+
+async function retryBlockingShot(node, shot, button) {
+  const state = node?._h3t;
+  if (!state || !shot) return;
+  const setStatus = (text) => {
+    if (state.blockingStatus) state.blockingStatus.textContent = String(text || "");
+  };
+  const id = String(shot.id || "");
+  const text = blockingShotText(shot);
+  if (!id) return;
+  if (button) button.disabled = true;
+  state.blockingRebuilding = true;
+  state.blockingJob = "waiting";
+  scheduleQueueNext(node);
+  setStatus(`Rebuilding ${blockingShotLabel(shot)}'s setup from its text…`);
+  try {
+    const response = await api.fetchApi("/film_auteur_studio/blocking_retry", {
+      method: "POST",
+      // A text model on one shot runs longer than the frontend's request
+      // timeout, so let the route answer when it ends.
+      timeoutMs: null,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: String(node.id || ""),
+        shot: { ...blockingShotRequest(node, shot), id },
+        subject_labels: projectSubjectLabels(node),
+        assets: projectBlockingAssets(node),
+        story_beats: String(state.project?.story_beats || ""),
+        blocking_llm: String(widget(node, "blocking_llm")?.value ?? "off"),
+        text_clip: String(widget(node, "text_clip")?.value ?? ""),
+      }),
+    });
+    const data = await readJson(response);
+    if (!response.ok) {
+      throw new Error(data?.error || `HTTP ${response.status}`);
+    }
+    if (data?.cancelled) {
+      setStatus("Blocking retry stopped; this shot keeps its setup.");
+      return;
+    }
+    if (!data?.blocking || typeof data.blocking !== "object") {
+      throw new Error("the server returned no setup");
+    }
+    // A publish can replace the film while the route rebuilds the shot. Put
+    // the answer only on the row that is on screen now and still this shot.
+    const current = currentBlockingShot(state, id, text);
+    if (!current) {
+      setStatus("The film changed while this shot rebuilt; no setup was replaced.");
+      return;
+    }
+    // The open editor is for the old setup: drop it before the swap, or its
+    // destroy flush would write the old scene over this rebuilt one.
+    if (state.blockingOpen === id) destroyBlockingEditor(state);
+    current.blocking = data.blocking;
+    scheduleWrite(node);
+    // Every bin preview is keyed by the scene, so the grid must redraw even
+    // when the shot ids and labels did not change.
+    if (state.paneBlocking?.dataset) delete state.paneBlocking.dataset.blockingGrid;
+    await renderBlocking(node);
+    setStatus(`${blockingShotLabel(current)} rebuilt from its text.`);
+  } catch (error) {
+    console.error("[FilmAuteurStudio] blocking retry failed", error);
+    setStatus(`Blocking retry failed: ${error?.message || error}`);
+  } finally {
+    state.blockingRebuilding = false;
+    state.blockingJob = "idle";
+    scheduleQueueNext(node);
+    if (button) button.disabled = false;
+  }
+}
+
+// Version 6 rebuilds untouched generated scenes with the current camera
+// framing and the shot's own cast: an older scene could frame an extreme wide
+// at 40 degrees while the shot list asks for 55, and could stage the whole
+// film's cast in a landscape. A project saved by an older build still carries
+// those scenes, so the tab asks the node to upgrade each pending record once:
+// the node rebuilds only a scene proven untouched, refreshes the camera of a
+// staging edit whose keys were never touched, and keeps the director's camera
+// edits. Studio scenes are kept.
 async function upgradeBlockingScenes(node, shots) {
   const state = node?._h3t;
   if (!state) return false;
   const pending = shots.filter((shot) => (
     shot?.blocking && typeof shot.blocking === "object"
     && String(shot.blocking.built || "") === "heuristic"
-    && Number(shot.blocking.version || 0) < 4
+    && Number(shot.blocking.version || 0) < 7
     && blockingSceneReady(shot.blocking.scene)
   ));
   if (!pending.length) return false;
@@ -10290,6 +10406,16 @@ function buildBlockingBin(node, shot) {
   thumb.appendChild(placeholder);
   thumb.appendChild(el("span", "h3t-blocking-badge",
     summary.hasScene ? "3D" : "empty"));
+  const retry = el("button", "h3t-blocking-retry", "↻");
+  retry.type = "button";
+  retry.title = `Regenerate ${summary.label}'s blocking setup from its own text`;
+  retry.setAttribute("aria-label", `Regenerate ${summary.label}'s blocking setup`);
+  retry.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    requestBlockingRetry(node, shot, retry);
+  });
+  thumb.appendChild(retry);
   const meta = el("div", "h3t-ref-meta");
   meta.appendChild(el("b", "", summary.label));
   if (summary.line) {
@@ -10399,6 +10525,11 @@ async function renderBlockingDetail(node, shot) {
   if (summary.line) {
     head.appendChild(el("span", "h3t-blocking-detail-meta", summary.line));
   }
+  const retryShot = el("button", "h3t-blocking-back h3t-blocking-retry-detail", "↻ Retry shot");
+  retryShot.type = "button";
+  retryShot.title = `Regenerate ${blockingShotLabel(shot)}'s blocking setup from its own text`;
+  retryShot.addEventListener("click", () => requestBlockingRetry(node, shot, retryShot));
+  head.appendChild(retryShot);
   head.appendChild(el("span", "h3t-blocking-detail-hint",
     "Duration is the shot's own; edit motion and keyframes here"));
   host.appendChild(head);
@@ -10427,7 +10558,7 @@ async function renderBlockingDetail(node, shot) {
       shot.blocking.scene = data.scene;
       shot.blocking.prompt = data.prompt || blockingShotPrompt(shot);
       shot.blocking.built = "heuristic";
-      shot.blocking.version = 4;
+      shot.blocking.version = 7;
       if (data.beats) shot.blocking.beats = data.beats;
       if (data.fingerprints) Object.assign(shot.blocking, data.fingerprints);
       delete shot.blocking.edited;
@@ -10467,42 +10598,72 @@ async function renderBlockingDetail(node, shot) {
       standIns: propStandInMap(node),
       standInChoices: PROP_STAND_IN_CHOICES,
       standInShapes: PROP_STAND_IN_SHAPES,
+      meshSource: blockingMeshSource(node),
+      backdropSource: blockingBackdropSource(node),
       onStandIn(name, label) {
         setPropStandIn(node, name, label);
       },
       async onReset() {
         const current = currentBlockingShot(state, editingId, shotText);
         if (!current) return null;
+        const record = current.blocking && typeof current.blocking === "object"
+          ? current.blocking : {};
+        // The state the node generated: Reset puts the whole setup back, not
+        // a fresh build from the text that may stage a different shot.
+        if (blockingSceneReady(record.generated_scene)) {
+          return JSON.parse(JSON.stringify(record.generated_scene));
+        }
+        // A shot nobody has edited still carries its generated setup, so
+        // Reset is a no-op instead of a rebuild.
+        if (!record.edited && blockingSceneReady(record.scene)) {
+          return JSON.parse(JSON.stringify(record.scene));
+        }
+        // A project edited before this build stored a baseline has no copy of
+        // its generated setup left. Rebuild once from the shot's text and keep
+        // that as the baseline for every later Reset.
         const data = await blockingInitialData(node, current);
-        // The film can be replaced while the route rebuilds the setup.
         const latest = currentBlockingShot(state, editingId, shotText);
         if (!latest) return null;
         latest.blocking = {
           ...(latest.blocking || {}),
           scene: data.scene,
+          generated_scene: JSON.parse(JSON.stringify(data.scene)),
           prompt: data.prompt || blockingShotPrompt(latest),
           built: "heuristic",
-          version: 4,
+          version: 7,
           ...(data.beats ? { beats: data.beats } : {}),
           ...(data.fingerprints || {}),
         };
         delete latest.blocking.edited;
         scheduleWrite(node);
+        if (state.blockingStatus) {
+          state.blockingStatus.textContent = "This shot had no stored generated setup; Reset rebuilt it from its text once.";
+        }
         return data.scene;
       },
-      onChange(scene) {
+      onChange(scene, change = {}) {
         const current = currentBlockingShot(state, editingId, shotText);
         if (!current) return;
+        const record = current.blocking && typeof current.blocking === "object"
+          ? current.blocking : {};
+        // Keep the state the node generated before the first edit replaces
+        // it, so Reset can put the whole setup back exactly.
+        if (!blockingSceneReady(record.generated_scene)
+            && blockingSceneReady(record.scene)) {
+          record.generated_scene = JSON.parse(JSON.stringify(record.scene));
+        }
         current.blocking = {
-          ...(current.blocking || {}),
+          ...record,
           scene,
           prompt: blockingShotPrompt(current),
-          built: current.blocking?.built || "studio",
-          version: current.blocking?.version || 4,
-          // A legacy record has no fingerprints, so this marker is what tells
-          // a later one-time upgrade to keep this setup whole.
-          edited: true,
+          built: record.built || "studio",
+          version: record.version || 7,
         };
+        // Reset puts the generated scene back, so it is not a hand edit.
+        // Every other change is, and that mark keeps a later upgrade from
+        // replacing the director's staging.
+        if (change.restored) delete current.blocking.edited;
+        else current.blocking.edited = true;
         scheduleWrite(node);
         if (state.blockingStatus) {
           state.blockingStatus.textContent = "Blocking saved; this shot's storyboard and clip re-render on their next run.";
@@ -11290,6 +11451,117 @@ async function uploadReferenceImage(node, target, file) {
     console.error("[FilmAuteurStudio] reference image upload failed", error);
     setReferenceUploadStatus(node, target, String(error?.message || error));
   }
+}
+
+// A hero prop mesh: a hand-made .glb copied into the project's meshes folder,
+// then read back through the node's own route, so the tab draws the same file
+// the depth pass reads. The picker is the browser's own file dialog.
+function chooseMeshFile(node) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".glb,model/gltf-binary";
+    input.style.display = "none";
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      input.remove?.();
+      resolve(file || null);
+    });
+    // Cancelling the browser fires no change event, so the input is dropped
+    // here instead of being left behind in the node's root.
+    input.addEventListener("cancel", () => { input.remove?.(); resolve(null); });
+    node._h3t?.root?.appendChild?.(input);
+    input.click();
+  });
+}
+
+function blockingMeshSource(node) {
+  return {
+    async fetchBytes(path) {
+      if (typeof api?.fetchApi !== "function") {
+        throw new Error("reading a mesh needs the studio's server");
+      }
+      const response = await api.fetchApi(
+        `/film_auteur_studio/mesh?path=${encodeURIComponent(path)}`,
+      );
+      if (!response.ok) {
+        throw new Error(`the mesh could not be read (${response.status})`);
+      }
+      return response.arrayBuffer();
+    },
+    async importFile() {
+      const file = await chooseMeshFile(node);
+      if (!file) return null;
+      if (typeof api?.fetchApi !== "function") {
+        throw new Error("importing a mesh needs the studio's server");
+      }
+      const form = new FormData();
+      form.append("mesh", file, file.name || "hero.glb");
+      form.append("name", file.name || "hero.glb");
+      form.append("project", JSON.stringify(node?._h3t?.project || {}));
+      const response = await api.fetchApi("/film_auteur_studio/mesh_upload", {
+        method: "POST",
+        body: form,
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload?.error) {
+        throw new Error(
+          payload?.error || `Could not import the mesh (${response.status}).`,
+        );
+      }
+      return payload.path || "";
+    },
+  };
+}
+
+// A 360 capture: a still, equirectangular picture copied into the project's
+// backdrops folder, then read back through the node's own route. The tab draws
+// it on its sphere and the depth pass's colour frame samples the same file.
+function chooseBackdropFile(node) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp";
+    input.style.display = "none";
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      input.remove?.();
+      resolve(file || null);
+    });
+    input.addEventListener("cancel", () => { input.remove?.(); resolve(null); });
+    node._h3t?.root?.appendChild?.(input);
+    input.click();
+  });
+}
+
+function blockingBackdropSource(node) {
+  return {
+    url(path) {
+      return `/film_auteur_studio/backdrop?path=${encodeURIComponent(path)}`;
+    },
+    async importFile() {
+      const file = await chooseBackdropFile(node);
+      if (!file) return null;
+      if (typeof api?.fetchApi !== "function") {
+        throw new Error("importing a 360 capture needs the studio's server");
+      }
+      const form = new FormData();
+      form.append("image", file, file.name || "backdrop.jpg");
+      form.append("name", file.name || "backdrop.jpg");
+      form.append("project", JSON.stringify(node?._h3t?.project || {}));
+      const response = await api.fetchApi("/film_auteur_studio/backdrop_upload", {
+        method: "POST",
+        body: form,
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload?.error) {
+        throw new Error(
+          payload?.error || `Could not import the 360 capture (${response.status}).`,
+        );
+      }
+      return payload.path || "";
+    },
+  };
 }
 
 // The "Load local voice file..." choice: a native file browser picks one audio
