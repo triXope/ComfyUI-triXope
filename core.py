@@ -185,7 +185,7 @@ def transition_for_overlap(beats: list[dict], start_frame: int, end_frame: int) 
 
 def window_join_mode(transition_mode, prompt_transition, cut_tokens,
                      start_token, beats, start_frame, overlap_end_frame,
-                     enforce_cuts=False):
+                     enforce_cuts=False, continuous_action=False):
     """How one H3 sliding window joins the window before it.
 
     A scene cut is timeline data and always owns its window boundary. The
@@ -207,6 +207,9 @@ def window_join_mode(transition_mode, prompt_transition, cut_tokens,
         return "continue", None
     if mode == "crossfade":
         return "crossfade", None
+    if continuous_action:
+        # A long continuous shot's beats are action prose, not cuts.
+        beats = None
     if enforce_cuts and beats:
         cut = next((beat for beat in beats
                     if start_frame <= int(round(beat["start"] * FPS))
@@ -375,12 +378,23 @@ H3_AUDIO_SAFE_TOKENS = 33000
 #: overlapping windows so every pass stays in that range.
 H3_AUDIO_SAFE_WINDOW_FRAMES = 124
 
+#: Longest shot one H3 pass supports.
+H3_ONE_PASS_MAX_FRAMES = 362
+
 #: H3 canvases, and therefore reference sizes, are multiples of this many pixels.
 H3_CANVAS_MULTIPLE = 32
 
 #: Smallest short edge a reference is scaled to when the audio-safe pack cannot
 #: hold it at full size. Below this a face reference stops steering identity.
 H3_REFERENCE_MIN_SHORT_EDGE = 256
+
+#: Vision patch edge of the H3 text encoder's image and video processor.
+#: The processor packs each frame on this grid before projecting it into the
+#: text sequence, so reference pictures and videos spend text rows too.
+H3_VISION_PATCH = 28
+
+#: Fixed delimiter/instruction tokens Qwen adds for each reference item.
+H3_VISION_OVERHEAD = 32
 
 
 def h3_video_latents_for_frames(frame_count: int) -> int:
@@ -413,6 +427,35 @@ def h3_reference_pixels(width, height, scale):
     return th, tw
 
 
+def h3_scaled_reference_size(height, width, scale):
+    """One reference's grid-aligned size at ``scale``, held at the floor."""
+    th, tw = h3_reference_pixels(width, height, max(0.0, min(1.0, float(scale))))
+    if min(th, tw) < H3_REFERENCE_MIN_SHORT_EDGE:
+        floor_scale = H3_REFERENCE_MIN_SHORT_EDGE / float(
+            max(1, min(int(width), int(height)))
+        )
+        th, tw = h3_reference_pixels(width, height, min(1.0, floor_scale))
+    return th, tw
+
+
+def h3_vision_tokens(height, width, frames=1, video=False):
+    """Qwen vision tokens one reference item adds to H3's text sequence.
+
+    Pictures spend one patch per 28x28 block plus the item's delimiter tokens.
+    A reference video spends one block per temporal pair of sampled frames.
+    The patch grid rounds up and the fixed overhead is generous, so this is a
+    safe upper bound for the text encoder's vision tokens.
+    """
+    height = max(1, int(height))
+    width = max(1, int(width))
+    patches = math.ceil(height / float(H3_VISION_PATCH)) * math.ceil(
+        width / float(H3_VISION_PATCH)
+    )
+    if video:
+        patches *= max(1, int(math.ceil(max(1, int(frames)) / 2.0)))
+    return patches + H3_VISION_OVERHEAD
+
+
 def h3_reference_sizes(sizes, budget_rows):
     """Pick each reference's pixel size so the references fit a row budget.
 
@@ -431,13 +474,10 @@ def h3_reference_sizes(sizes, budget_rows):
     chosen = []
     previous = None
     for _attempt in range(32):
-        chosen = []
-        for height, width, _frames in sizes:
-            th, tw = h3_reference_pixels(width, height, scale)
-            if min(th, tw) < H3_REFERENCE_MIN_SHORT_EDGE:
-                floor_scale = H3_REFERENCE_MIN_SHORT_EDGE / float(max(1, min(int(width), int(height))))
-                th, tw = h3_reference_pixels(width, height, min(1.0, floor_scale))
-            chosen.append((th, tw))
+        chosen = [
+            h3_scaled_reference_size(height, width, scale)
+            for height, width, _frames in sizes
+        ]
         rows = sum(
             h3_reference_rows(th, tw, frames)
             for (th, tw), (_height, _width, frames) in zip(chosen, sizes)
@@ -449,20 +489,29 @@ def h3_reference_sizes(sizes, budget_rows):
     return chosen
 
 
-def h3_reference_budget(width, height, frame_count, text_tokens):
+def h3_reference_budget(width, height, frame_count, text_tokens, vision_tokens=0,
+                        window_frames=None):
     """Rows left for references inside H3's audio-safe packed sequence.
 
-    The pack holds the prompt, one sampling window's video and audio rows, and
-    every reference. The window is capped at ``H3_AUDIO_SAFE_WINDOW_FRAMES``
-    (the sampler still measures the pass it actually runs), and the prompt
-    reserves the same beat allowance the sampler adds to timestamped prompts.
-    Returns ``(budget_rows, window_rows, prompt_rows)``; ``budget_rows`` is
-    negative when the window and prompt alone overrun the safe length.
+    The pack holds the prompt, every reference's vision tokens and VAE rows,
+    and one sampling window's video and audio rows. The window is capped at
+    ``H3_AUDIO_SAFE_WINDOW_FRAMES`` unless ``window_frames`` names the pass the
+    sampler actually runs, such as a single-window shot with context windows
+    off. The prompt reserves the same beat allowance the sampler adds to
+    timestamped prompts. Returns ``(budget_rows, window_rows, prompt_rows)``;
+    ``budget_rows`` is negative when the window and prompt alone overrun the
+    safe length.
     """
-    window_tokens = min(
-        h3_video_latents_for_frames(frame_count),
-        requested_frames_to_latents(H3_AUDIO_SAFE_WINDOW_FRAMES),
-    )
+    if window_frames is None:
+        window_tokens = min(
+            h3_video_latents_for_frames(frame_count),
+            requested_frames_to_latents(H3_AUDIO_SAFE_WINDOW_FRAMES),
+        )
+    else:
+        window_tokens = min(
+            h3_video_latents_for_frames(frame_count),
+            h3_video_latents_for_frames(int(window_frames)),
+        )
     rows_per_frame = (
         math.ceil((max(1, int(height)) // 16) / 2)
         * math.ceil((max(1, int(width)) // 16) / 2)
@@ -470,7 +519,7 @@ def h3_reference_budget(width, height, frame_count, text_tokens):
     window_rows = window_tokens * rows_per_frame + 2 * frames_to_audio_latents(
         video_frames_for_latents(window_tokens)
     )
-    tokens = max(0, int(text_tokens))
+    tokens = max(0, int(text_tokens)) + max(0, int(vision_tokens))
     prompt_rows = tokens + max(256, tokens // 4)
     return H3_AUDIO_SAFE_TOKENS - window_rows - prompt_rows, window_rows, prompt_rows
 

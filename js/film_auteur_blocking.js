@@ -257,10 +257,29 @@ export function blockingBackdrop(env) {
   if (!source || typeof source !== "object") return null;
   const image = String(source.image || "").trim().slice(0, 1024);
   if (!image) return null;
-  return {
+  const backdrop = {
     image,
     yaw: round3(clamp(Number(source.yaw) || 0, -Math.PI * 2, Math.PI * 2)),
   };
+  // A location environment pack adds its matching depth panorama and the
+  // projection it was made in. A manual capture keeps exactly the two fields
+  // it always had, so an older scene normalises byte for byte as before.
+  const depth = String(source.depth || "").trim().slice(0, 1024);
+  if (depth) backdrop.depth = depth;
+  if (String(source.projection || "").trim().toLowerCase() === "equirect") {
+    backdrop.projection = "equirect";
+  }
+  const level = Number(source.level);
+  if (source.level !== undefined && Number.isFinite(level) && Math.abs(level) > 1e-9) {
+    backdrop.level = round3(clamp(level, -Math.PI / 2, Math.PI / 2));
+  }
+  return backdrop;
+}
+
+// A location environment pack is a whole sphere with a matching depth map.
+// It follows a moving lens; a legacy flat capture stays locked-off only.
+function blockingBackdropIsPack(backdrop) {
+  return Boolean(backdrop && (backdrop.projection === "equirect" || backdrop.depth));
 }
 
 // How far one shot's lens travels and turns from its first camera key. Travel
@@ -696,6 +715,14 @@ export function blockingBackdropTexture(path) {
   return BACKDROP_TEXTURES.get(String(path || "")) || null;
 }
 
+function configureBlockingBackdropTexture(THREE, texture) {
+  if (!texture) return;
+  texture.wrapS = THREE.RepeatWrapping;
+  if (texture.repeat) texture.repeat.x = -1;
+  if (texture.offset) texture.offset.x = 0.25;
+  if (typeof texture.updateMatrix === "function") texture.updateMatrix();
+}
+
 export function loadBlockingBackdrop(THREE, path, urlFor = null) {
   const key = String(path || "");
   if (!key) return Promise.resolve(null);
@@ -711,6 +738,10 @@ export function loadBlockingBackdrop(THREE, path, urlFor = null) {
     try {
       new THREE.TextureLoader().load(url, (texture) => {
         texture.colorSpace = THREE.SRGBColorSpace;
+        // Match the Python equirectangular sampler: the image centre faces
+        // -Z and the right half is +X. Three's inside sphere starts with its
+        // centre at +Z and runs U backwards, so flip U and shift it by 0.25.
+        configureBlockingBackdropTexture(THREE, texture);
         BACKDROP_TEXTURES.set(key, texture);
         THUMB_CACHE.clear();
         resolve(texture);
@@ -733,7 +764,9 @@ export function loadBlockingBackdrop(THREE, path, urlFor = null) {
 export function buildBlockingBackdrop(THREE, scene, texture) {
   const backdrop = blockingBackdrop(scene?.env);
   if (!backdrop || !texture) return null;
-  if (!blockingCameraTravel(scene).lockedOff) return null;
+  if (!blockingBackdropIsPack(backdrop)
+      && !blockingCameraTravel(scene).lockedOff) return null;
+  configureBlockingBackdropTexture(THREE, texture);
   const material = new THREE.MeshBasicMaterial({
     map: texture, side: THREE.BackSide, depthTest: false, depthWrite: false,
   });
@@ -748,8 +781,10 @@ export function buildBlockingBackdrop(THREE, scene, texture) {
     Number(anchor[0]) || 0, Number(anchor[1]) || 0, Number(anchor[2]) || 0,
   );
   // The turn is the capture's own: the picture turns under a fixed lens
-  // instead of the camera having to move around it.
+  // instead of the camera having to move around it. A level panorama also
+  // tilts the sphere, matching the Python sampler's level field.
   mesh.rotation.y = backdrop.yaw;
+  mesh.rotation.x = backdrop.level || 0;
   return { mesh, path: backdrop.image, texture };
 }
 
@@ -1261,7 +1296,8 @@ export async function renderBlockingThumbnail(scene, width = 320, height = 180) 
   // A locked-off bin preview draws the same 360 capture the stage does; a
   // picture that cannot be read leaves the sky colour behind the set.
   const backdrop = blockingBackdrop(normalized.env);
-  const backdropTexture = backdrop && blockingCameraTravel(normalized).lockedOff
+  const backdropTexture = backdrop && (blockingBackdropIsPack(backdrop)
+    || blockingCameraTravel(normalized).lockedOff)
     ? await loadBlockingBackdrop(THREE, backdrop.image)
     : null;
   const renderer = thumbnailRenderer(THREE, w, h);
@@ -1738,6 +1774,9 @@ export async function createBlockingEditor({
     if (!backdrop) {
       return `Locked-off only: the lens may travel ${BACKDROP_MAX_TRAVEL} m and turn ${BACKDROP_MAX_TURN_DEG}° from its first key.`;
     }
+    if (blockingBackdropIsPack(backdrop)) {
+      return `Drawn behind the set: this environment pack follows the camera (${travel.travel.toFixed(2)} m travel, ${travel.turn.toFixed(1)}° turn).`;
+    }
     if (!travel.lockedOff) {
       return `Not drawn: this camera travels ${travel.travel.toFixed(2)} m and turns ${travel.turn.toFixed(1)}°, past the ${BACKDROP_MAX_TRAVEL} m and ${BACKDROP_MAX_TURN_DEG}° limit.`;
     }
@@ -1984,8 +2023,10 @@ export async function createBlockingEditor({
       // view: it would cover the actors from every angle but the lens. It is
       // drawn only while the camera stays inside the locked-off limit.
       if (built.backdrop) {
+        const backdrop = blockingBackdrop(state.scene.env);
         built.backdrop.visible = name === "camera"
-          && blockingCameraTravel(state.scene).lockedOff;
+          && (blockingBackdropIsPack(backdrop)
+              || blockingCameraTravel(state.scene).lockedOff);
       }
       for (const entry of meshes) {
         entry.mesh.visible = name !== "camera" || !entry.object.hidden;

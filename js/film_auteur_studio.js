@@ -725,8 +725,8 @@ function assignTab(tab, names) {
 assignTab("models", "video_model image_model_file h3_clip text_clip video_vae_file image_vae_file audio_vae_file controlnet_file weight_dtype distribution_mode manual_unet_device manual_clip_device manual_vae_device model_attention_backend turbo_lora turbo_lora_strength video_loras_json upscale_lora upscale_lora_strength location_lora location_lora_strength image_loras_json");
 assignTab("write", WRITE_SETTINGS.join(" "));
 assignTab("references", "audio_drive audio_drive_mode");
-assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha fps");
-assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity context_windows window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
+assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha room_views fps");
+assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity latent_continuation latent_continuation_frames context_windows window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
 assignTab("controlnet", "enable_controlnet pose_translation_scale track_targets track_points_per_actor include_background_lock_tracks include_frame0_composition_guides include_canny_edges mask_target mask_grow_px depth_near depth_far canny_low_threshold canny_high_threshold strength start_percent end_percent");
 assignTab("upscale", "upscale_mode latent_upscale_model latent_segment_upscale latent_window_frames latent_overlap_frames pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
 assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard face_detailer_smart");
@@ -807,7 +807,7 @@ const TAB_HELP = {
     points: [
       "Blocking opens as one bin per shot, like the Storyboards grid: a bin previews that shot's previz, and clicking it opens the setup where all the controls live.",
       "A generated setup is framed from the shot's camera phrase and starts with a camera move and an action path, so every shot previews with motion. Editing it replaces that starting motion.",
-      "Generate Camera Setups, at the top of the tab, resets every shot's blocking after asking and builds each setup again from that shot's text. With Blocking LLM on, the Models tab's text model parses each shot and falls back to the offline builder on any error; with it off, the offline builder stages every shot. A rebuild and a generation never run together: whichever starts second waits for the first to finish.",
+      "Generate Camera Setups, at the top of the tab, resets every shot's blocking after asking and builds each setup again from that shot's text. With Blocking LLM on, the Models tab's text model parses each shot and falls back to the offline builder on any error; with it off, the offline builder stages every shot. A rebuild and a generation never run together: a rebuild clicked during another action waits in the queue for its turn.",
       "Generate Camera Setups builds every blocking setup. Queue all builds only the shots that have no setup yet when Enable ControlNet is on. Write/Process Screenplay, Re-plan and opening the tab keep the setups the film already has, so a restage only happens when the tab or the queue builds a missing one.",
       "← All shots returns to the bins; a bin with no scene yet opens the setup generated from that shot's text.",
       "Drag an actor in the Top or Side view to move it on the set; click an actor in any view to select it.",
@@ -854,7 +854,8 @@ const TAB_HELP = {
       "Delete asks first, then removes the selected clip from the Timeline and Shot List. This cannot be undone.",
       "The Finishing section on a rendered clip offers Upscale, DLSS5 and Face Detailer; each disappears once applied, and an older clip with no pass record says (unknown).",
       "Queue all renders every dirty shot and reuses finished shots.",
-      "Cancel stops the queue and keeps the finished shots.",
+      "Actions clicked while a run is going stack in the order clicked; the corner pill lists every item still to run.",
+      "Cancel stops the queue, clears every waiting item and keeps the finished shots.",
       "Re-plan asks first, then restores every clip's planned order and length, closes every gap and returns deleted clips as placeholders.",
       "Space plays or pauses, and S cuts the clip under the playhead.",
       "⏮ ◀ ▶ ▶| ⏭ jump to the start, step a frame, play and step on to the end; the timecode shows the position, total length and shot.",
@@ -1203,7 +1204,7 @@ const CSS = `
 .h3t-progress-value{stroke:#6f8fd8;stroke-linecap:round;stroke-dasharray:100;stroke-dashoffset:100;transition:stroke-dashoffset .18s linear}
 .h3t-progress-pct{position:relative;z-index:1;font-variant-numeric:tabular-nums}
 .h3t-screen>.h3t-progress-ring{position:absolute;right:16px;bottom:16px;z-index:8}
-.h3t-queue-next{display:none;position:fixed;right:92px;bottom:18px;z-index:40;max-width:min(340px,calc(100vw - 150px));padding:5px 9px;background:rgba(12,14,18,.86);border:1px solid #2c3441;border-radius:5px;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#dbe3ee;font:600 11px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
+.h3t-queue-next{display:none;position:fixed;right:92px;bottom:18px;z-index:40;max-width:min(460px,calc(100vw - 150px));padding:5px 9px;background:rgba(12,14,18,.86);border:1px solid #2c3441;border-radius:5px;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#dbe3ee;font:600 11px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;pointer-events:none;white-space:normal;overflow-wrap:anywhere;box-sizing:border-box}
 .h3t-queue-next[data-visible="1"]{display:block}
 .h3t-screen>.h3t-queue-next{position:absolute;right:90px;bottom:16px;z-index:8}
 .h3t-transport{display:flex;align-items:center;gap:10px;padding:5px 8px;border-top:1px solid #222833;flex-wrap:wrap}
@@ -1534,6 +1535,9 @@ const CSS = `
 .h3t-ref-regen:hover{background:#2a3a55;border-color:#5877a8;color:#fff;opacity:1}
 .h3t-ref-regen:disabled{opacity:.4;cursor:default}
 .h3t-ref-meta{display:flex;align-items:center;gap:6px;min-width:0;padding:6px 8px}
+.h3t-ref-room-views{display:flex;flex-direction:column;gap:3px;padding:0 8px 7px}
+.h3t-ref-room-views span{color:#9aa3b2;font-size:10px;text-transform:uppercase;letter-spacing:.04em}
+.h3t-ref-room-views img{display:block;width:100%;border-radius:5px;border:1px solid #252a33;background:#0c0e12}
 .h3t-ref-meta b{flex:1 1 auto;min-width:0;display:block;color:#d7dbe3;font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .h3t-ref-edit{flex:0 0 auto;width:22px;height:22px;padding:0;border:1px solid #3b4657;border-radius:4px;background:#232933;color:#cfd6e2;font-size:12px;line-height:20px;cursor:pointer}
 .h3t-ref-edit:hover{background:#2a3a55;border-color:#5877a8;color:#fff}
@@ -5055,9 +5059,292 @@ async function resetGeneratedAssets(node, scope) {
   await queueNodeAction(node, "reset", scope);
 }
 
+// Labels for everything the studio still has to run, in click order. The
+// active job comes first and the waiting jobs follow as they were added.
+function actionQueueLabels(state) {
+  const labels = [];
+  const active = state?.activeActionTask;
+  if (active && !active.finished && !active.cancelled) {
+    labels.push(`${active.label} (running)`);
+  }
+  for (const task of state?.actionQueue || []) {
+    if (!task || task.finished || task.cancelled) continue;
+    labels.push(task.label);
+  }
+  return labels;
+}
+
+function paintActionQueue(node) {
+  const state = node?._h3t;
+  if (!state) return false;
+  const labels = actionQueueLabels(state);
+  if (!labels.length) return false;
+  setQueueNext(node, labels);
+  return true;
+}
+
+function enqueueActionTask(node, task) {
+  const state = node?._h3t;
+  if (!state || !task) return;
+  state.actionQueue = Array.isArray(state.actionQueue) ? state.actionQueue : [];
+  if (typeof task.onEnqueue === "function") task.onEnqueue();
+  // The first action starts at once; every click after it waits its turn.
+  if (!state.activeActionTask && !state.actionQueueRunning && !state.actionQueue.length) {
+    state.activeActionTask = task;
+    state.busy = true;
+    updateHeader(node);
+    paintActionQueue(node);
+    void pumpActionQueue(node);
+    return;
+  }
+  state.actionQueue.push(task);
+  const activeShowing = state.activeActionTask
+    && state.activeActionTask.status === task.status
+    && state.activeActionTask.trackedRun?.started;
+  if (task.status && task.queuedText && !activeShowing) {
+    task.status.textContent = task.queuedText;
+  }
+  paintActionQueue(node);
+}
+
+async function pumpActionQueue(node) {
+  const state = node?._h3t;
+  if (!state || state.actionQueueRunning) return;
+  state.actionQueueRunning = true;
+  try {
+    while (state.activeActionTask) {
+      const task = state.activeActionTask;
+      state.busy = true;
+      updateHeader(node);
+      paintActionQueue(node);
+      try {
+        await task.run();
+      } catch (error) {
+        if (typeof task.onError === "function") task.onError(error);
+        else console.error("[FilmAuteurStudio] queued action failed", error);
+      }
+      task.finished = true;
+      if (typeof task.cleanup === "function") {
+        try { task.cleanup(); } catch (error) {
+          console.warn("[FilmAuteurStudio] queued action cleanup failed", error);
+        }
+      }
+      if (state.activeActionTask === task) state.activeActionTask = null;
+      if (task.cancelled) state.actionQueue.length = 0;
+      if (!state.activeActionTask && state.actionQueue.length) {
+        state.activeActionTask = state.actionQueue.shift();
+      }
+      if (!state.activeActionTask && !state.actionQueue.length) {
+        state.busy = false;
+        setQueueNext(node, "");
+      } else {
+        paintActionQueue(node);
+      }
+      updateHeader(node);
+      scheduleQueueNext(node);
+    }
+  } finally {
+    state.actionQueueRunning = false;
+    if (!state.activeActionTask && !(state.actionQueue || []).length) {
+      state.busy = false;
+      updateHeader(node);
+      scheduleQueueNext(node);
+    }
+  }
+}
+
+function activePromptTaskForNode(node) {
+  const task = node?._h3t?.activeActionTask;
+  return task && task.kind === "prompt" && !task.promptSettled ? task : null;
+}
+
+function finishPromptTask(node, task) {
+  if (!task || task.promptSettled) return;
+  task.promptSettled = true;
+  if (task.promptPollTimer) {
+    clearTimeout(task.promptPollTimer);
+    task.promptPollTimer = 0;
+  }
+  const resolve = task.resolvePromptDone;
+  task.resolvePromptDone = null;
+  if (typeof resolve === "function") resolve();
+}
+
+function markTaskPromptStarted(node, task) {
+  const state = node?._h3t;
+  if (!state || !task || task.promptStarted) return;
+  task.promptStarted = true;
+  const tracked = task.trackedRun;
+  if (tracked && !tracked.started) {
+    tracked.started = true;
+    if (task.status) task.status.textContent = task.runningText;
+  }
+  if (tracked && Array.isArray(state.queuedRuns)) {
+    const index = state.queuedRuns.indexOf(tracked);
+    if (index >= 0) state.queuedRuns.splice(index, 1);
+  }
+}
+
+function notePromptEvent(node, kind, event) {
+  const task = activePromptTaskForNode(node);
+  if (!task) return;
+  const detail = event?.detail || {};
+  const promptId = String(detail.prompt_id || detail.promptId || "");
+  if (kind === "start") {
+    if (!promptId) return;
+    if (task.promptId && task.promptId !== promptId) return;
+    if (!task.promptId) task.promptId = promptId;
+    markTaskPromptStarted(node, task);
+    return;
+  }
+  if (task.promptId && promptId && task.promptId !== promptId) return;
+  if (!task.promptStarted && !(task.promptId && promptId && task.promptId === promptId)) return;
+  if (kind === "success" || kind === "error" || kind === "interrupted") {
+    finishPromptTask(node, task);
+  }
+}
+
+async function pollPromptTask(node, task) {
+  if (!task || task.promptSettled) return;
+  let data;
+  try {
+    const response = await api.fetchApi("/queue");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    data = await response.json();
+  } catch (error) {
+    if (task.promptSettled) return;
+    task.promptPollTimer = setTimeout(() => {
+      task.promptPollTimer = 0;
+      void pollPromptTask(node, task);
+    }, 800);
+    return;
+  }
+  if (task.promptSettled) return;
+  const { running, pending } = queuedPromptsForNode(node, data);
+  const items = [...running, ...pending];
+  let entry = null;
+  if (task.promptId) {
+    entry = items.find((item) => String(item?.[1] || "") === task.promptId) || null;
+  } else {
+    const sameAction = items.filter(
+      (item) => queuedPromptAction(node, item) === task.queuedPromptAction,
+    );
+    entry = sameAction.length
+      ? sameAction[sameAction.length - 1]
+      : (items.length === 1 ? items[0] : null);
+    if (entry) task.promptId = String(entry?.[1] || "");
+  }
+  if (entry) {
+    markTaskPromptStarted(node, task);
+    task.promptPollTimer = setTimeout(() => {
+      task.promptPollTimer = 0;
+      void pollPromptTask(node, task);
+    }, 400);
+    return;
+  }
+  finishPromptTask(node, task);
+}
+
+function waitForPromptTask(node, task) {
+  return new Promise((resolve) => {
+    if (task.promptSettled) {
+      resolve();
+      return;
+    }
+    if (typeof api.fetchApi !== "function" || !workflowId(node)) {
+      // Without a workflow id ComfyUI's queue cannot name this node's prompt;
+      // do not hold later queued actions behind an untraceable run.
+      task.promptSettled = true;
+      resolve();
+      return;
+    }
+    task.resolvePromptDone = resolve;
+    if (task.promptPollTimer) clearTimeout(task.promptPollTimer);
+    task.promptPollTimer = 0;
+    void pollPromptTask(node, task);
+  });
+}
+
+async function runPromptTask(node, task) {
+  const state = node._h3t;
+  const spec = task.spec;
+  if (!state) return;
+  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-shot-upscale, .h3t-shot-dlss, .h3t-shot-face, .h3t-shot-delete, .h3t-cut-playhead, .h3t-find-cuts, .h3t-ref-regen, .h3t-ref-upload, .h3t-ref-edit, .h3t-ref-revert")]
+    .map((button) => ({ button, disabled: button.disabled }));
+  for (const entry of buttons) entry.button.disabled = true;
+  // A cut is a structural publish: the server owns the split, but the editor
+  // keeps the timeline before it so one Undo puts the uncut clip back. Any
+  // other action drops a snapshot a failed cut left waiting.
+  state.pendingSplitUndo = spec.splitUndo || null;
+  if (spec.status) spec.status.textContent = spec.startingText;
+  // Track the run before the queue call: the prompt can start before the
+  // call answers, and the start event then has to find this record.
+  const run = {
+    action: spec.queuedAction, status: spec.status,
+    running: spec.runningText, started: false,
+  };
+  state.queuedRuns = Array.isArray(state.queuedRuns) ? state.queuedRuns : [];
+  state.queuedRuns.push(run);
+  task.trackedRun = run;
+  task.queuedPromptAction = spec.queuedAction;
+  const actionWidget = widget(node, "ui_action");
+  node._h3tQueuedAction = spec.queuedAction;
+  if (actionWidget) actionWidget.value = "inspect";
+  writeProject(node);
+  node.graph?.change?.();
+  let queued = false;
+  try {
+    if (typeof app.queuePrompt !== "function") throw new Error("Queueing is unavailable in this frontend.");
+    const result = await app.queuePrompt(0, 1, [String(node.id)]);
+    if (result === false) {
+      // An empty map means the frontend recorded nothing here, not that the
+      // app-wide list should stay silent: only entries count as a source.
+      const frontendErrors = app.extensionManager?.lastNodeErrors;
+      const errors = frontendErrors && Object.keys(frontendErrors).length
+        ? frontendErrors
+        : app.lastNodeErrors;
+      const nodeError = errors && Object.values(errors).flatMap((item) => item.errors || [item])[0];
+      throw new Error(nodeError?.message || "ComfyUI rejected the generation prompt.");
+    }
+    queued = true;
+    task.promptId = result && typeof result === "object"
+      ? String(result.prompt_id || result.promptId || "") : "";
+    // The queued prompt changes what runs next, so the overlay follows it.
+    scheduleQueueNext(node);
+    // A run that already started must keep its running text.
+    if (spec.status && !run.started) spec.status.textContent = spec.queuedText;
+  } catch (error) {
+    // A queue that never started its cut has nothing to undo.
+    if (spec.undoSnapshot && state.pendingSplitUndo === spec.undoSnapshot) {
+      state.pendingSplitUndo = null;
+    } else if (!spec.undoSnapshot) {
+      state.pendingSplitUndo = null;
+    }
+    const index = (state.queuedRuns || []).indexOf(run);
+    if (index >= 0) state.queuedRuns.splice(index, 1);
+    task.promptSettled = true;
+    console.error("[FilmAuteurStudio] generation action failed", error);
+    if (spec.status) spec.status.textContent = String(error?.message || error);
+  } finally {
+    node._h3tQueuedAction = null;
+    for (const entry of buttons) entry.button.disabled = entry.disabled;
+    if (actionWidget && actionWidget.value !== "inspect") {
+      actionWidget.value = "inspect";
+      node.graph?.change?.();
+    }
+    updateHeader(node);
+  }
+  if (!queued) return;
+  if (typeof api.fetchApi === "function") {
+    await waitForPromptTask(node, task);
+  }
+  const index = (state.queuedRuns || []).indexOf(run);
+  if (index >= 0) state.queuedRuns.splice(index, 1);
+}
+
 async function queueNodeAction(node, action, target = "") {
   const state = node._h3t;
-  if (!state || state.busy) return;
+  if (!state) return;
   if ((action === "voice" || action === "shot" || action === "asset"
       || action === "asset_edit" || action === "asset_revert"
       || action === "regenerate"
@@ -5087,25 +5374,20 @@ async function queueNodeAction(node, action, target = "") {
     }
     return;
   }
-  state.busy = true;
-  // A cut is a structural publish: the server owns the split, but the editor
-  // keeps the timeline before it so one Undo puts the uncut clip back. Any
-  // other action drops a snapshot a failed cut left waiting.
+  let splitUndo = null;
   if (action === "split" || action === "find_cuts") {
     const cutTarget = action === "split" ? String(target) : "";
     const cutDivider = cutTarget.lastIndexOf(":");
     const cutShot = cutDivider > 0 ? cutTarget.slice(0, cutDivider) : "";
     const cutSeconds = cutDivider > 0
       ? Number(cutTarget.slice(cutDivider + 1)) : null;
-    state.pendingSplitUndo = {
+    splitUndo = {
       snapshot: JSON.stringify(state.project),
       at: Date.now(),
       action,
       shotId: cutShot,
       seconds: Number.isFinite(cutSeconds) ? cutSeconds : null,
     };
-  } else {
-    state.pendingSplitUndo = null;
   }
   const renderAll = action === "render";
   const singleShot = ["shot", "regenerate", "upscale", "dlss", "face",
@@ -5124,9 +5406,6 @@ async function queueNodeAction(node, action, target = "") {
       || (action === "voice" || singleAsset
         ? state.generateStatus?.[state.tab === "storyboards" ? "storyboards" : "references"]
         : usesRenderStatus ? state.renderStatus : null);
-  const buttons = [...state.root.querySelectorAll(".h3t-gen-btn, .h3t-gen-reset, .h3t-voice-regen, .h3t-queue-all, .h3t-export-btn, .h3t-shot-rerender, .h3t-shot-reseed, .h3t-shot-apply, .h3t-shot-upscale, .h3t-shot-dlss, .h3t-shot-face, .h3t-shot-delete, .h3t-cut-playhead, .h3t-find-cuts, .h3t-ref-regen, .h3t-ref-upload, .h3t-ref-edit, .h3t-ref-revert")]
-    .map((button) => ({ button, disabled: button.disabled }));
-  for (const entry of buttons) entry.button.disabled = true;
   const label = resetting ? resetScope
     : action === "voice" ? `${target}'s voice`
     : singleAsset ? (assetName || target)
@@ -5144,6 +5423,22 @@ async function queueNodeAction(node, action, target = "") {
           : action === "asset_edit" ? `Editing ${label}...`
           : action === "asset_revert" ? `Undoing ${label}...`
           : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
+  const startingText = resetting ? `Wiping ${label}...`
+    : renderAll ? "Queueing all shots..."
+    : action === "export" ? "Exporting film..."
+      : action === "split" ? `Cutting ${label} at the playhead...`
+        : action === "find_cuts" ? `Scanning ${label} for hard cuts...`
+          : action === "asset_edit" ? `Editing ${label}...`
+          : action === "asset_revert" ? `Undoing ${label}...`
+          : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
+  const queuedText = resetting ? `Queued a ${label} reset.`
+    : renderAll ? "Queued all shots."
+    : action === "export" ? "Queued export."
+      : action === "asset_edit" ? `Queued the edit of ${label}.`
+      : action === "asset_revert" ? `Queued the undo of ${label}.`
+      : action === "split" ? `Queued the cut of ${label} at the playhead.`
+        : action === "find_cuts" ? `Queued a hard-cut scan of ${label}.`
+          : `Queued ${label}.`;
   const queuedAction = resetting
     ? `reset:${resetScope}`
     : action === "voice"
@@ -5155,67 +5450,19 @@ async function queueNodeAction(node, action, target = "") {
       : singleShot
         ? `${action}:${encodeURIComponent(target)}`
         : renderAll ? "inspect" : action;
-  if (status) status.textContent = resetting ? `Wiping ${label}...`
-    : renderAll ? "Queueing all shots..."
-    : action === "export" ? "Exporting film..."
-      : action === "split" ? `Cutting ${label} at the playhead...`
-        : action === "find_cuts" ? `Scanning ${label} for hard cuts...`
-          : action === "asset_edit" ? `Editing ${label}...`
-          : action === "asset_revert" ? `Undoing ${label}...`
-          : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
-  // Track the run before the queue call: the prompt can start before the
-  // call answers, and the start event then has to find this record.
-  const run = { action: queuedAction, status, running: runningText, started: false };
-  state.queuedRuns = Array.isArray(state.queuedRuns) ? state.queuedRuns : [];
-  state.queuedRuns.push(run);
-  const actionWidget = widget(node, "ui_action");
-  node._h3tQueuedAction = queuedAction;
-  if (actionWidget) actionWidget.value = "inspect";
-  writeProject(node);
-  node.graph?.change?.();
-  try {
-    if (typeof app.queuePrompt !== "function") throw new Error("Queueing is unavailable in this frontend.");
-    const result = await app.queuePrompt(0, 1, [String(node.id)]);
-    if (result === false) {
-      // An empty map means the frontend recorded nothing here, not that the
-      // app-wide list should stay silent: only entries count as a source.
-      const frontendErrors = app.extensionManager?.lastNodeErrors;
-      const errors = frontendErrors && Object.keys(frontendErrors).length
-        ? frontendErrors
-        : app.lastNodeErrors;
-      const nodeError = errors && Object.values(errors).flatMap((item) => item.errors || [item])[0];
-      throw new Error(nodeError?.message || "ComfyUI rejected the generation prompt.");
-    }
-    // The queued prompt changes what runs next, so the overlay follows it.
-    scheduleQueueNext(node);
-    // A run that already started must keep its running text.
-    if (status && !run.started) status.textContent = resetting ? `Queued a ${label} reset.`
-      : renderAll ? "Queued all shots."
-      : action === "export" ? "Queued export."
-        : action === "asset_edit" ? `Queued the edit of ${label}.`
-        : action === "asset_revert" ? `Queued the undo of ${label}.`
-        : action === "split" ? `Queued the cut of ${label} at the playhead.`
-          : action === "find_cuts" ? `Queued a hard-cut scan of ${label}.`
-            : `Queued ${label}.`;
-  } catch (error) {
-    // A queue that never started its cut has nothing to undo.
-    state.pendingSplitUndo = null;
-    const index = (state.queuedRuns || []).indexOf(run);
-    if (index >= 0) state.queuedRuns.splice(index, 1);
-    console.error("[FilmAuteurStudio] generation action failed", error);
-    if (status) status.textContent = String(error?.message || error);
-  } finally {
-    node._h3tQueuedAction = null;
-    state.busy = false;
-    for (const entry of buttons) entry.button.disabled = entry.disabled;
-    if (actionWidget && actionWidget.value !== "inspect") {
-      actionWidget.value = "inspect";
-      node.graph?.change?.();
-    }
-    // The restored disabled flags are the queue's snapshot, not the playhead's:
-    // resync now that busy is false so Cut and Find reflect the current clip.
-    updateHeader(node);
-  }
+  const spec = {
+    action, target, queuedAction, label, status, splitUndo,
+    startingText, runningText, queuedText,
+  };
+  const task = {
+    kind: "prompt",
+    label: queueActionLabel(queuedAction) || label,
+    status,
+    queuedText,
+    spec,
+    run: () => runPromptTask(node, task),
+  };
+  enqueueActionTask(node, task);
 }
 
 function queuedPromptWorkflowId(item) {
@@ -5255,6 +5502,32 @@ async function queuedPromptIdsForNode(node) {
 
 async function cancelQueue(node) {
   const state = node?._h3t;
+  // The active prompt wait may still be running; cancel resolves it below.
+  // Drop every action that is still waiting in the studio's own queue. The
+  // action running now is stopped below, and its result must not start the
+  // next waiting one.
+  const queuedTasks = Array.isArray(state?.actionQueue) ? state.actionQueue : [];
+  for (const task of queuedTasks) {
+    task.cancelled = true;
+    if (typeof task.cleanup === "function") {
+      try { task.cleanup(); } catch (error) {
+        console.warn("[FilmAuteurStudio] could not release a queued control", error);
+      }
+    }
+  }
+  if (state) state.actionQueue = [];
+  const activeTask = state?.activeActionTask;
+  if (activeTask) {
+    activeTask.cancelled = true;
+    finishPromptTask(node, activeTask);
+    if (state) state.activeActionTask = null;
+    if (typeof activeTask.cleanup === "function") {
+      try { activeTask.cleanup(); } catch (error) {
+        console.warn("[FilmAuteurStudio] could not release the active control", error);
+      }
+    }
+    state.busy = false;
+  }
   // A blocking rebuild may wait behind a render, so its own "idle" event is
   // too late for the next pill. Clear it on the click itself.
   const stoppingBlocking = Boolean(state && (state.blockingRebuilding
@@ -5263,6 +5536,7 @@ async function cancelQueue(node) {
     state.blockingJob = "idle";
     setQueueNext(node, "");
   }
+  if (state) setQueueNext(node, "");
   try {
     // A queued prompt starts as soon as the running one stops. Delete this
     // node's pending prompts first, so one Cancel click does not simply
@@ -5307,8 +5581,9 @@ async function cancelQueue(node) {
     setAssetProgress(node, null);
     scheduleQueueNext(node);
     if (state?.renderStatus) {
-      state.renderStatus.textContent = pending.length
-        ? `Cancel requested; cleared ${pending.length} queued run${pending.length === 1 ? "" : "s"}.`
+      const cleared = pending.length + queuedTasks.length;
+      state.renderStatus.textContent = cleared
+        ? `Cancel requested; cleared ${cleared} queued run${cleared === 1 ? "" : "s"}.`
         : "Cancel requested.";
     }
   } catch (error) {
@@ -9790,21 +10065,37 @@ function projectSubjectLabels(node) {
 
 // The project's own cast, props and places, in the shape the Blocking routes
 // read: names and aliases only, so a rebuild without definitions still knows
-// which names are people and which are not.
+// which names are people and which are not. A location also carries its
+// environment pack fields, so the built scene draws its 360 panorama behind
+// the cast and samples the matching depth map.
+const LOCATION_BLOCKING_FIELDS = [
+  "time_of_day", "scene_time", "env_pano_file", "env_pano_yaw",
+  "env_pano_level", "env_depth_file", "image_file", "room_view_file",
+];
 function projectBlockingAssets(node) {
   const assets = node?._h3t?.project?.assets;
   const source = assets && typeof assets === "object" ? assets : {};
   const picked = {};
   for (const key of ["character_list", "prop_list", "location_list"]) {
     const entries = Array.isArray(source[key]) ? source[key] : [];
-    picked[key] = entries.map((entry) => ({
-      name: String(entry?.name || entry?.legacy_name || ""),
-      aliases: Array.isArray(entry?.aliases) ? entry.aliases : [],
-      // A prop's written description decides its stand-in before its name
-      // does, so it travels with the cast: "Amber Fungus Shelf" is a fungus
-      // cluster, not furniture.
-      description: String(entry?.description || ""),
-    }));
+    picked[key] = entries.map((entry) => {
+      const out = {
+        name: String(entry?.name || entry?.legacy_name || ""),
+        aliases: Array.isArray(entry?.aliases) ? entry.aliases : [],
+        // A prop's written description decides its stand-in before its name
+        // does, so it travels with the cast: "Amber Fungus Shelf" is a fungus
+        // cluster, not furniture.
+        description: String(entry?.description || ""),
+      };
+      if (key === "location_list") {
+        for (const field of LOCATION_BLOCKING_FIELDS) {
+          if (entry?.[field] !== undefined && entry?.[field] !== null) {
+            out[field] = entry[field];
+          }
+        }
+      }
+      return out;
+    });
   }
   // The Assets tab's picker travels too: a Reset or Generate Camera Setups draws the
   // shape the director chose instead of guessing it from the words again.
@@ -9948,7 +10239,13 @@ function blockingShotRequest(node, shot) {
   const request = Object.fromEntries([
     "heading", "description", "action", "start_state", "end_state", "camera",
   ].map((key) => [key, String(shot?.[key] || "")]));
-  request.index = Number(shot?.index) || 0;
+  const shots = Array.isArray(node?._h3t?.project?.shots)
+    ? node._h3t.project.shots : [];
+  const position = shots.findIndex(
+    (entry) => String(entry?.id || "") === String(shot?.id || ""),
+  );
+  const index = Number(shot?.index) || (position >= 0 ? position + 1 : 0);
+  request.index = index;
   request.duration = Number(shot?.duration) || 0;
   request.beats = String(shot?.beats || shot?.blocking?.beats || "");
   // An older project's setup may have no stored beat line yet. The project's
@@ -9957,12 +10254,11 @@ function blockingShotRequest(node, shot) {
   request.shot_count = Number(node?._h3t?.project?.shots?.length) || 0;
   // The previous shot's end state is a second source for this setup, behind
   // this shot's own words: a line like "the clown continues to dance" keeps
-  // him on the TV without naming the TV again.
-  const shots = Array.isArray(node?._h3t?.project?.shots)
-    ? node._h3t.project.shots : [];
-  const index = Number(shot?.index) || 0;
+  // him on the TV without naming the TV again. Single-shot Reset and Retry
+  // send it too, so the rebuilt camera keeps a new side across the cut.
   const before = index > 1
     ? shots.find((entry) => Number(entry?.index) === index - 1)
+      || shots[position - 1]
     : null;
   const previous = before?.blocking?.scene;
   if (previous && typeof previous === "object"
@@ -10023,6 +10319,34 @@ async function blockingMigrate(node, shot) {
   return data.blocking;
 }
 
+// Queue one whole-film camera setup rebuild. The studio's action queue runs
+// it after every action clicked before it, so a screenplay or asset build
+// still running finishes before this reads the shot list it will rebuild.
+function queueBlockingRegenerate(node, button) {
+  const state = node?._h3t;
+  if (!state) return;
+  const wasDisabled = Boolean(button?.disabled);
+  if (button) button.disabled = true;
+  const task = {
+    kind: "blocking",
+    label: "Camera setups",
+    status: state.blockingStatus,
+    queuedText: "Queued Generate Camera Setups.",
+    run: () => regenerateBlocking(node, null),
+    cleanup: () => { if (button && !wasDisabled) button.disabled = false; },
+  };
+  enqueueActionTask(node, task);
+}
+
+function writeActionQueued(state) {
+  const tasks = [];
+  if (state?.activeActionTask) tasks.push(state.activeActionTask);
+  if (Array.isArray(state?.actionQueue)) tasks.push(...state.actionQueue);
+  return tasks.some((task) => task && (
+    task.kind === "prompt" && task.spec?.action === "write"
+  ));
+}
+
 // Generate Camera Setups is the one button that rebuilds every saved shot. Queue all with
 // Enable ControlNet on fills only the shots that have no setup yet. The switch
 // decides how: on sends each shot through the Models tab's text model, off
@@ -10031,18 +10355,20 @@ async function blockingMigrate(node, shot) {
 function requestBlockingRegenerate(node, button) {
   const state = node?._h3t;
   const shots = Array.isArray(state?.project?.shots) ? state.project.shots : [];
-  if (!shots.length) {
+  if (!shots.length && !writeActionQueued(state)) {
     if (state?.blockingStatus) {
       state.blockingStatus.textContent = "No shots to generate camera setups for yet.";
     }
     return;
   }
   const llm = String(widget(node, "blocking_llm")?.value ?? "off").trim().toLowerCase() === "on";
+  const countText = shots.length
+    ? `all ${shots.length} shot${shots.length === 1 ? "'s" : "s'"} blocking`
+    : "every shot's blocking after the queued screenplay";
   openConfirm(node, {
-    title: "Generate camera setups for every shot?",
+    title: `Generate camera setups for ${shots.length ? "every shot" : "the queued film"}?`,
     body: (
-      `This resets all ${shots.length} shot${shots.length === 1 ? "'s" : "s'"} `
-      + "blocking and builds each one again from its own shot text. "
+      `This resets ${countText} and builds each shot again from its own shot text. `
       + "Stagings you edited in the Blocking tab are replaced, and this cannot be undone. "
       + (llm
         ? "Blocking LLM is on, so the Models tab's text model parses each shot, with the offline builder as the fallback."
@@ -10053,9 +10379,86 @@ function requestBlockingRegenerate(node, button) {
       // The Blocking tab's own button shows the progress, so the dialog closes
       // as soon as the rebuild starts instead of covering the page.
       closeConfirm(node);
-      void regenerateBlocking(node, button);
+      queueBlockingRegenerate(node, button);
     },
   });
+}
+
+function blockingRebuildStatusText(state) {
+  const job = state?.blockingRegen;
+  if (!state?.blockingRebuilding || !job) return "";
+  const done = job.applied instanceof Set ? job.applied.size : 0;
+  const total = Number(job.total) || 0;
+  return total
+    ? `Rebuilding blocking setups: ${done} of ${total} done…`
+    : `Rebuilding blocking setups: ${done} done…`;
+}
+
+// Put back every setup this job already sent to the tab, so a cancel or a
+// failed run keeps the setups the film had before Generate Camera Setups.
+function restoreBlockingRegen(state, job) {
+  if (!job || !(job.applied instanceof Set) || !job.applied.size) return false;
+  const shots = Array.isArray(state?.project?.shots) ? state.project.shots : [];
+  let changed = false;
+  for (const shot of shots) {
+    const id = String(shot?.id || "");
+    if (!id || !job.applied.has(id)) continue;
+    // A replaced film reuses shot ids; the text proves this is the same row.
+    if (job.requestedText instanceof Map
+        && job.requestedText.get(id) !== blockingShotText(shot)) continue;
+    if (job.previous instanceof Map && job.previous.has(id)) {
+      const prior = job.previous.get(id);
+      if (prior === undefined) delete shot.blocking;
+      else shot.blocking = prior;
+    } else {
+      delete shot.blocking;
+    }
+    changed = true;
+  }
+  job.applied.clear();
+  return changed;
+}
+
+// One shot's setup arrived before the whole rebuild answered. Apply it to the
+// current film row and redraw the bins while the other shots keep building.
+function applyBlockingShotProgress(node, payload) {
+  const state = node?._h3t;
+  const shots = Array.isArray(state?.project?.shots) ? state.project.shots : [];
+  if (!state || !shots.length) return false;
+  const job = state.blockingRegen && typeof state.blockingRegen === "object"
+    ? state.blockingRegen : null;
+  const jobId = String(payload?.job_id || "");
+  if (jobId && (!job || String(job.id || "") !== jobId)) return false;
+  const shotId = String(payload?.shot_id || "");
+  const blocking = payload?.blocking;
+  if (!shotId || !blocking || typeof blocking !== "object") return false;
+  const shot = shots.find((entry) => String(entry?.id || "") === shotId);
+  if (!shot) return false;
+  const text = blockingShotText(shot);
+  if (payload?.text !== undefined && String(payload.text || "") !== text) {
+    return false;
+  }
+  if (job && job.requestedText instanceof Map
+      && job.requestedText.has(shotId)
+      && job.requestedText.get(shotId) !== text) return false;
+  if (state.blockingOpen === shotId) {
+    destroyBlockingEditor(state);
+    state.blockingOpen = "";
+  }
+  shot.blocking = blocking;
+  if (job) {
+    if (!(job.applied instanceof Set)) job.applied = new Set();
+    job.applied.add(shotId);
+  }
+  if (state.blockingStatus) {
+    state.blockingStatus.textContent = blockingRebuildStatusText(state)
+      || `${blockingShotLabel(shot)} blocking updated.`;
+  }
+  if (state.tab === "blocking" && state.paneBlocking) {
+    if (state.paneBlocking.dataset) delete state.paneBlocking.dataset.blockingGrid;
+    void renderBlocking(node);
+  }
+  return true;
 }
 
 async function regenerateBlocking(node, button) {
@@ -10080,6 +10483,18 @@ async function regenerateBlocking(node, button) {
   const requestedText = new Map(
     requestShots.map((shot) => [shot.id, blockingShotText(shot)]),
   );
+  const previous = new Map();
+  for (const shot of shots) {
+    const id = String(shot?.id || "");
+    if (!id) continue;
+    previous.set(id, shot.blocking && typeof shot.blocking === "object"
+      ? shot.blocking : undefined);
+  }
+  const jobId = `blocking-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const job = {
+    id: jobId, requestedText, previous, applied: new Set(), total,
+  };
+  state.blockingRegen = job;
   try {
     const response = await api.fetchApi("/film_auteur_studio/blocking_regenerate", {
       method: "POST",
@@ -10089,6 +10504,7 @@ async function regenerateBlocking(node, button) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         node_id: String(node.id || ""),
+        job_id: jobId,
         shots: requestShots,
         subject_labels: projectSubjectLabels(node),
         assets: projectBlockingAssets(node),
@@ -10104,8 +10520,12 @@ async function regenerateBlocking(node, button) {
       throw new Error(data?.error || `HTTP ${response.status}`);
     }
     if (data?.cancelled) {
-      // Cancel stopped the rebuild before the server sent any setup back, so
-      // every shot keeps the setup it had.
+      // Cancel stopped the rebuild between shots. Any setup already streamed
+      // to the bins is rolled back, so every shot keeps the setup it had.
+      restoreBlockingRegen(state, job);
+      state.blockingRegen = null;
+      if (state.paneBlocking?.dataset) delete state.paneBlocking.dataset.blockingGrid;
+      await renderBlocking(node);
       setStatus("Generate Camera Setups stopped; no blocking setup changed.");
       return;
     }
@@ -10137,14 +10557,25 @@ async function regenerateBlocking(node, button) {
     }
     // Go back to the bins, which then draw the new setups.
     state.blockingOpen = "";
+    state.blockingRegen = null;
     if (state.paneBlocking?.dataset) delete state.paneBlocking.dataset.blockingGrid;
     scheduleWrite(node);
     await renderBlocking(node);
     setStatus(`Rebuilt ${count} blocking setup${count === 1 ? "" : "s"}.`);
   } catch (error) {
     console.error("[FilmAuteurStudio] blocking regenerate failed", error);
+    state.blockingRegen = null;
+    if (restoreBlockingRegen(state, job)) {
+      if (state.paneBlocking?.dataset) delete state.paneBlocking.dataset.blockingGrid;
+      try {
+        await renderBlocking(node);
+      } catch (redrawError) {
+        console.warn("[FilmAuteurStudio] blocking bins could not redraw", redrawError);
+      }
+    }
     setStatus(`Blocking regenerate failed: ${error?.message || error}`);
   } finally {
+    state.blockingRegen = null;
     state.blockingRebuilding = false;
     state.blockingJob = "idle";
     // The rebuild runs outside a prompt, so no execution event clears the
@@ -10159,6 +10590,37 @@ async function regenerateBlocking(node, button) {
 // ↻ on one bin rebuilds that shot alone, so a setup that came out wrong is
 // fixed without restaging the rest of the film. It asks first, because it
 // replaces the staging the director made in this one shot.
+function queueBlockingRetry(node, shot, button) {
+  const state = node?._h3t;
+  const id = String(shot?.id || "").trim();
+  if (!state || !id) return;
+  const label = blockingShotLabel(shot);
+  const wasDisabled = Boolean(button?.disabled);
+  if (button) button.disabled = true;
+  const task = {
+    kind: "blocking",
+    label: `Camera setup: ${label}`,
+    status: state.blockingStatus,
+    queuedText: `Queued ${label}'s camera setup retry.`,
+    run: async () => {
+      // The film may have been replaced while this waited its turn; act on
+      // the current row with the same id, never the old shot object.
+      const current = (state.project?.shots || []).find(
+        (entry) => String(entry?.id || "") === id,
+      );
+      if (!current) {
+        if (state.blockingStatus) {
+          state.blockingStatus.textContent = "The film changed; no shot was retried.";
+        }
+        return;
+      }
+      await retryBlockingShot(node, current, null);
+    },
+    cleanup: () => { if (button && !wasDisabled) button.disabled = false; },
+  };
+  enqueueActionTask(node, task);
+}
+
 function requestBlockingRetry(node, shot, button) {
   if (!shot || !String(shot.id || "").trim()) return;
   const label = blockingShotLabel(shot);
@@ -10172,7 +10634,7 @@ function requestBlockingRetry(node, shot, button) {
     confirmLabel: "Regenerate this shot",
     onConfirm: () => {
       closeConfirm(node);
-      void retryBlockingShot(node, shot, button);
+      queueBlockingRetry(node, shot, button);
     },
   });
 }
@@ -10247,21 +10709,20 @@ async function retryBlockingShot(node, shot, button) {
   }
 }
 
-// Version 6 rebuilds untouched generated scenes with the current camera
-// framing and the shot's own cast: an older scene could frame an extreme wide
-// at 40 degrees while the shot list asks for 55, and could stage the whole
-// film's cast in a landscape. A project saved by an older build still carries
-// those scenes, so the tab asks the node to upgrade each pending record once:
-// the node rebuilds only a scene proven untouched, refreshes the camera of a
-// staging edit whose keys were never touched, and keeps the director's camera
-// edits. Studio scenes are kept.
+// Matches BLOCKING_SCENE_VERSION in nodes_film_auteur_studio.py. The tab asks
+// the node to upgrade older generated scenes once, including the version that
+// adds each place's 360 environment pack behind the cast and turns each
+// same-place cut to a new camera side. The node rebuilds only a scene proven
+// untouched, refreshes the camera of a staging edit whose keys were never
+// touched, and keeps the director's camera edits. Studio scenes are kept.
+const BLOCKING_SCENE_VERSION = 11;
 async function upgradeBlockingScenes(node, shots) {
   const state = node?._h3t;
   if (!state) return false;
   const pending = shots.filter((shot) => (
     shot?.blocking && typeof shot.blocking === "object"
     && String(shot.blocking.built || "") === "heuristic"
-    && Number(shot.blocking.version || 0) < 7
+    && Number(shot.blocking.version || 0) < BLOCKING_SCENE_VERSION
     && blockingSceneReady(shot.blocking.scene)
   ));
   if (!pending.length) return false;
@@ -10360,19 +10821,21 @@ async function renderBlocking(node) {
     return;
   }
   destroyBlockingEditor(state);
+  const statusText = () => blockingRebuildStatusText(state)
+    || `${shots.length} camera setup${shots.length === 1 ? "" : "s"}`;
   const signature = shots.map((shot) => {
     const summary = blockingBinSummary(shot);
     return `${shot.id}:${summary.label}:${Number(shot.duration) || 0}:${summary.hasScene ? 1 : 0}`;
   }).join("|");
   if (host.dataset?.blockingGrid === signature && host.firstChild) {
-    setStatus(`${shots.length} camera setup${shots.length === 1 ? "" : "s"}`);
+    setStatus(statusText());
     return;
   }
   const { group, cards } = buildBlockingGrid(node, shots);
   host.textContent = "";
   host.appendChild(group);
   if (host.dataset) host.dataset.blockingGrid = signature;
-  setStatus(`${shots.length} camera setup${shots.length === 1 ? "" : "s"}`);
+  setStatus(statusText());
   void fillBlockingPreviews(node, cards);
 }
 
@@ -10558,7 +11021,7 @@ async function renderBlockingDetail(node, shot) {
       shot.blocking.scene = data.scene;
       shot.blocking.prompt = data.prompt || blockingShotPrompt(shot);
       shot.blocking.built = "heuristic";
-      shot.blocking.version = 7;
+      shot.blocking.version = Number(data.version) || 7;
       if (data.beats) shot.blocking.beats = data.beats;
       if (data.fingerprints) Object.assign(shot.blocking, data.fingerprints);
       delete shot.blocking.edited;
@@ -10630,7 +11093,7 @@ async function renderBlockingDetail(node, shot) {
           generated_scene: JSON.parse(JSON.stringify(data.scene)),
           prompt: data.prompt || blockingShotPrompt(latest),
           built: "heuristic",
-          version: 7,
+          version: Number(data.version) || 7,
           ...(data.beats ? { beats: data.beats } : {}),
           ...(data.fingerprints || {}),
         };
@@ -11336,10 +11799,6 @@ async function applyAssetEdit(node) {
     state.editInput?.focus?.();
     return;
   }
-  if (state.busy) {
-    if (state.editStatus) state.editStatus.textContent = "Wait for the running pass to finish.";
-    return;
-  }
   const payload = assetEditAction(target, instruction);
   if (!payload) {
     if (state.editStatus) state.editStatus.textContent = "The instruction could not be read.";
@@ -11823,6 +12282,18 @@ function buildReferenceCard(node, item, pair, voiceContext, locationContext = nu
   if (edit) meta.appendChild(edit);
   card.appendChild(thumb);
   card.appendChild(meta);
+  if (item.key === "location_list" && asset?.room_view_url) {
+    // The reverse empty view is a second picture of the same room, kept on
+    // the place card so a two-sided set is visible without opening files.
+    const room = el("div", "h3t-ref-room-views");
+    room.appendChild(el("span", "", "Reverse empty view"));
+    const image = el("img", "");
+    image.src = String(asset.room_view_url);
+    image.alt = `${name} reverse empty view`;
+    image.loading = "lazy";
+    room.appendChild(image);
+    card.appendChild(room);
+  }
   if (item.key === "character_list") {
     const voice = buildCharacterVoice(node, asset, voiceContext);
     if (voice) card.appendChild(voice);
@@ -12182,6 +12653,8 @@ function queueActionLabel(action) {
   switch (word.toLowerCase()) {
     case "references": return "Assets";
     case "storyboards": return "Storyboards";
+    case "blocking":
+    case "blocking_regenerate": return "Camera setups";
     case "write": return "Screenplay";
     case "inspect":
     case "render": return "Shots";
@@ -12258,14 +12731,23 @@ async function markQueuedRunRunning(node, promptId = "") {
   }
 }
 
-function setQueueNext(node, label) {
+function setQueueNext(node, labelOrList) {
   const state = node?._h3t;
   if (!state?.queueNext) return;
-  state.queueNextLabel = String(label || "").trim();
+  const labels = (Array.isArray(labelOrList) ? labelOrList : [labelOrList])
+    .map((item) => String(item || "").trim())
+    .filter(Boolean);
+  state.queueNextItems = labels;
+  state.queueNextLabel = labels.length
+    ? labels[0].replace(/ \(running\)$/, "")
+    : "";
   if (state.queueNextText) {
-    state.queueNextText.textContent = state.queueNextLabel
-      ? `Next in queue: ${state.queueNextLabel}`
-      : "";
+    if (!labels.length) state.queueNextText.textContent = "";
+    else if (labels.length === 1 && !/\(running\)$/.test(labels[0])) {
+      state.queueNextText.textContent = `Next in queue: ${state.queueNextLabel}`;
+    } else {
+      state.queueNextText.textContent = `Queue: ${labels.join(" → ")}`;
+    }
   }
   updateQueueNextView(node);
 }
@@ -12298,7 +12780,11 @@ function nextQueueLabel({ running = [], pending = [], job = "idle", actionLabel 
 
 async function refreshQueueNext(node) {
   const state = node?._h3t;
-  if (!state || typeof api.fetchApi !== "function") return;
+  if (!state) return;
+  // Actions clicked in this studio wait in its own queue, so list every one
+  // of them in click order instead of asking ComfyUI for a single next item.
+  if (paintActionQueue(node)) return;
+  if (typeof api.fetchApi !== "function") return;
   // A queue read may answer after a newer one; only the last one may paint.
   const token = (state.queueNextToken || 0) + 1;
   state.queueNextToken = token;
@@ -12307,6 +12793,7 @@ async function refreshQueueNext(node) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     if (token !== state.queueNextToken || !node._h3t) return;
+    if (paintActionQueue(node)) return;
     const { running, pending } = queuedPromptsForNode(node, data);
     setQueueNext(node, nextQueueLabel({
       running,
@@ -12340,6 +12827,7 @@ function bindStudioProgress(node) {
       closeStudioError(node);
       setStudioProgress(node, 0);
       setAssetProgress(node, null);
+      notePromptEvent(node, "start", event);
       scheduleQueueNext(node);
       void markQueuedRunRunning(node, event?.detail?.prompt_id);
     },
@@ -12379,14 +12867,16 @@ function bindStudioProgress(node) {
       finishStudioProgress(node);
       scheduleQueueNext(node);
     },
-    execution_success() {
+    execution_success(event) {
       finishStudioProgress(node);
       setAssetProgress(node, null);
+      notePromptEvent(node, "success", event);
       scheduleQueueNext(node);
     },
     execution_error(event) {
       hideStudioProgress(node);
       setAssetProgress(node, null);
+      notePromptEvent(node, "error", event);
       scheduleQueueNext(node);
       const detail = event?.detail || {};
       // Another canvas node's failure is not this studio's to report.
@@ -12395,9 +12885,10 @@ function bindStudioProgress(node) {
       if (known.length && !known.some((id) => String(id) === String(node.id))) return;
       showStudioError(node, detail);
     },
-    execution_interrupted() {
+    execution_interrupted(event) {
       hideStudioProgress(node);
       setAssetProgress(node, null);
+      notePromptEvent(node, "interrupted", event);
       scheduleQueueNext(node);
     },
   };
@@ -13867,13 +14358,18 @@ function buildUI(node) {
     queueNext: null,
     queueNextText: null,
     queueNextLabel: "",
+    queueNextItems: [],
     queueNextToken: 0,
     queueNextTimer: 0,
+    actionQueue: [],
+    activeActionTask: null,
+    actionQueueRunning: false,
     assetProgress: null,
     assetProgressBar: null,
     assetProgressFill: null,
     assetProgressLabel: null,
     blockingRebuilding: false,
+    blockingRegen: null,
     blockingJob: "idle",
     queuedRuns: [],
     fullscreenKey: null,
@@ -15037,6 +15533,13 @@ api.addEventListener("film_auteur_studio.blocking_job", (event) => {
   scheduleQueueNext(node);
 });
 
+api.addEventListener("film_auteur_studio.blocking_shot", (event) => {
+  const payload = event.detail || {};
+  const node = nodeById(payload.node_id);
+  if (!isTimelineNode(node) || !node._h3t) return;
+  applyBlockingShotProgress(node, payload);
+});
+
 api.addEventListener("film_auteur_studio.asset_progress", (event) => {
   const payload = event.detail || {};
   const node = nodeById(payload.node_id);
@@ -15241,6 +15744,10 @@ export {
   queueActionLabel,
   nextQueueLabel,
   markQueuedRunRunning,
+  queueBlockingRegenerate,
+  actionQueueLabels,
+  bindStudioProgress,
+  unbindStudioProgress,
   undoTimeline,
   videoLaneAtY,
   videoLaneTop,

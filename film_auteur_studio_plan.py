@@ -1900,6 +1900,42 @@ def merge_project(state, shots, fps, name=""):
     return project
 
 
+#: One H3 pass trains on 124-362 frames. Longer shots still render in
+#: overlapping windows, but the plan states plainly that no single pass holds
+#: the whole shot so a director can split it first when that is the intent.
+H3_ONE_PASS_MAX_FRAMES = 362
+H3_ONE_PASS_MAX_SECONDS = H3_ONE_PASS_MAX_FRAMES / 24.0
+
+
+def long_shot_warnings(shots):
+    """Warn about planned shots too long for one H3 pass; never refuse them."""
+    long_shots = []
+    for position, shot in enumerate(shots or (), 1):
+        if not isinstance(shot, dict):
+            continue
+        try:
+            seconds = float(shot.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if seconds <= 0.0:
+            continue
+        raw = max(5, int(round(seconds * 24.0)))
+        frames = raw + (5 - raw % 17) % 17
+        if frames > H3_ONE_PASS_MAX_FRAMES:
+            long_shots.append((str(shot.get("id") or position), seconds))
+    if not long_shots:
+        return []
+    names = ", ".join("%s (%g s)" % item for item in long_shots[:8])
+    if len(long_shots) > 8:
+        names += ", ..."
+    return [
+        "%d shot(s) are longer than one H3 pass (max %d frames, %.1f s): %s; "
+        "split them so each shot fits one pass"
+        % (len(long_shots), H3_ONE_PASS_MAX_FRAMES,
+           H3_ONE_PASS_MAX_SECONDS, names)
+    ]
+
+
 def project_summary(project):
     """One log line describing a plan, used by the node's console output."""
     project = project if isinstance(project, dict) else {}
@@ -1914,6 +1950,9 @@ def project_summary(project):
 
 __all__ = [
     "FPS_VALUES",
+    "H3_ONE_PASS_MAX_FRAMES",
+    "H3_ONE_PASS_MAX_SECONDS",
+    "long_shot_warnings",
     "decode_project",
     "merge_project",
     "plan_shots",

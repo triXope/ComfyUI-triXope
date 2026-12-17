@@ -547,6 +547,22 @@ def prop_stand_in_shape(label):
     return None
 
 
+#: Stand-ins a hand carries or uses on action. They stay in the shot that
+#: names them instead of spreading through the place's shared set, and a
+#: model-invented prop name stays with its own shot too.
+_PLACE_SET_PORTABLE = frozenset((
+    "AerialProp", "Bag", "Bike", "Book", "Cup", "Laptop", "Plate", "Vessel",
+))
+
+
+def place_set_prop_label(label):
+    """Whether one prop label can join its place's shared set dressing."""
+    name = str(label or "").strip()
+    if not name or name in _PLACE_SET_PORTABLE:
+        return False
+    return any(name == item[1] for item in _PROP_LEXICON)
+
+
 #: How many of a noun a phrase asks for. A plural with no number is two, and
 #: the cap keeps a crowd line from filling the stage with stand-ins.
 _NUMBER_WORDS = {
@@ -761,7 +777,9 @@ def _prop_match(phrase):
 def _prop_groups(text, cast=None):
     """Props in the order the shot mentions them, with their counts.
 
-    A stand-in picked in the Assets tab wins over both the name and the
+    A mass phrase such as "a carpet of mushrooms" stages a low ground patch
+    instead of two isolated blobs; the count and cluster flag travel with the
+    group. A stand-in picked in the Assets tab wins over both the name and the
     description. Otherwise a project prop whose written description says what
     it is wins over the noun in its name: an "Amber Fungus Shelf" described as
     a cluster of fungi stages as that growth, not as household furniture. The
@@ -777,10 +795,14 @@ def _prop_groups(text, cast=None):
         ]
         if not matches:
             continue
+        cluster = any(_cluster_phrase_before(text, match.start()) for match in matches[:1])
+        count = _mention_total(text, matches)
+        if cluster:
+            count = max(count, 7)
         groups.append({
             "start": matches[0].start(), "label": label, "kind": kind,
             "scale": list(scale), "color": color,
-            "count": _mention_total(text, matches),
+            "count": count, "cluster": cluster,
         })
     groups.sort(key=lambda item: item["start"])
     for entry in cast or []:
@@ -844,7 +866,9 @@ def _prop_groups(text, cast=None):
                 continue
             kept.append(group)
         if not replaced:
-            kept.append({**described, "count": 1, "prop": name})
+            cluster = _cluster_phrase_before(text, start)
+            kept.append({**described, "count": 7 if cluster else 1,
+                         "cluster": cluster, "prop": name})
         groups = kept
     groups.sort(key=lambda item: item["start"])
     # "A shelf of amber fungus" and "Amber Fungus Shelf" name one growth:
@@ -1147,7 +1171,8 @@ _JUMP_VERBS = re.compile(
     r"\b(jumps?|jumping|leaps?|leaping|hops?|hopping|vaults?|launch(?:es|ing)?)\b"
 )
 _FALL_VERBS = re.compile(
-    r"\b(falls?|falling|collapses?|collapsing|drops? to|dropping to|slumps?"
+    r"\b(falls?|falling|collapses?|collapsing"
+    r"|drops?\s+(?:\w+\s+){0,2}to|dropping\s+(?:\w+\s+){0,2}to|slumps?"
     r"|slumping|trips?|tripping|stumbles?|stumbling|slips?|slipping"
     r"|tumbles?|tumbling|topples?|toppling|collides?|colliding"
     r"|crashes? into|crashing into|wobbles?|wobbling)\b"
@@ -2897,6 +2922,7 @@ def _previous_actor_state(previous):
             "pose": pose,
             "seat": seat,
             "direction": direction or (0.0, -1.0),
+            "pos": [round(float(value), 3) for value in mark[:3]],
         }
     return states
 
@@ -3058,6 +3084,649 @@ def _actor_action_window(text, actor, cast=None):
     return low[start:end]
 
 
+#: Words that move a body down to the floor. A mention of the floor alone is
+#: scenery ("mushrooms on the forest floor below"), not a landing.
+_DESCENT_TO_FLOOR_RE = re.compile(
+    r"\b(?:lands?|landed|landing|drops?|dropped|dropping|falls?|fell|falling"
+    r"|descends?|descended|descending|climbs?\s+down|steps?\s+down"
+    r"|jumps?\s+(?:down|off)|leaps?\s+(?:down|off)|gets?\s+down"
+    r"|comes?\s+down|goes?\s+down|down\s+to\s+(?:the\s+)?(?:\w+\s+)?(?:floor|ground)"
+    r"|to\s+the\s+(?:\w+\s+)?(?:floor|ground))\b",
+    re.IGNORECASE,
+)
+
+_NUMBER_WORD_VALUES = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+    "ninety": 90, "hundred": 100,
+}
+
+_HEIGHT_ABOVE_FLOOR_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten"
+    r"|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen"
+    r"|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
+    r"|hundred)\s*(feet|foot|ft|meters?|metres?|m)\s+"
+    r"(?:above|over)\s+(?:the\s+)?(?:\w+\s+)?(?:floor|ground)\b",
+    re.IGNORECASE,
+)
+
+
+def _height_above_floor(text):
+    """The stated height above the floor in metres, or None."""
+    match = _HEIGHT_ABOVE_FLOOR_RE.search(str(text or ""))
+    if match is None:
+        return None
+    raw = match.group(1).lower()
+    value = float(raw) if raw[0].isdigit() else float(_NUMBER_WORD_VALUES.get(raw, 0))
+    unit = match.group(2).lower()
+    return round(value * (0.3048 if unit in ("feet", "foot", "ft") else 1.0), 2)
+
+
+def _actor_descends(actor, text="", cast=None):
+    """Whether the shot's own action brings this actor down to the floor."""
+    action = str(actor.get("_action") or "")
+    if not action:
+        action = _actor_action_window(text, actor, cast)
+    return bool(_DESCENT_TO_FLOOR_RE.search(action or str(text or "")))
+
+
+def _shift_actor_elevation(actor, delta):
+    """Move one actor and every key of its path up or down by delta."""
+    if abs(float(delta)) < 1e-6:
+        return False
+    pos = actor.get("pos")
+    if not isinstance(pos, list) or len(pos) < 3:
+        return False
+    pos[1] = round(float(pos[1] or 0.0) + float(delta), 3)
+    for key in actor.get("path") or []:
+        if isinstance(key, dict) and isinstance(key.get("pos"), list) and len(key["pos"]) >= 3:
+            key["pos"][1] = round(float(key["pos"][1] or 0.0) + float(delta), 3)
+    return True
+
+
+def _carry_actor_elevation(objects, text="", previous=None, heading="",
+                            previous_heading="", cast=None, camera_keys=None):
+    """Keep an actor at the height the last shot left them, unless they descend.
+
+    A shot that only says "stops" or "looks down" does not drop a body from
+    its branch. When the new shot does not state its own height and its own
+    action does not land or descend, the actor keeps the previous shot's end
+    elevation; a low camera key rises with them so the frame still holds the
+    subject. A new place or a stated height wins.
+    """
+    if not _same_location(heading, previous_heading):
+        return False
+    if _height_above_floor(text) is not None:
+        return False
+    states = _previous_actor_state(previous)
+    if not states:
+        return False
+    folded = {key.casefold(): value for key, value in states.items()}
+    changed = False
+    for actor in objects or []:
+        if not isinstance(actor, dict):
+            continue
+        if str(actor.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        label = str(actor.get("label") or actor.get("name") or "").strip()
+        state = states.get(label) or folded.get(label.casefold())
+        if not state:
+            continue
+        try:
+            previous_y = float((state.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+            current_y = float((actor.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if previous_y <= 0.5 or _actor_descends(actor, text, cast):
+            continue
+        delta = previous_y - current_y
+        if abs(delta) <= 0.05:
+            continue
+        if not _shift_actor_elevation(actor, delta):
+            continue
+        if isinstance(camera_keys, list) and current_y < 0.5:
+            for key in camera_keys:
+                if (isinstance(key, dict) and isinstance(key.get("pos"), list)
+                        and len(key["pos"]) >= 3):
+                    key["pos"][1] = round(float(key["pos"][1] or 0.0) + delta, 3)
+        changed = True
+    return changed
+
+
+def _actor_path_span(actor):
+    """The start and end marks of an actor's path, or its single mark."""
+    pos = actor.get("pos") if isinstance(actor.get("pos"), list) else [0.0, 0.0, 0.0]
+    points = []
+    for key in actor.get("path") or []:
+        if isinstance(key, dict) and isinstance(key.get("pos"), list) and len(key["pos"]) >= 3:
+            points.append([float(value or 0.0) for value in key["pos"][:3]])
+    if not points:
+        points = [[float(value or 0.0) for value in (list(pos) + [0.0, 0.0, 0.0])[:3]]]
+    return points[0], points[-1]
+
+
+def _support_under(objects, actor, feet, include_hidden=False):
+    """The branch or platform whose top is at one actor's feet, if any."""
+    try:
+        pos = actor.get("pos") or [0.0, 0.0, 0.0]
+        feet = float(feet)
+    except (TypeError, ValueError, IndexError):
+        return None
+    for obj in objects or []:
+        if obj is actor or not isinstance(obj, dict):
+            continue
+        if obj.get("hidden") and not include_hidden:
+            continue
+        if str(obj.get("kind") or "") in ("character", "quadruped"):
+            continue
+        label = str(obj.get("label") or obj.get("name") or "")
+        if not re.search(r"\b(branch|bough|limb|perch|platform|ledge)\b", label, re.I):
+            continue
+        try:
+            top = float(obj["pos"][1]) + float((obj.get("scale") or [1, 1, 1])[1])
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+        if abs(top - feet) > 0.65:
+            continue
+        margin = max(_object_half_width(obj), _prop_depth_reach(obj)) + 0.9
+        if (abs(float(pos[0]) - float(obj["pos"][0])) <= margin
+                and abs(float(pos[2]) - float(obj["pos"][2])) <= margin):
+            return obj
+    return None
+
+
+def _copy_scene_object(obj):
+    """A deep copy of one scene object, safe to place in a new shot."""
+    try:
+        return json.loads(json.dumps(obj))
+    except (TypeError, ValueError):
+        return dict(obj)
+
+
+def _carry_actor_support(objects, previous, text=""):
+    """Keep the branch or platform the last shot stood the actor on.
+
+    A shot that only says "stops" has no support word of its own. Copying the
+    previous support keeps the actor on a bough instead of inventing a new
+    platform, and ``_ensure_actor_supports`` then fits it to this path.
+    """
+    prev_objects = _previous_objects(previous)
+    states = _previous_actor_state(previous)
+    if not prev_objects or not states:
+        return False
+    folded = {key.casefold(): value for key, value in states.items()}
+    changed = False
+    for actor in objects or []:
+        if not isinstance(actor, dict):
+            continue
+        if str(actor.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        try:
+            feet = float((actor.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if feet <= 1.0 or _support_under(objects, actor, feet) is not None:
+            continue
+        label = str(actor.get("label") or actor.get("name") or "").strip()
+        state = states.get(label) or folded.get(label.casefold())
+        if not state:
+            continue
+        try:
+            prev_y = float((state.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if prev_y <= 1.0:
+            continue
+        prev_actor = next((
+            obj for obj in prev_objects
+            if isinstance(obj, dict)
+            and str(obj.get("kind") or "") in ("character", "quadruped")
+            and str(obj.get("label") or obj.get("name") or "").strip() == label
+        ), None)
+        support = _support_under(prev_objects, prev_actor, prev_y) if prev_actor else None
+        if support is None:
+            continue
+        copied = _copy_scene_object(support)
+        start, end = _actor_path_span(actor)
+        dx = end[0] - start[0]
+        dz = end[2] - start[2]
+        span = math.hypot(dx, dz)
+        try:
+            height = max(0.2, float((copied.get("scale") or [1, 0.4, 1])[1]))
+            old_x = max(0.2, float(copied["scale"][0]))
+            old_z = max(0.2, float(copied["scale"][2]))
+        except (KeyError, TypeError, ValueError, IndexError):
+            height, old_x, old_z = 0.4, 1.4, 4.0
+        copied["pos"] = [
+            round((start[0] + end[0]) / 2.0, 2),
+            round(max(0.0, feet - height), 2),
+            round((start[2] + end[2]) / 2.0, 2),
+        ]
+        copied["scale"] = [
+            round(old_x, 2), round(height, 2),
+            round(max(old_z, span + 2.0), 2),
+        ]
+        copied["yaw"] = round(math.atan2(dx, dz), 4) if span > 0.1 else 0.0
+        taken = {str(item.get("name") or "") for item in objects}
+        base = str(copied.get("label") or "Support")
+        number = 1
+        while "%s_%d" % (base, number) in taken:
+            number += 1
+        copied["name"] = "%s_%d" % (base, number)
+        objects.append(copied)
+        changed = True
+    return changed
+
+
+def _carry_actor_props(objects, previous, text="", cast=None):
+    """Keep a hand prop the last shot left in the actor's hand.
+
+    A shot that says "stops and looks down" does not put the compass away.
+    A prop near the previous actor and above the floor is copied to this
+    actor's hand when this shot neither names nor stages it. A prop the shot
+    names is left to its own staging, and a prop already at this actor's
+    height is not duplicated.
+    """
+    prev_objects = _previous_objects(previous)
+    states = _previous_actor_state(previous)
+    if not prev_objects or not states:
+        return False
+    low = str(text or "").casefold()
+    folded = {key.casefold(): value for key, value in states.items()}
+    changed = False
+    for actor in objects or []:
+        if not isinstance(actor, dict):
+            continue
+        if str(actor.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        label = str(actor.get("label") or actor.get("name") or "").strip()
+        state = states.get(label) or folded.get(label.casefold())
+        if not state:
+            continue
+        try:
+            actor_y = float((actor.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+            prev_pos = [float(value or 0.0) for value in (state.get("pos") or [0.0, 0.0, 0.0])[:3]]
+        except (TypeError, ValueError, IndexError):
+            continue
+        for obj in prev_objects:
+            if not isinstance(obj, dict) or obj.get("hidden"):
+                continue
+            if str(obj.get("kind") or "") in ("character", "quadruped"):
+                continue
+            label_obj = str(obj.get("label") or obj.get("name") or "")
+            if re.search(r"\b(branch|bough|limb|perch|platform|ledge)\b", label_obj, re.I):
+                continue
+            try:
+                obj_y = float((obj.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+                obj_x = float(obj["pos"][0])
+                obj_z = float(obj["pos"][2])
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if obj_y <= 1.0:
+                continue
+            if math.hypot(obj_x - prev_pos[0], obj_z - prev_pos[2]) > 4.0:
+                continue
+            name = str(obj.get("prop") or label_obj).strip()
+            if not name or name.casefold() in low:
+                continue
+            if any(
+                _object_matches_prop_name(item, name)
+                and abs(float((item.get("pos") or [0, 0, 0])[1] or 0.0) - actor_y) <= 2.0
+                for item in objects if isinstance(item, dict)
+            ):
+                continue
+            copied = _copy_scene_object(obj)
+            copied["pos"] = [
+                round(float((actor.get("pos") or [0, 0, 0])[0]) + 0.35, 2),
+                round(actor_y + 1.0, 2),
+                round(float((actor.get("pos") or [0, 0, 0])[2]) + 0.15, 2),
+            ]
+            taken = {str(item.get("name") or "") for item in objects}
+            base = str(copied.get("label") or "Prop")
+            number = 1
+            while "%s_%d" % (base, number) in taken:
+                number += 1
+            copied["name"] = "%s_%d" % (base, number)
+            objects.append(copied)
+            changed = True
+    return changed
+
+
+def _prune_duplicate_objects(objects):
+    """Remove exact copies of one set piece at one mark.
+
+    A text model can repeat a tree or a branch in its reply. Two pieces with
+    the same label at the same mark are one piece; two at different marks are
+    two pieces and stay.
+    """
+    if not isinstance(objects, list):
+        return False
+    seen = set()
+    removed = False
+    for obj in list(objects):
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("kind") or "") in ("character", "quadruped"):
+            continue
+        label = str(obj.get("label") or obj.get("name") or "").strip().casefold()
+        try:
+            pos = tuple(round(float(value or 0.0), 1) for value in (obj.get("pos") or [0, 0, 0])[:3])
+        except (TypeError, ValueError, IndexError):
+            continue
+        key = (label, pos)
+        if key in seen:
+            objects.remove(obj)
+            removed = True
+        else:
+            seen.add(key)
+    return removed
+
+
+def _prop_is_collective(low, key):
+    """Whether this one prop's own words ask for a group, not a copy."""
+    if not key:
+        return False
+    for match in re.finditer(re.escape(key), low):
+        window = low[max(0, match.start() - 70):match.end() + 50]
+        if re.search(
+            r"\b(?:two|three|four|five|six|seven|eight|nine|ten|several|many|pair|row|carpet|cluster|bunch)\b",
+            window,
+        ):
+            return True
+    return False
+
+
+def _ensure_actor_supports(objects, text=""):
+    """Give an elevated actor a branch or platform under the whole path.
+
+    A branch from an earlier shot can be too short or turned across the new
+    path, and a raised staging with no support leaves the body in mid-air.
+    An existing support near the feet is aligned to the path and extended; a
+    new one is added only when the shot has no support at all.
+    """
+    if not isinstance(objects, list):
+        return False
+    low = str(text or "").lower()
+    branch_words = bool(re.search(r"\b(branch|bough|limb|perch|tree|platform|ledge)\b", low))
+    support_label = "Branch" if branch_words or "branch" in low else "Platform"
+    changed = False
+    for actor in list(objects):
+        if not isinstance(actor, dict):
+            continue
+        if str(actor.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        try:
+            feet = float((actor.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if feet <= 1.0:
+            continue
+        start, end = _actor_path_span(actor)
+        dx = end[0] - start[0]
+        dz = end[2] - start[2]
+        span = math.hypot(dx, dz)
+        mid_x = (start[0] + end[0]) / 2.0
+        mid_z = (start[2] + end[2]) / 2.0
+        supports = []
+        for obj in objects:
+            if obj is actor or not isinstance(obj, dict) or obj.get("hidden"):
+                continue
+            if str(obj.get("kind") or "") in ("character", "quadruped"):
+                continue
+            try:
+                top = float(obj["pos"][1]) + float((obj.get("scale") or [1, 1, 1])[1])
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if abs(top - feet) > 0.65:
+                continue
+            margin = max(_object_half_width(obj), _prop_depth_reach(obj)) + 0.9
+            if (min(abs(start[0] - float(obj["pos"][0])), abs(mid_x - float(obj["pos"][0]))) <= margin
+                    and min(abs(start[2] - float(obj["pos"][2])), abs(mid_z - float(obj["pos"][2]))) <= margin):
+                supports.append(obj)
+        if supports:
+            support = supports[0]
+            try:
+                height = max(0.2, float((support.get("scale") or [1, 0.4, 1])[1]))
+                old_x = max(0.2, float(support["scale"][0]))
+                old_z = max(0.2, float(support["scale"][2]))
+            except (KeyError, TypeError, ValueError, IndexError):
+                height, old_x, old_z = 0.4, 1.4, 4.0
+            if support_label == "Branch":
+                # A bough is a thin walking surface: its top, not its centre,
+                # is what the feet stand on.
+                height = 0.2
+            if span > 0.5:
+                length = round(max(old_x, old_z, span + 2.0), 2)
+                cross = round(max(0.4, min(1.4, min(old_x, old_z))), 2)
+                support["scale"] = [cross, round(height, 2), length]
+                support["yaw"] = round(math.atan2(dx, dz), 4)
+                support["pos"] = [round(mid_x, 2), round(max(0.0, feet - height), 2), round(mid_z, 2)]
+                changed = True
+            else:
+                target_y = round(max(0.0, feet - height), 2)
+                if abs(float(support["pos"][1]) - target_y) > 0.02:
+                    support["pos"][1] = target_y
+                    changed = True
+            continue
+        height = 0.4
+        length = round(max(4.0, span + 2.0), 2) if span > 0.5 else 4.0
+        taken = {str(item.get("name") or "") for item in objects}
+        number = 1
+        while "%s_%d" % (support_label, number) in taken:
+            number += 1
+        objects.append({
+            "name": "%s_%d" % (support_label, number),
+            "kind": "box", "label": support_label,
+            "pos": [round(mid_x, 2), round(max(0.0, feet - height), 2), round(mid_z, 2)],
+            "yaw": round(math.atan2(dx, dz), 4) if span > 0.1 else 0.0,
+            "pitch": 0.0, "scale": [1.4, height, length],
+            "color": "#4b3a2a", "pose": "stand",
+        })
+        changed = True
+    return changed
+
+
+def _object_matches_prop_name(obj, name):
+    """Whether an object already stands for one cast prop."""
+    wanted = _blocking_prop_key(name)
+    if not wanted or not isinstance(obj, dict):
+        return False
+    for key in (obj.get("prop"), obj.get("label"), obj.get("name")):
+        value = _blocking_prop_key(key)
+        if not value:
+            continue
+        if value == wanted:
+            return True
+        if len(value) >= 3 and len(wanted) >= 3 and (value in wanted or wanted in value):
+            return True
+    return False
+
+
+def _blocking_prop_key(value):
+    """A prop key with a trailing copy number and a leading article gone."""
+    text = re.sub(r"_\d+$", "", str(value or "").strip().lower())
+    text = " ".join(text.split())
+    return re.sub(r"^(?:the|a|an)\s+", "", text)
+
+
+def _cluster_phrase_before(text, start):
+    """True when a mass noun names a carpet, patch or bed of one growth."""
+    prefix = str(text or "")[max(0, int(start) - 48):int(start)].lower()
+    return bool(re.search(
+        r"\b(?:carpet|blanket|bed|patch|field|sea|cluster|ring|swath|tapestry|profusion)"
+        r"\s+of\s+(?:[a-z-]+\s+){0,3}$", prefix,
+    ))
+
+
+def _cast_prop_groups(text, cast):
+    """The prop groups this shot's own text stages, one per cast prop."""
+    low = str(text or "").lower()
+    out = []
+    for entry in cast or []:
+        if not isinstance(entry, dict) or str(entry.get("kind") or "") != "prop":
+            continue
+        name = " ".join(str(entry.get("name") or "").split())
+        if not name:
+            continue
+        mentions = list(re.finditer(r"(?<!\w)%s(?!\w)" % re.escape(name.lower()), low))
+        present = [
+            match for match in mentions
+            if not _mention_is_negated(low, match)
+        ]
+        if not present:
+            continue
+        found = None
+        for group in _prop_groups(low, cast=cast):
+            if _blocking_prop_key(group.get("prop")) == _blocking_prop_key(name):
+                found = group
+                break
+        if found is None:
+            # A project prop with no lexicon noun and no description still
+            # needs a stand-in when the shot names it. A small neutral box is
+            # the honest placeholder; the Assets tab can replace its shape.
+            found = {
+                "start": present[0].start(), "label": name, "kind": "box",
+                "scale": [0.3, 0.3, 0.3], "color": "#94a3b8",
+                "count": 1, "cluster": False, "prop": name,
+            }
+        out.append((name, found))
+    return out
+
+
+def _stage_prop_entry(objects, group, name, primary, count=1, cluster=False):
+    """Add one cast prop (or a low cluster of it) the scene did not stage."""
+    added = 0
+    base_x = float((primary or {}).get("pos", [0.0, 0.0, 0.0])[0] or 0.0)
+    base_z = float((primary or {}).get("pos", [0.0, 0.0, 0.0])[2] or 0.0)
+    base_y = float((primary or {}).get("pos", [0.0, 0.0, 0.0])[1] or 0.0)
+    label = str(group.get("label") or "Prop")
+    scale = list(group.get("scale") or [0.8, 0.8, 0.8])
+    if cluster:
+        scale[1] = round(max(0.35, float(scale[1]) * 0.6), 3)
+    taken = {str(obj.get("name") or "") for obj in objects}
+    for index in range(max(1, int(count))):
+        if len(objects) >= MAX_SCENE_OBJECTS:
+            break
+        if cluster:
+            columns = 4
+            spacing = 1.6
+            column = index % columns
+            row = index // columns
+            pos = [
+                round(base_x + (column - (columns - 1) / 2.0) * spacing, 2),
+                0.0,
+                round(base_z - 0.8 - row * spacing, 2),
+            ]
+        elif base_y > 1.0:
+            pos = [round(base_x + 0.35, 2), round(base_y + 1.0, 2), round(base_z + 0.15, 2)]
+        else:
+            pos = [round(base_x + 0.8, 2), round(max(0.0, min(base_y, 0.6)), 2), round(base_z - 0.3, 2)]
+        number = 1
+        while "%s_%d" % (label, number) in taken:
+            number += 1
+        name_value = "%s_%d" % (label, number)
+        taken.add(name_value)
+        objects.append({
+            "name": name_value, "kind": str(group.get("kind") or "box"),
+            "pos": pos, "yaw": 0.0, "pitch": 0.0, "scale": list(scale),
+            "color": str(group.get("color") or "#f59e0b"), "label": label,
+            "prop": name,
+        })
+        added += 1
+    return added
+
+
+def _stage_missing_cast_props(objects, text="", cast=None):
+    """Stage every cast prop the shot names when the scene left it out.
+
+    A model scene can forget a prop, and a described growth with no lexicon
+    noun ("Velvet-blue Mushrooms") gets no stand-in unless its cast prop is
+    read. A mass phrase such as "a carpet of" becomes a spread of low
+    stand-ins at ground level below the lead; a missing hand prop sits at the
+    lead's hand. Existing objects are tagged with the prop name they stand for.
+    """
+    if not isinstance(objects, list) or not cast:
+        return False
+    low = str(text or "").lower()
+    primary = next((
+        obj for obj in objects
+        if isinstance(obj, dict)
+        and str(obj.get("kind") or "") in ("character", "quadruped")
+    ), None)
+    changed = False
+    for name, group in _cast_prop_groups(low, cast):
+        matches = [obj for obj in objects if _object_matches_prop_name(obj, name)]
+        for obj in matches:
+            if not obj.get("prop"):
+                obj["prop"] = name
+                changed = True
+        cluster = bool(group.get("cluster") or _cluster_phrase_before(low, group.get("start", 0)))
+        target = max(int(group.get("count") or 1), 7 if cluster else 1)
+        if len(matches) >= target:
+            continue
+        # An existing match can sit on the actor's own mark; the missing
+        # cluster fills the ground patch instead of adding one blob.
+        added = _stage_prop_entry(
+            objects, group, name, primary,
+            count=target - len(matches), cluster=cluster,
+        )
+        changed = changed or bool(added)
+    return changed
+
+
+def _prune_duplicate_staged_props(objects, text=""):
+    """Drop ground duplicates of a prop already staged at the actor's height.
+
+    A place-set copy of a branch or a compass can land on the floor while the
+    same prop is already in the elevated actor's hand or under their feet.
+    Two ground crates stay two crates; a high and a low copy of one prop are
+    one prop, and the copy at the action stays.
+    """
+    if not isinstance(objects, list):
+        return False
+    groups = {}
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("kind") or "") in ("character", "quadruped"):
+            continue
+        key = _blocking_prop_key(obj.get("prop") or obj.get("label") or obj.get("name"))
+        if key:
+            groups.setdefault(key, []).append(obj)
+    removed = False
+    low = str(text or "").lower()
+    for key, items in groups.items():
+        if len(items) < 2:
+            continue
+        try:
+            ys = [float((item.get("pos") or [0, 0, 0])[1] or 0.0) for item in items]
+        except (TypeError, ValueError, IndexError):
+            continue
+        high = [item for item, y in zip(items, ys) if y > 1.0]
+        if not high:
+            continue
+        highest = max(float((item.get("pos") or [0, 0, 0])[1] or 0.0) for item in high)
+        low_items = [
+            item for item, y in zip(items, ys)
+            if y < highest - 1.0
+        ]
+        if not low_items:
+            continue
+        # "Two branches" or "a carpet of mushrooms" asks for more than one.
+        # The words must belong to this prop, not to another prop in the shot.
+        if _prop_is_collective(low, key):
+            continue
+        for item in low_items:
+            if item in objects:
+                objects.remove(item)
+                removed = True
+    return removed
+
+
 def _apply_end_state_continuity(actors, placed, text="", previous=None,
                                 cast=None):
     """Keep a seated or walking body when the next line does not restate it.
@@ -3184,6 +3853,9 @@ def _label_is_named(label, text):
     low = str(text or "").lower()
     if not low:
         return False
+    if str(label or "").strip().lower() in ("branch", "bough", "limb"):
+        # A shot calls the same bough a branch, a bough or a limb.
+        return re.search(r"\b(branch(?:es)?|boughs?|limbs?)\b", low) is not None
     pattern = _prop_text_pattern(str(label or ""))
     if pattern:
         return re.search(pattern, low) is not None
@@ -3216,6 +3888,12 @@ def scene_layout(scene, text=None):
                 layout["actors"][label] = {"pos": pos}
             continue
         if text is not None and not _label_is_named(label, text):
+            continue
+        # A cast prop with a project prop tag belongs to the shot's action,
+        # not the place's fixed dressing; a portable item or a model-invented
+        # prop name stays in its own shot. Only fixed lexicon set dressing
+        # travels as the shared place set.
+        if obj.get("prop") or not place_set_prop_label(label):
             continue
         pos = _layout_pos(obj.get("pos"))
         if pos is None:
@@ -3588,21 +4266,37 @@ def _view_offset(cam, yaw, point):
 
 
 def _covers_subject(piece, cam, yaw, actor, target):
-    """True when the piece stands on the lens's line to the subject."""
+    """True when the piece stands on the lens's line to the subject.
+
+    A tree or wall can share the actor's own mark, not only stand in front of
+    it. The piece is checked against the actor's whole body and against a
+    depth window that reaches its own footprint behind the mark, so a trunk
+    at the actor's feet is hidden while a tree well behind them stays.
+    """
     try:
         px, py, pz = [
             float(value or 0.0) for value in (piece.get("pos") or [])[:3]
         ]
         tx, ty, tz = [float(value or 0.0) for value in (target or [])[:3]]
         height = float((piece.get("scale") or [1.0, 1.0, 1.0])[1] or 0.0)
+        actor_height = float((actor.get("scale") or [1.0, 1.75, 1.0])[1] or 1.75)
+        reach_z = _prop_depth_reach(piece)
     except (TypeError, ValueError):
         return False
     if py + height < 0.25:
         # A flat rug or curb is under the lens line, not across it.
         return False
+    if max(_object_half_width(piece), reach_z) < 0.45 and height < 0.9:
+        # A hand prop is too small to hide a body. Hiding it would take the
+        # compass out of the actor's hand instead of clearing the lens.
+        return False
+    # The piece must span some of the body's own height. A curb below the
+    # feet or a canopy above the head does not cover the face.
+    if py + height < ty + 0.15 or py > ty + actor_height + 0.15:
+        return False
     depth, lateral = _view_offset(cam, yaw, (px, py, pz))
     target_depth, target_lateral = _view_offset(cam, yaw, (tx, ty, tz))
-    if depth <= 0.3 or depth >= target_depth - 0.15:
+    if depth <= 0.3 or depth > target_depth + max(0.6, reach_z) + 0.15:
         return False
     reach = _object_half_width(piece) + _object_half_width(actor) + 0.1
     return abs(lateral - target_lateral) <= reach
@@ -3704,6 +4398,206 @@ def _set_lens_clear(scene, added):
     return True
 
 
+def _actor_support_ids(objects):
+    """The support objects under any elevated actor, hidden or not."""
+    ids = set()
+    for actor in objects or []:
+        if not isinstance(actor, dict):
+            continue
+        if str(actor.get("kind") or "") not in ("character", "quadruped"):
+            continue
+        try:
+            feet = float((actor.get("pos") or [0.0, 0.0, 0.0])[1] or 0.0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if feet <= 1.0:
+            continue
+        support = _support_under(objects, actor, feet, include_hidden=True)
+        if support is not None:
+            ids.add(id(support))
+    return ids
+
+
+def _unhide_actor_supports(objects):
+    """Restore a branch or platform that an older hide pass removed."""
+    if not isinstance(objects, list):
+        return False
+    supports = _actor_support_ids(objects)
+    changed = False
+    for obj in objects:
+        if (isinstance(obj, dict) and obj.get("hidden")
+                and id(obj) in supports):
+            obj.pop("hidden", None)
+            changed = True
+    return changed
+
+
+def _hide_actor_collisions(objects, text="", cast=None):
+    """Hide a tall set piece that passes through an actor's body or path.
+
+    A text model can invent a thick vertical branch or trunk on the actor's
+    mark while the shot also has a proper walking support. The piece is not a
+    support (its top is not at the feet), not a cast prop, and covers the
+    actor's torso or head, so it is hidden instead of blocking the ControlNet
+    guide. Low furniture and hand props are left alone.
+    """
+    if not isinstance(objects, list):
+        return False
+    actors = [
+        obj for obj in objects
+        if isinstance(obj, dict)
+        and str(obj.get("kind") or "") in ("character", "quadruped")
+    ]
+    if not actors:
+        return False
+    cast_props = {
+        _blocking_prop_key(entry.get("name"))
+        for entry in (cast or [])
+        if isinstance(entry, dict) and str(entry.get("kind") or "") == "prop"
+    }
+    changed = False
+    for piece in objects:
+        if (not isinstance(piece, dict) or piece.get("hidden")
+                or piece in actors):
+            continue
+        if str(piece.get("kind") or "") in ("character", "quadruped"):
+            continue
+        label = str(piece.get("label") or piece.get("name") or "")
+        if piece.get("prop") or _blocking_prop_key(label) in cast_props:
+            continue
+        try:
+            px, py, pz = [float(value or 0.0) for value in piece["pos"][:3]]
+            height = float((piece.get("scale") or [1.0, 1.0, 1.0])[1] or 0.0)
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+        if height < 1.0:
+            continue
+        half_width = _object_half_width(piece)
+        depth = _prop_depth_reach(piece)
+        if max(half_width, depth) < 0.45:
+            continue
+        top = py + height
+        for actor in actors:
+            try:
+                actor_height = float(
+                    (actor.get("scale") or [1.0, 1.75, 1.0])[1] or 1.75
+                )
+            except (TypeError, ValueError, IndexError):
+                actor_height = 1.75
+            actor_width = _object_half_width(actor)
+            actor_depth = _prop_depth_reach(actor)
+            for sample in (0.0, 0.25, 0.5, 0.75, 1.0):
+                mark = _object_mark_at(actor, sample)
+                if abs(px - float(mark[0])) > half_width + actor_width + 0.05:
+                    continue
+                if abs(pz - float(mark[2])) > depth + actor_depth + 0.05:
+                    continue
+                feet = float(mark[1])
+                if py > feet + actor_height * 0.95:
+                    continue
+                if top < feet + actor_height * 0.55:
+                    continue
+                piece["hidden"] = True
+                changed = True
+                break
+            if piece.get("hidden"):
+                break
+    return changed
+
+
+def _hide_unmentioned_blockers(scene, text=""):
+    """Hide generated set pieces that cover a subject and the shot never names.
+
+    A text model can put a tree on the actor's mark even though the shot only
+    names a branch. A piece the shot's own words name stays, because a table
+    in front of a seated actor is the shot. An actor's own support is never
+    hidden, even when a later path point passes above or below it. The camera
+    keys are never moved.
+    """
+    if not isinstance(scene, dict):
+        return False
+    objects = scene.get("objects")
+    if not isinstance(objects, list):
+        return False
+    supports = _actor_support_ids(objects)
+    pieces = []
+    for obj in objects:
+        if not isinstance(obj, dict) or obj.get("hidden"):
+            continue
+        if str(obj.get("kind") or "") in ("character", "quadruped"):
+            continue
+        if id(obj) in supports:
+            continue
+        label = str(obj.get("label") or obj.get("name") or "")
+        if label and _label_is_named(label, text):
+            continue
+        pieces.append(obj)
+    if not pieces:
+        return False
+    return _set_lens_clear(scene, pieces)
+
+
+def repair_generated_scene(scene, text="", cast=None, previous=None,
+                           heading="", previous_heading=""):
+    """Apply the staging rules to a scene a text model or the builder made.
+
+    The pass is additive and deterministic: it carries an actor's elevation
+    from the previous shot, gives that height a support, stages a cast prop
+    the scene forgot (a carpet becomes a ground patch), removes a ground copy
+    of a prop already at the actor's height, and hides an unnamed set piece
+    that covers the subject. It never moves the camera keys except upward
+    with an actor whose height it restores.
+    """
+    if not isinstance(scene, dict):
+        return scene
+    objects = scene.get("objects")
+    if not isinstance(objects, list):
+        return scene
+    _prune_duplicate_objects(objects)
+    _carry_actor_elevation(
+        objects, text, previous, heading, previous_heading,
+        cast=cast, camera_keys=scene.get("keyframes"),
+    )
+    if _same_location(heading, previous_heading):
+        _carry_actor_support(objects, previous, text)
+        _carry_actor_props(objects, previous, text, cast)
+    _ensure_actor_supports(objects, text)
+    _unhide_actor_supports(objects)
+    _stage_missing_cast_props(objects, text, cast)
+    _prune_duplicate_staged_props(objects, text)
+    _separate_marks(objects, text=text)
+    _hide_actor_collisions(objects, text, cast)
+    _hide_unmentioned_blockers(scene, text)
+    return scene
+
+
+def repair_saved_blocking_scene(scene, text="", camera="", cast=None,
+                                beats="", duration=0.0):
+    """Repair a saved generated scene without rebuilding its staging.
+
+    Older saved setups can keep a support the hide pass removed, a tall
+    stand-in through the actor's path, or a low-angle camera dropped by the
+    absolute eye height of an elevated actor. The objects and paths stay as
+    they are; only those defects are repaired, the shot's timed beats are
+    re-read, and the shot-list framing and named camera move are re-applied.
+    """
+    if not isinstance(scene, dict):
+        return scene
+    try:
+        repaired = json.loads(json.dumps(scene))
+    except (TypeError, ValueError):
+        repaired = dict(scene)
+    objects = repaired.get("objects")
+    if isinstance(objects, list):
+        _unhide_actor_supports(objects)
+        _hide_actor_collisions(objects, text, cast)
+        if beats and float(duration or 0.0) > 0.0:
+            _apply_beat_timing(objects, beats, float(duration))
+    return enforce_shot_framing(
+        repaired, camera, beats=beats, duration=duration,
+    )
+
+
 def add_place_set(scene, layout, text=""):
     """Give one shot the whole set of its place.
 
@@ -3775,7 +4669,48 @@ def _subject_target(primary, norm_t):
     return mark
 
 
-def enforce_shot_framing(scene, camera):
+def environment_from_prompt(text, cast=None, heading="", plate=""):
+    """The environment colours and room for one shot's words and place.
+
+    Shared by the offline builder and the text-model builder, so a generated
+    scene cannot return a bright yellow dusk sky or another colour the renderer
+    never asks for. Ambient words such as night or sunset shape the palette;
+    the place's heading and saved plate supply the interior flag and room.
+    """
+    text = str(text or "")
+    cast = [entry for entry in (cast or []) if isinstance(entry, dict)]
+    location_names = [
+        str(entry.get("name") or "").strip()
+        for entry in cast
+        if str(entry.get("kind") or "") == "location"
+        and str(entry.get("name") or "").strip()
+    ]
+    environment = " ".join(
+        [text] + location_names + [_plate_words(plate)],
+    ).lower()
+    slug = re.search(r"\b(int|ext)\s*[./]", environment)
+    is_interior = bool(re.search(
+        r"\b(room|studio|interior|hallway|corridor|office|kitchen|laundromat|stairwell|indoor)\b",
+        environment,
+    ))
+    if slug:
+        is_interior = slug.group(1) == "int"
+    is_night = bool(re.search(r"\b(night|dark|neon|midnight|moonlight|dim|shadow)\b", environment))
+    is_golden = bool(re.search(r"\b(sunrise|sunset|golden[- ]hour|warm morning|warm evening)\b", environment))
+    env = {
+        "interior": is_interior,
+        "skyColor": "#0b1020" if is_night else "#2c1d27" if is_golden else "#161b26",
+        "groundColor": "#141a29" if is_night else "#262934" if is_interior else "#1f2937",
+        "keyLightColor": "#ffb36b" if is_golden else "#60a5fa" if is_night else "#ffffff",
+    }
+    if is_interior:
+        env["room"] = room_shell_for(
+            " ".join([environment, str(heading or "")]), night=is_night,
+        )
+    return env
+
+
+def enforce_shot_framing(scene, camera, beats="", duration=0.0):
     """Correct a staged scene's lens and mark to the shot list's framing.
 
     A text-model setup chooses its own lens and distance, so an "extreme wide"
@@ -3783,8 +4718,9 @@ def enforce_shot_framing(scene, camera):
     at 55 degrees and 14. The named size is the shot list's framing: its rung
     distance and FOV are written onto every key, and each key is re-aimed at
     the primary subject. The keys keep their own side of the subject and their
-    own height changes, so the written move still plays. A phrase that names
-    no size is left exactly as staged.
+    own height changes, so the written move still plays. A named push, pull,
+    zoom, arc, pan or static move is rebuilt to match the camera phrase. A
+    phrase that names no size is left exactly as staged.
     """
     if not isinstance(scene, dict):
         return scene
@@ -3809,10 +4745,54 @@ def enforce_shot_framing(scene, camera):
     if angle == "over-the-shoulder":
         distance *= 0.82
 
+    # A characterless set has no actor to aim at: a colossal tree's 68% mark
+    # would lift the lens thirty metres and pitch it almost straight up. Aim
+    # at the middle of the staged set at a human eye-line height instead, so
+    # the location itself stays in frame and the ControlNet depth guide keeps
+    # the layout the director sees in the Blocking tab.
+    environment_only = not characters
+    if environment_only:
+        visible = [obj for obj in objects if not obj.get("hidden")] or [primary]
+        xs, zs, heights = [], [], []
+        for obj in visible:
+            try:
+                pos = [float(value) for value in (obj.get("pos") or [0, 0, 0])[:3]]
+                scale = obj.get("scale") or [1.0, 1.0, 1.0]
+                heights.append(max(0.0, pos[1]) + max(0.15, float(scale[1])) * 0.68)
+                xs.append(pos[0])
+                zs.append(pos[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+        anchor_x = (min(xs) + max(xs)) / 2.0 if xs else float((primary.get("pos") or [0])[0])
+        anchor_z = (min(zs) + max(zs)) / 2.0 if zs else float((primary.get("pos") or [0, 0, 0])[2])
+        target_y = min(3.0, max(1.0, sum(heights) / len(heights))) if heights else 1.6
+
+        def frame_target(time):
+            point = _subject_target(primary, time)
+            point[0] = anchor_x
+            point[1] = target_y
+            point[2] = anchor_z
+            return point
+    else:
+        def frame_target(time):
+            return _subject_target(primary, time)
+
     def camera_height(subject):
         eye = float(subject[1])
         if angle == "low angle":
-            return max(0.45, eye - max(0.55, eye * 0.62))
+            if environment_only:
+                return max(0.45, eye - max(0.55, eye * 0.62))
+            try:
+                actor_height = max(
+                    0.5, float((primary.get("scale") or [1.0, 1.75, 1.0])[1] or 1.75),
+                )
+            except (TypeError, ValueError, IndexError):
+                actor_height = 1.75
+            # A low lens sits below the actor's eye by a share of the actor's
+            # own height, not a share of their absolute elevation. An actor on
+            # a branch fifty feet up keeps the same low angle as one on the
+            # ground instead of dropping the camera to the forest floor.
+            return max(0.45, eye - max(0.55, actor_height * 0.42))
         if angle == "high angle":
             return max(4.6, eye + 3.0)
         if angle == "over-the-shoulder":
@@ -3820,6 +4800,36 @@ def enforce_shot_framing(scene, camera):
         if angle == "dutch angle":
             return eye + 0.35
         return eye
+
+    # The named move survives the framing clamp: a push ends closer to the
+    # subject and a pull ends farther, instead of every key sitting at the
+    # opening rung distance. A static shot holds its opening frame.
+    moves = [
+        move for segment in _camera_segments(camera, camera)
+        for move in segment
+    ]
+    push_pull = ""
+    zoom = ""
+    for move in moves:
+        if move in ("push", "pull"):
+            push_pull = move
+        elif move in ("zoom_in", "zoom_out"):
+            zoom = move
+    still = bool(re.search(
+        r"\b(static|still|locked[\s-]*off|lock[\s-]*off|fixed[\s-]+(?:camera|frame)"
+        r"|tripod|no\s+(?:camera\s+)?movement|without\s+(?:camera\s+)?movement)\b",
+        str(camera or ""), re.IGNORECASE,
+    ))
+
+    move_end = 1.0
+    if beats and float(duration or 0.0) > 0.0:
+        ends = _camera_beat_times(beats, float(duration), 1)
+        if ends:
+            move_end = round(max(0.05, min(1.0, float(ends[-1]))), 4)
+    else:
+        times = [float(key.get("time") or 0.0) for key in keys]
+        if times:
+            move_end = round(max(0.05, min(1.0, max(times))), 4)
 
     first = keys[0]
     first_pos = first.get("pos") or [0.0, 1.6, 5.5]
@@ -3834,24 +4844,201 @@ def enforce_shot_framing(scene, camera):
             px, py, pz = (float(pos[0]), float(pos[1]), float(pos[2]))
         except (TypeError, ValueError, IndexError):
             continue
-        subject = _subject_target(primary, time)
+        progress = max(0.0, min(1.0, time / move_end))
+        subject = frame_target(time)
         dx = px - float(subject[0])
         dz = pz - float(subject[2])
         reach = math.hypot(dx, dz)
         if reach < 0.05:
             dx, dz, reach = 0.0, 1.0, 1.0
-        scale = distance / reach
+        key_distance = distance
+        if push_pull == "push":
+            key_distance = distance * (1.0 - 0.48 * progress)
+        elif push_pull == "pull":
+            key_distance = distance * (1.0 + 0.65 * progress)
+        scale = key_distance / reach
         new_pos = [
             round(float(subject[0]) + dx * scale, 3),
             round(max(0.3, camera_height(subject) + (py - first_y)), 3),
             round(float(subject[2]) + dz * scale, 3),
         ]
-        yaw, pitch = _look_angles(new_pos, _subject_target(primary, time))
+        yaw, pitch = _look_angles(new_pos, subject)
+        key_fov = fov
+        if zoom == "zoom_in":
+            key_fov = max(18.0, fov - 14.0 * progress)
+        elif zoom == "zoom_out":
+            key_fov = min(85.0, fov + 16.0 * progress)
         key["pos"] = new_pos
         key["yaw"] = round(yaw, 3)
         key["pitch"] = round(max(-1.45, min(1.45, pitch)), 3)
-        key["fov"] = round(fov, 1)
+        key["fov"] = round(key_fov, 1)
+    if still:
+        held = keys[0]
+        for key in keys[1:]:
+            key["pos"] = list(held["pos"])
+            key["yaw"] = held["yaw"]
+            key["pitch"] = held["pitch"]
+            key["fov"] = held["fov"]
+    move_set = set(moves)
+    if "arc" in move_set and move_set == {"arc"}:
+        # A clean arc circles the subject in one direction and holds after
+        # the move ends, instead of swinging back toward its start.
+        base = keys[0]
+        base_pos = list(base["pos"])
+        base_y = float(base_pos[1])
+        subject0 = frame_target(0.0)
+        dx0 = float(base_pos[0]) - float(subject0[0])
+        dz0 = float(base_pos[2]) - float(subject0[2])
+        radius = max(0.5, math.hypot(dx0, dz0))
+        base_az = math.atan2(dx0, dz0)
+        end_subject = frame_target(move_end)
+        end_angle = base_az + 0.55
+        end_pos = [
+            round(float(end_subject[0]) + math.sin(end_angle) * radius, 3),
+            round(base_y, 3),
+            round(float(end_subject[2]) + math.cos(end_angle) * radius, 3),
+        ]
+        end_yaw, end_pitch = _look_angles(end_pos, end_subject)
+        for key in keys:
+            time = float(key.get("time") or 0.0)
+            if time >= move_end - 0.005:
+                key["pos"] = list(end_pos)
+                key["yaw"] = round(end_yaw, 3)
+                key["pitch"] = round(max(-1.45, min(1.45, end_pitch)), 3)
+                key["fov"] = round(fov, 1)
+                continue
+            progress = max(0.0, min(1.0, time / move_end))
+            subject = frame_target(time)
+            angle = base_az + 0.55 * progress
+            new_pos = [
+                round(float(subject[0]) + math.sin(angle) * radius, 3),
+                round(base_y, 3),
+                round(float(subject[2]) + math.cos(angle) * radius, 3),
+            ]
+            yaw, pitch = _look_angles(new_pos, subject)
+            key["pos"] = new_pos
+            key["yaw"] = round(yaw, 3)
+            key["pitch"] = round(max(-1.45, min(1.45, pitch)), 3)
+            key["fov"] = round(fov, 1)
+    elif (("pan_left" in move_set or "pan_right" in move_set)
+          and move_set <= {"pan_left", "pan_right"}):
+        # A pan turns the lens from one fixed camera spot, not an orbit
+        # around the actor. The move ends on its beat and holds to the cut.
+        base = keys[0]
+        base_pos = list(base["pos"])
+        base_yaw = float(base["yaw"])
+        base_pitch = float(base["pitch"])
+        delta = 0.45 if "pan_left" in move_set else -0.45
+        for key in keys:
+            time = float(key.get("time") or 0.0)
+            progress = (
+                1.0 if time >= move_end - 0.005
+                else max(0.0, min(1.0, time / move_end))
+                if move_end > 1e-6 else 1.0
+            )
+            key["pos"] = list(base_pos)
+            key["yaw"] = round(base_yaw + delta * progress, 3)
+            key["pitch"] = round(base_pitch, 3)
+            key["fov"] = round(fov, 1)
     return scene
+
+
+def _scene_primary_actor(scene):
+    """The first character or quadruped in a scene, or None."""
+    for obj in (scene.get("objects") or []) if isinstance(scene, dict) else []:
+        if isinstance(obj, dict) and str(obj.get("kind") or "") in (
+                "character", "quadruped"):
+            return obj
+    return None
+
+
+def _camera_azimuth(key, subject):
+    """Horizontal angle of a camera around its subject, 0 on the +Z side."""
+    try:
+        dx = float(key["pos"][0]) - float(subject[0])
+        dz = float(key["pos"][2]) - float(subject[2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    if math.hypot(dx, dz) < 1e-4:
+        return None
+    return math.atan2(dx, dz)
+
+
+def _wrap_angle(angle):
+    return (float(angle) + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def settle_blocking_cut_camera(scene, camera="", previous=None,
+                               heading="", previous_heading=""):
+    """Turn a generated shot's camera to a new side across a same-place cut.
+
+    Two consecutive shots in one place often both open on the same front
+    camera, so only the framing size changes and the cut reads as a jump cut.
+    When the opening camera sits within 60 degrees of the previous shot's
+    ending camera, the whole camera path turns a quarter circle around the
+    primary actor, choosing the side farther from the previous camera. The
+    actor staging, lens and named move stay as they are. A different place,
+    a missing actor, or a camera already on a new side is left untouched, so
+    the pass is idempotent and never moves a hand-edited scene (the caller
+    runs it only on generated, untouched scenes).
+    """
+    if not isinstance(scene, dict) or not isinstance(previous, dict):
+        return False
+    if not _same_location(heading, previous_heading):
+        return False
+    keys = [key for key in (scene.get("keyframes") or [])
+            if isinstance(key, dict)]
+    previous_keys = [key for key in (previous.get("keyframes") or [])
+                     if isinstance(key, dict)]
+    if not keys or not previous_keys:
+        return False
+    actor = _scene_primary_actor(scene)
+    previous_actor = _scene_primary_actor(previous)
+    if actor is None or previous_actor is None:
+        return False
+    previous_azimuth = _camera_azimuth(
+        previous_keys[-1], _subject_target(previous_actor, 1.0),
+    )
+    opening_azimuth = _camera_azimuth(
+        keys[0], _subject_target(actor, 0.0),
+    )
+    if previous_azimuth is None or opening_azimuth is None:
+        return False
+    if abs(_wrap_angle(opening_azimuth - previous_azimuth)) >= math.radians(60.0):
+        return False
+    choices = (math.radians(90.0), -math.radians(90.0))
+    turn = max(
+        choices,
+        key=lambda angle: abs(_wrap_angle(
+            opening_azimuth + angle - previous_azimuth,
+        )),
+    )
+    for key in keys:
+        try:
+            time = float(key.get("time") or 0.0)
+            pos = key.get("pos") or []
+            px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+            old_yaw = float(key.get("yaw") or 0.0)
+            old_pitch = float(key.get("pitch") or 0.0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        subject = _subject_target(actor, time)
+        dx = px - float(subject[0])
+        dz = pz - float(subject[2])
+        if math.hypot(dx, dz) < 1e-4:
+            continue
+        aim_yaw, aim_pitch = _look_angles([px, py, pz], subject)
+        yaw_offset = _wrap_angle(old_yaw - aim_yaw)
+        pitch_offset = old_pitch - aim_pitch
+        cosine, sine = math.cos(turn), math.sin(turn)
+        new_x = float(subject[0]) + dx * cosine + dz * sine
+        new_z = float(subject[2]) - dx * sine + dz * cosine
+        new_pos = [round(new_x, 3), round(py, 3), round(new_z, 3)]
+        new_yaw, new_pitch = _look_angles(new_pos, subject)
+        key["pos"] = new_pos
+        key["yaw"] = round(_wrap_angle(new_yaw + yaw_offset), 3)
+        key["pitch"] = round(max(-1.45, min(1.45, new_pitch + pitch_offset)), 3)
+    return True
 
 
 def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
@@ -3909,35 +5096,10 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     # A location the shot cites is a place, not a beat: its name feeds the
     # environment words (interior, night, golden hour) and never the staging
     # text, so it cannot be read as a person or a prop.
-    environment = " ".join(
-        [text] + location_names + [_plate_words(plate)],
-    ).lower()
     camera_text = str(camera or "").strip()
-    # A scene heading's INT./EXT. decides first: an "INT. WAREHOUSE" stands in
-    # a room even though the word list below never names one, and an
-    # "EXT. WAREHOUSE" stays outdoors. Without a heading, the words decide.
-    slug = re.search(r"\b(int|ext)\s*[./]", environment)
-    is_interior = bool(re.search(
-        r"\b(room|studio|interior|hallway|corridor|office|kitchen|laundromat|stairwell|indoor)\b",
-        environment,
-    ))
-    if slug:
-        is_interior = slug.group(1) == "int"
-    is_night = bool(re.search(r"\b(night|dark|neon|midnight|moonlight|dim|shadow)\b", environment))
-    is_golden = bool(re.search(r"\b(sunrise|sunset|golden[- ]hour|warm morning|warm evening)\b", environment))
-    env = {
-        "interior": is_interior,
-        "skyColor": "#0b1020" if is_night else "#2c1d27" if is_golden else "#161b26",
-        "groundColor": "#141a29" if is_night else "#262934" if is_interior else "#1f2937",
-        "keyLightColor": "#ffb36b" if is_golden else "#60a5fa" if is_night else "#ffffff",
-    }
-    if is_interior:
-        # The room comes from the place: the heading, the location names and
-        # the place's plate are all words about the set. Without a room word
-        # the shot gets the default room, never an open sky.
-        env["room"] = room_shell_for(
-            " ".join([environment, str(heading or "")]), night=is_night,
-        )
+    env = environment_from_prompt(
+        text, cast=resolved_cast, heading=heading, plate=plate,
+    )
 
     groups = _character_groups(staging_text, cast=cast)
     total_cast = sum(group["count"] for group in groups)
@@ -3966,7 +5128,15 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                         staging_text, {"label": group["label"]}):
                     carried = _layout_pos(remembered_actor.get("pos"))
                     if carried is not None:
-                        start = [carried[0], 0.0, carried[2]]
+                        # A body left on a branch keeps its height when this
+                        # shot only stops or looks down. A stated height or a
+                        # landing in this shot's own words wins.
+                        carried_y = 0.0
+                        if (carried[1] > 0.5
+                                and _height_above_floor(low) is None
+                                and not _DESCENT_TO_FLOOR_RE.search(low)):
+                            carried_y = carried[1]
+                        start = [carried[0], carried_y, carried[2]]
             scale = _character_scale(group["height"], group["quadruped"])
             # Each actor reads the sentence around its own mention, so a
             # supporting character plays its written beat while the lead plays
@@ -4046,7 +5216,7 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                    + [group for group in prop_groups if group["label"] not in _PROP_BACKGROUND])
     carried_count = {}
     for group in prop_groups:
-        for _ in range(group["count"]):
+        for occurrence_index in range(group["count"]):
             entry = {
                 "name": "%s_%d" % (group["label"], prop_index + 1),
                 "kind": group["kind"], "pos": [0.0, 0.0, 0.0],
@@ -4078,6 +5248,19 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                     entry, cast, placed, primary, destination=destination,
                     background_index=background_index, slot=prop_index,
                 )
+                if group.get("cluster"):
+                    # A carpet or patch is a ground spread below the lead, not
+                    # a row of blobs on one mark.
+                    columns = 4
+                    spacing = 1.6
+                    column = occurrence_index % columns
+                    row = occurrence_index // columns
+                    entry["pos"] = [
+                        round(float(primary["pos"][0])
+                              + (column - (columns - 1) / 2.0) * spacing, 2),
+                        0.0,
+                        round(float(primary["pos"][2]) - 0.8 - row * spacing, 2),
+                    ]
             if group["label"] in _PROP_BACKGROUND:
                 background_index += 1
             if group["label"] == "Vehicle" and not entry.get("_carried"):
@@ -4172,6 +5355,13 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     # text, and only inside the same place. See ``_apply_screen_continuity``.
     if same_place:
         _apply_screen_continuity(objects, staging_text, previous)
+        _prune_duplicate_objects(objects)
+        _carry_actor_elevation(
+            objects, staging_text, previous, heading, previous_heading,
+            cast=cast,
+        )
+        _carry_actor_support(objects, previous, staging_text)
+        _carry_actor_props(objects, previous, staging_text, cast)
     # A carried mark can land on a body or another prop. Push the set apart
     # before the camera frames it, so a room reads as a room and not a pile.
     # A stack the shot's own words name is kept.
@@ -4180,31 +5370,8 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
     # A shot that states a height above the floor is not on the ground. Raise
     # the lead and stage the branch the words name, so the previz and the
     # ControlNet keep the shot's altitude instead of flattening it.
-    height_match = re.search(
-        r"\b(\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten"
-        r"|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen"
-        r"|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
-        r"|hundred)\s*(feet|foot|ft|meters?|metres?|m)\s+"
-        r"(?:above|over)\s+(?:the\s+)?(?:\w+\s+)?(?:floor|ground)\b",
-        low,
-    )
-    if height_match and objects:
-        number_words = {
-            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-            "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-            "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
-            "fifteen": 15, "sixteen": 16, "seventeen": 17,
-            "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
-            "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
-            "eighty": 80, "ninety": 90, "hundred": 100,
-        }
-        raw_value = height_match.group(1).lower()
-        value = (
-            float(raw_value) if raw_value[0].isdigit()
-            else float(number_words.get(raw_value, 0))
-        )
-        unit = height_match.group(2).lower()
-        height = round(value * (0.3048 if unit in ("feet", "foot", "ft") else 1.0), 2)
+    height = _height_above_floor(low)
+    if height is not None and objects:
         lead_actor = objects[0]
         lead_actor["pos"][1] = round(float(lead_actor["pos"][1]) + height, 3)
         for key in lead_actor.get("path") or []:
@@ -4232,20 +5399,36 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
 
     primary = objects[0] if objects else staging_anchor
     target_y = float(primary["pos"][1]) + float(primary["scale"][1]) * 0.68
+    stage_x = float(primary["pos"][0])
+    stage_z = float(primary["pos"][2])
     if not groups:
         # A prop-only or empty set has no actor height to aim at; keep the
         # camera at a human eye line. Without a cap, a colossal tree's own
         # 68% mark lifted the lens thirty metres and the previz framed the
         # sky above a forest the shot wanted in frame.
         target_y = min(3.0, max(1.0, target_y))
+        visible = [obj for obj in objects if not obj.get("hidden")] or [primary]
+        xs, zs = [], []
+        for obj in visible:
+            try:
+                pos = obj.get("pos") or [0, 0, 0]
+                xs.append(float(pos[0]))
+                zs.append(float(pos[2]))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if xs:
+            stage_x = (min(xs) + max(xs)) / 2.0
+            stage_z = (min(zs) + max(zs)) / 2.0
 
     def _aim_point(norm_t):
-        # A prop-only set aims at the human eye line set above, not at 68%
-        # of a tree's own height: the tree mark is what put the lens thirty
-        # metres up and framed the sky.
+        # A prop-only set aims at the middle of the staged set at the human
+        # eye line set above, not at 68% of one tree's own height: the tree
+        # mark is what put the lens thirty metres up and framed the sky.
         point = _subject_target(primary, norm_t)
         if not groups:
+            point[0] = stage_x
             point[1] = target_y
+            point[2] = stage_z
         return point
 
     # The camera phrase, not the action line, names the framing. The full text
@@ -4360,6 +5543,8 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                        + float(primary_path[-1]["pos"][0])) / 2.0
         except (KeyError, TypeError, ValueError, IndexError):
             pass
+    if not groups:
+        focus_x = stage_x
     if not named_framing:
         distance, fov = _fit_camera_to_objects(
             objects, focus_x, float(primary["pos"][2]), distance, fov,
@@ -4374,7 +5559,8 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                 and float(obj["pos"][2]) + reach > primary["pos"][2] + distance - 0.9):
             obj["pos"][2] = round(primary["pos"][2] + distance - 0.9 - reach, 2)
 
-    camera_start = [focus_x + side, camera_y, primary["pos"][2] + distance]
+    focus_z = stage_z if not groups else float(primary["pos"][2])
+    camera_start = [focus_x + side, camera_y, focus_z + distance]
     # The opening key already aims at the subject: a side offset, an over-the-
     # shoulder angle or a subject off centre would otherwise look past them.
     start_yaw, start_pitch = _look_angles(
@@ -4543,7 +5729,13 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
         middle["pos"][1] += 0.05
         middle["yaw"] += 0.02
         keyframes.insert(1, middle)
-    return normalize_scene({"env": env, "objects": objects, "keyframes": keyframes})
+    _prune_duplicate_objects(objects)
+    _ensure_actor_supports(objects, staging_text)
+    _stage_missing_cast_props(objects, staging_text, resolved_cast)
+    _prune_duplicate_staged_props(objects, staging_text)
+    scene = normalize_scene({"env": env, "objects": objects, "keyframes": keyframes})
+    _hide_unmentioned_blockers(scene, staging_text)
+    return scene
 
 
 LLM_BLOCKING_SYSTEM_PROMPT = """You are a 3D blocking compiler for a film previz stage.
@@ -5214,10 +6406,14 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand",
         box([0.0, sy * 0.88, sz * 0.44], [sx * 0.40, sy * 0.24, sz * 0.20])
         box([0.0, sy * 0.70, -sz * 0.40], [sx * 0.10, sy * 0.10, sz * 0.16], dark)
     elif kind == "tree":
-        cylinder(origin, sx * 0.10, sx * 0.14, sy * 0.34, 8,
-                 np.array([0.42, 0.24, 0.10], dtype=np.float32))
-        cylinder([0.0, sy * 0.22, 0.0], 0.0, sx * 0.50, sy * 0.52, 10)
-        cylinder([0.0, sy * 0.48, 0.0], 0.0, sx * 0.34, sy * 0.50, 10, light)
+        # A tree keeps bark and leaf colours whatever colour the scene gave
+        # its object row: a grey or neon stand-in would draw grey poles and a
+        # yellow canopy instead of a tree in the Blocking and depth guides.
+        bark = np.array([0.42, 0.24, 0.10], dtype=np.float32)
+        canopy = np.array([0.22, 0.48, 0.24], dtype=np.float32)
+        cylinder(origin, sx * 0.10, sx * 0.14, sy * 0.34, 8, bark)
+        cylinder([0.0, sy * 0.22, 0.0], 0.0, sx * 0.50, sy * 0.52, 10, canopy)
+        cylinder([0.0, sy * 0.48, 0.0], 0.0, sx * 0.34, sy * 0.50, 10, _shade(canopy, 1.16))
     elif label == "Vehicle":
         # A body, a taller cabin and four wheels: a 1.5 m car reads as a car,
         # not a long low slab.
@@ -5556,15 +6752,29 @@ def _backdrop_env(value):
     """One optional 360 backdrop: the equirectangular file and its turn.
 
     The image is a still, so the scene stores only its path and the turn the
-    director gave it. Both renderers read the file themselves; an unreadable
-    file leaves the sky colour in place and never stops a render.
+    director gave it. A location environment pack adds the matching depth
+    panorama and its projection; an older manual capture keeps exactly the
+    two fields it always had. Both renderers read the files themselves; an
+    unreadable file leaves the sky colour in place and never stops a render.
     """
     source = value if isinstance(value, dict) else {}
     image = str(source.get("image") or "").strip()[:1024]
     if not image:
         return None
     yaw = _clamp(source.get("yaw", 0.0), -math.pi * 2.0, math.pi * 2.0)
-    return {"image": image, "yaw": round(yaw, 3)}
+    backdrop = {"image": image, "yaw": round(yaw, 3)}
+    depth = str(source.get("depth") or "").strip()[:1024]
+    if depth:
+        backdrop["depth"] = depth
+    clear = str(source.get("clear_image") or "").strip()[:1024]
+    if clear:
+        backdrop["clear_image"] = clear
+    if str(source.get("projection") or "").strip().lower() == "equirect":
+        backdrop["projection"] = "equirect"
+    level = _clamp(source.get("level", 0.0), -math.pi * 0.5, math.pi * 0.5)
+    if "level" in source and abs(level) > 1e-9:
+        backdrop["level"] = round(level, 3)
+    return backdrop
 
 
 def camera_travel(scene):
@@ -5639,6 +6849,7 @@ def backdrop_warnings(scene):
 
 
 _BACKDROP_CACHE = {}
+_BACKDROP_DEPTH_CACHE = {}
 
 
 def _backdrop_image(path):
@@ -5674,6 +6885,58 @@ def _backdrop_image(path):
     return array
 
 
+def _equirect_sample(image, yaw, pitch, fov, width, height, turn=0.0, level=0.0):
+    """Sample one equirectangular picture through a perspective camera.
+
+    The mapping is the one the Blocking tab draws on its sphere: the camera's
+    pitch and yaw give a world ray, the backdrop's own turn and level undo the
+    sphere rotation, and the ray becomes longitude/latitude. A 2:1 panorama
+    therefore yields the same view in the editor, the depth pass and the H3
+    reference crop.
+    """
+    image = np.asarray(image, dtype=np.float32)
+    if image.ndim == 2:
+        image = image[..., None]
+    image_h, image_w = image.shape[:2]
+    if not image_w or not image_h:
+        return None
+    focal = (height * 0.5) / math.tan(
+        math.radians(max(10.0, min(120.0, float(fov)))) * 0.5)
+    xs = (np.arange(width, dtype=np.float64) + 0.5 - width * 0.5) / focal
+    ys = (height * 0.5 - (np.arange(height, dtype=np.float64) + 0.5)) / focal
+    gx, gy = np.meshgrid(xs, ys)
+    cp, sp = math.cos(float(pitch)), math.sin(float(pitch))
+    y1 = gy * cp + sp
+    z1 = gy * sp - cp
+    wx = gx * math.cos(float(yaw)) + z1 * math.sin(float(yaw))
+    wz = -gx * math.sin(float(yaw)) + z1 * math.cos(float(yaw))
+    wy = y1
+    dx = wx * math.cos(float(turn)) - wz * math.sin(float(turn))
+    dz = wx * math.sin(float(turn)) + wz * math.cos(float(turn))
+    dy = wy
+    if abs(float(level)) > 1e-9:
+        cl, sl = math.cos(float(level)), math.sin(float(level))
+        dy, dz = dy * cl + dz * sl, -dy * sl + dz * cl
+    length = np.sqrt(gx * gx + gy * gy + 1.0)
+    # Standard equirectangular layout: the image centre faces the camera's
+    # forward (-Z) at yaw 0 and the right half is the camera's right (+X).
+    # The old mapping put the centre at u=0.75 and reversed U, so a reverse
+    # 180-degree cut landed on a mirrored side instead of the back seam.
+    u = (0.5 + np.arctan2(dx, -dz) / (2.0 * math.pi)) % 1.0
+    v = np.arccos(np.clip(dy / length, -1.0, 1.0)) / math.pi
+    columns = np.clip((u * image_w).astype(np.int32), 0, image_w - 1)
+    rows = np.clip((v * image_h).astype(np.int32), 0, image_h - 1)
+    return image[rows, columns].astype(np.float32)
+
+
+def equirect_perspective_view(image, yaw=0.0, pitch=0.0, fov=70.0,
+                              width=1024, height=576, turn=0.0, level=0.0):
+    """One perspective view cut from an equirectangular picture."""
+    return _equirect_sample(
+        image, yaw, pitch, fov, int(width), int(height), turn, level,
+    )
+
+
 def _backdrop_rgb(scene, pose, width, height):
     """The 360 capture as a frame's background, or None when it is not drawn.
 
@@ -5686,40 +6949,79 @@ def _backdrop_rgb(scene, pose, width, height):
     env = scene.get("env") if isinstance(scene.get("env"), dict) else {}
     backdrop = env.get("backdrop") if isinstance(env.get("backdrop"), dict) else {}
     path = str(backdrop.get("image") or "").strip()
-    if not path or not camera_travel(scene)["locked_off"]:
+    # A legacy capture is one flat view and only makes sense on a locked-off
+    # camera. An equirectangular environment pack is a whole sphere, so it
+    # follows a moving lens and stays behind the cast.
+    pack = (str(backdrop.get("projection") or "").lower() == "equirect"
+            or bool(str(backdrop.get("depth") or "").strip()))
+    if not path or (not pack and not camera_travel(scene)["locked_off"]):
         return None
+    # The 360 panorama is the blocking backdrop. If its file cannot be read,
+    # fall back to the location's clear main still so the set keeps a picture.
+    clear = str(backdrop.get("clear_image") or "").strip()
     image = _backdrop_image(path)
+    if image is None and clear:
+        image = _backdrop_image(clear)
     if image is None:
         return None
-    image_h, image_w = image.shape[:2]
-    if not image_w or not image_h:
+    return _equirect_sample(
+        image, float(pose.get("yaw") or 0.0), float(pose.get("pitch") or 0.0),
+        float(pose.get("fov") or 45.0), width, height,
+        float(backdrop.get("yaw") or 0.0), float(backdrop.get("level") or 0.0),
+    )
+
+
+def _backdrop_depth_image(path):
+    """One equirectangular depth map as a float grayscale array, or None."""
+    text = str(path or "").strip()
+    if not text:
         return None
-    yaw = float(pose.get("yaw") or 0.0)
-    pitch = float(pose.get("pitch") or 0.0)
-    fov = float(pose.get("fov") or 45.0)
-    focal = (height * 0.5) / math.tan(
-        math.radians(max(10.0, min(120.0, fov))) * 0.5)
-    xs = (np.arange(width, dtype=np.float64) + 0.5 - width * 0.5) / focal
-    ys = (height * 0.5 - (np.arange(height, dtype=np.float64) + 0.5)) / focal
-    gx, gy = np.meshgrid(xs, ys)
-    # Undo the camera's pitch, then its yaw, so every pixel gives a world ray.
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    y1 = gy * cp + sp
-    z1 = gy * sp - cp
-    wx = gx * math.cos(yaw) + z1 * math.sin(yaw)
-    wz = -gx * math.sin(yaw) + z1 * math.cos(yaw)
-    wy = y1
-    # The sphere is turned by the backdrop's own yaw, so undo that turn.
-    turn = float(backdrop.get("yaw") or 0.0)
-    dx = wx * math.cos(turn) - wz * math.sin(turn)
-    dz = wx * math.sin(turn) + wz * math.cos(turn)
-    dy = wy
-    length = np.sqrt(gx * gx + gy * gy + 1.0)
-    u = (np.arctan2(dz, -dx) / (2.0 * math.pi)) % 1.0
-    v = np.arccos(np.clip(dy / length, -1.0, 1.0)) / math.pi
-    columns = np.clip((u * image_w).astype(np.int32), 0, image_w - 1)
-    rows = np.clip((v * image_h).astype(np.int32), 0, image_h - 1)
-    return image[rows, columns].astype(np.float32)
+    try:
+        info = os.stat(text)
+    except OSError:
+        return None
+    key = (text, info.st_mtime_ns, info.st_size)
+    if key in _BACKDROP_DEPTH_CACHE:
+        return _BACKDROP_DEPTH_CACHE[key]
+    try:
+        from PIL import Image
+        with Image.open(text) as handle:
+            picture = handle.convert("L")
+            picture.thumbnail(BACKDROP_IMAGE_MAX)
+            array = np.asarray(picture, dtype=np.float32) / 255.0
+    except Exception as error:
+        print("[Previz] 360 depth map could not be read (%s): %s" % (text, error))
+        return None
+    if len(_BACKDROP_DEPTH_CACHE) >= 4:
+        _BACKDROP_DEPTH_CACHE.pop(next(iter(_BACKDROP_DEPTH_CACHE)))
+    _BACKDROP_DEPTH_CACHE[key] = array
+    return array
+
+
+def _backdrop_depth(scene, pose, width, height):
+    """The environment pack's depth panorama for this lens, or None.
+
+    The map is sampled with the same equirectangular mapping as the colour
+    picture and only fills pixels no set geometry covers, so it sits behind
+    the cast in the ControlNet guide instead of flattening the set.
+    """
+    env = scene.get("env") if isinstance(scene.get("env"), dict) else {}
+    backdrop = env.get("backdrop") if isinstance(env.get("backdrop"), dict) else {}
+    path = str(backdrop.get("depth") or "").strip()
+    if not path:
+        return None
+    if (str(backdrop.get("projection") or "").lower() != "equirect"
+            and not camera_travel(scene)["locked_off"]):
+        return None
+    image = _backdrop_depth_image(path)
+    if image is None:
+        return None
+    sample = _equirect_sample(
+        image, float(pose.get("yaw") or 0.0), float(pose.get("pitch") or 0.0),
+        float(pose.get("fov") or 45.0), width, height,
+        float(backdrop.get("yaw") or 0.0), float(backdrop.get("level") or 0.0),
+    )
+    return None if sample is None else sample[..., 0]
 
 
 def _room_shell_tris(room):
@@ -5849,7 +7151,8 @@ def _clip_near_plane(tri_cam, near_z=0.15):
 def _render_frame(scene, norm_t, width, height, depth_near=0.5, depth_far=20.0,
                   pose_translation_scale=1.0, track_targets="all_foreground",
                   track_points_per_actor="head_torso",
-                  include_background_lock_tracks=True, include_backdrop=True):
+                  include_background_lock_tracks=True, include_backdrop=True,
+                  include_backdrop_depth=False):
     """One frame: lit RGB, normalised depth, raw z-buffer and segment ids."""
     pose = camera_at(scene, norm_t)
     # Background lock tracks keep the camera's authored move. Without them the
@@ -5952,6 +7255,13 @@ def _render_frame(scene, norm_t, width, height, depth_near=0.5, depth_far=20.0,
     span = max(0.1, float(depth_far) - float(depth_near))
     depth = 1.0 - np.clip((z_buf - float(depth_near)) / span, 0.0, 1.0)
     depth[sky_mask] = 0.0
+    if include_backdrop_depth:
+        # The environment pack's depth fills only the pixels the set leaves
+        # empty. It is a far background, never a surface in front of an actor.
+        background_depth = _backdrop_depth(scene, pose, width, height)
+        if background_depth is not None:
+            depth = depth.copy()
+            depth[sky_mask] = np.clip(background_depth[sky_mask], 0.0, 1.0)
     return rgb.astype(np.float32), depth.astype(np.float32), z_buf, seg_buf
 
 
@@ -5974,7 +7284,8 @@ def film_size(aspect_ratio, width=PREVIZ_WIDTH):
 
 
 def render_depth_frames(scene, width, height, frame_count,
-                        depth_near=0.5, depth_far=20.0):
+                        depth_near=0.5, depth_far=20.0,
+                        include_backdrop_depth=True):
     """The depth pass for one shot, as [N, H, W, 3] float32 in 0..1."""
     scene = normalize_scene(scene)
     count = max(2, int(frame_count))
@@ -5984,6 +7295,7 @@ def render_depth_frames(scene, width, height, frame_count,
             scene, index / float(count - 1), int(width), int(height),
             depth_near=depth_near, depth_far=depth_far,
             include_backdrop=False,
+            include_backdrop_depth=include_backdrop_depth,
         )
         frames[index] = np.stack([depth, depth, depth], axis=-1)
     return frames
@@ -6089,42 +7401,67 @@ def _auto_depth_range(scene, depth_near=0.0, depth_far=0.0,
     far = max(0.0, float(depth_far or 0.0))
     if near > 0.0 and far > 0.0:
         return near, max(far, near + 0.1)
-    depths = []
+    # Measure what the camera actually sees, not the whole set. Every triangle
+    # behind the camera or outside the frame used to stretch the range: a
+    # high-angle shot of one branch got far = 33 and a depth pass that moved
+    # only 0.12 of the ramp. Tiny sample frames hold the real on-screen depths.
+    samples = []
     for norm_t in (0.0, 0.5, 1.0):
-        pose = camera_at(scene, norm_t)
-        cam_pos = np.array(pose["pos"], dtype=np.float64)
-        yaw = float(pose["yaw"])
-        pitch = float(pose["pitch"])
-        # The pass scales a camera translation when the background lock tracks
-        # are off; the range has to measure the camera the pass actually uses.
-        if not include_background_lock_tracks:
-            scale = max(0.0, min(4.0, float(pose_translation_scale or 1.0)))
-            if scale != 1.0:
-                keys = scene.get("keyframes") or []
-                anchor = np.array(
-                    keys[0].get("pos") if keys else [0.0, 1.6, 6.0],
-                    dtype=np.float64,
-                )
-                cam_pos = anchor + (cam_pos - anchor) * scale
         try:
-            triangles = _build_scene_triangles(
-                scene, norm_t,
+            _rgb, _depth, raw_z, _segments = _render_frame(
+                scene, norm_t, 160, 68,
                 pose_translation_scale=pose_translation_scale,
                 track_targets=track_targets,
                 track_points_per_actor=track_points_per_actor,
+                include_background_lock_tracks=include_background_lock_tracks,
+                include_backdrop=False,
             )
         except Exception:
             continue
-        for triangle in triangles:
-            points = _world_to_cam(
-                np.array([triangle[0], triangle[1], triangle[2]],
-                         dtype=np.float64),
-                cam_pos, yaw, pitch,
-            )
-            for point in points:
-                # A point behind the camera has no depth on screen.
-                if float(point[2]) < 0.0:
-                    depths.append(-float(point[2]))
+        on_screen = raw_z[np.isfinite(raw_z)]
+        if on_screen.size:
+            samples.append(on_screen)
+    depths = []
+    if samples:
+        depths = [float(np.min(np.concatenate(samples))),
+                  float(np.max(np.concatenate(samples)))]
+    else:
+        for norm_t in (0.0, 0.5, 1.0):
+            pose = camera_at(scene, norm_t)
+            cam_pos = np.array(pose["pos"], dtype=np.float64)
+            yaw = float(pose["yaw"])
+            pitch = float(pose["pitch"])
+            # The pass scales a camera translation when the background lock
+            # tracks are off; the range has to measure the camera the pass
+            # actually uses.
+            if not include_background_lock_tracks:
+                scale = max(0.0, min(4.0, float(pose_translation_scale or 1.0)))
+                if scale != 1.0:
+                    keys = scene.get("keyframes") or []
+                    anchor = np.array(
+                        keys[0].get("pos") if keys else [0.0, 1.6, 6.0],
+                        dtype=np.float64,
+                    )
+                    cam_pos = anchor + (cam_pos - anchor) * scale
+            try:
+                triangles = _build_scene_triangles(
+                    scene, norm_t,
+                    pose_translation_scale=pose_translation_scale,
+                    track_targets=track_targets,
+                    track_points_per_actor=track_points_per_actor,
+                )
+            except Exception:
+                continue
+            for triangle in triangles:
+                points = _world_to_cam(
+                    np.array([triangle[0], triangle[1], triangle[2]],
+                             dtype=np.float64),
+                    cam_pos, yaw, pitch,
+                )
+                for point in points:
+                    # A point behind the camera has no depth on screen.
+                    if float(point[2]) < 0.0:
+                        depths.append(-float(point[2]))
     if not depths:
         return (near or _AUTO_DEPTH_FALLBACK[0],
                 far or _AUTO_DEPTH_FALLBACK[1])
@@ -6198,8 +7535,10 @@ def depth_tensor(scene, width, height, frame_count, out_width=None, out_height=N
             track_points_per_actor=track_points_per_actor,
             include_background_lock_tracks=include_background_lock_tracks,
             # The control guide reads the set's depth and edges. A 360 capture
-            # is a background picture, so it must not add sky edges here.
+            # is a background picture, so it must not add sky edges here; its
+            # matching depth panorama fills only the empty background pixels.
             include_backdrop=False,
+            include_backdrop_depth=True,
         )
         guide = depth
         if apply_edges:

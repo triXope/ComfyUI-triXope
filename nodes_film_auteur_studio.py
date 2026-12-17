@@ -46,6 +46,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -87,6 +88,7 @@ from .film_auteur_studio_plan import (
     merge_project,
     normalize_color_fx,
     normalize_shot_effects,
+    long_shot_warnings,
     plan_shots,
     project_summary,
     shot_opacity,
@@ -158,6 +160,11 @@ LOCATION_REFERENCE_SECONDS = 10
 LOCATION_REFERENCE_SELECT_EVERY_NTH = 3
 LOCATION_REFERENCE_SKIP_FIRST_IMAGES = 0
 LOCATION_PIPELINE = "transient-still-filtered-video"
+#: The environment pack is a 2:1 equirectangular colour panorama and a
+#: matching depth panorama. Both use the H3 image pass at a fixed size, so the
+#: pair stays aligned and the depth guide can sample it without a second model.
+LOCATION_PANO_SIZE = (2048, 1024)
+LOCATION_PANO_ASPECT = "2:1"
 REFERENCE_IMAGE_ASPECT = "21:9 (Ultrawide)"
 VOICE_REFERENCE_ASPECT = "1:1 (Square)"
 REFERENCE_IMAGE_MEGAPIXELS = 1.4
@@ -746,7 +753,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 ),
                 # ---- render -----------------------------------------------------
                 io.Combo.Input("aspect_ratio", options=ASPECT_RATIOS, default="21:9 (Ultrawide)"),
-                io.Float.Input("megapixels", default=0.55, min=0.05, max=8.0, step=0.05,
+                io.Float.Input("megapixels", default=0.54, min=0.05, max=8.0, step=0.05,
                                tooltip="Base render size before the latent upscale."),
                 io.Int.Input("length_seconds", default=5, min=1, max=3600, step=1,
                              tooltip="Default shot length when shot_lengths is empty and length_in_seconds is not connected."),
@@ -764,6 +771,15 @@ class FilmAuteurStudio(io.ComfyNode):
                                )),
                 io.Combo.Input("ref_image_size", options=REF_IMAGE_SIZES, default="mixed"),
                 io.Combo.Input("ref_alpha", options=REF_ALPHAS, default="off"),
+                io.Boolean.Input(
+                    "room_views", default=True, display_name="Room Views",
+                    tooltip=(
+                        "Build a second empty still of each location from the "
+                        "opposite side, and attach both room stills to every "
+                        "shot in that place. The room is then one subject with "
+                        "two known sides instead of one camera angle."
+                    ),
+                ),
                 io.Float.Input(
                     "h3_image_reference_weight", default=0.0, min=0.0, max=1.0,
                     step=0.05,
@@ -806,6 +822,28 @@ class FilmAuteurStudio(io.ComfyNode):
                 ),
                 io.Boolean.Input("voice_continuity", default=True,
                                  tooltip="Carry the previous shot's audio when cross-shot context is on."),
+                io.Boolean.Input(
+                    "latent_continuation", default=True,
+                    display_name="Latent Continuation",
+                    tooltip=(
+                        "Continue a shot that stays in the same place and moment "
+                        "from the previous clip's real H3 latent, not from a "
+                        "picture reference. The tail is pinned before frame 0, "
+                        "so the delivered clip still starts on its own action "
+                        "and its length does not change. A new place, a scene "
+                        "break or a time jump starts an independent shot."
+                    ),
+                ),
+                io.Combo.Input(
+                    "latent_continuation_frames", options=["22", "5", "39", "56"],
+                    default="22", display_name="Continuation Frames",
+                    tooltip=(
+                        "How much of the previous clip continues into this one. "
+                        "22 joins almost seamlessly and is the default. 5 is the "
+                        "shortest supported hold. 39 and 56 carry more motion and "
+                        "cost more packed rows."
+                    ),
+                ),
                 io.Boolean.Input(
                     "context_windows", default=True,
                     display_name="Context Windows",
@@ -1969,7 +2007,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 sampler_name=str(kwargs.get("sampler_name") or "euler"),
                 scheduler=str(kwargs.get("scheduler") or "simple"),
                 aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
-                megapixels=float(kwargs.get("megapixels", 0.55) or 0.55),
+                megapixels=float(kwargs.get("megapixels", 0.54) or 0.54),
                 settings=kwargs,
             ):
                 # Publish the assets the stopped run finished even if the
@@ -2028,7 +2066,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     sampler_name=str(kwargs.get("sampler_name") or "euler"),
                     scheduler=str(kwargs.get("scheduler") or "simple"),
                     aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
-                    megapixels=float(kwargs.get("megapixels", 0.55) or 0.55),
+                    megapixels=float(kwargs.get("megapixels", 0.54) or 0.54),
                     settings=kwargs,
                 )
             finally:
@@ -2135,7 +2173,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     sampler_name=str(kwargs.get("sampler_name") or "euler"),
                     scheduler=str(kwargs.get("scheduler") or "simple"),
                     aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
-                    megapixels=float(kwargs.get("megapixels", 0.55) or 0.55),
+                    megapixels=float(kwargs.get("megapixels", 0.54) or 0.54),
                     settings=kwargs,
                 )
             finally:
@@ -2316,6 +2354,7 @@ class FilmAuteurStudio(io.ComfyNode):
         # this queue build it.
         blocking_targets = _queue_blocking_targets(
             action, kwargs, project.get("shots") or [], stored_labels,
+            assets=assets,
         )
         if blocking_targets:
             # The props the writer kept carry their picked stand-in into the
@@ -2325,6 +2364,11 @@ class FilmAuteurStudio(io.ComfyNode):
                 dict(project.get("prop_stand_ins"))
                 if isinstance(project.get("prop_stand_ins"), dict) else {}
             )
+            def queue_blocking_shot(shot, blocking, position=0, total=0):
+                _publish_blocking_shot(
+                    node_id, shot, blocking, position, total,
+                )
+
             _ensure_shot_blocking(
                 blocking_targets, values, stored_labels,
                 _blocking_llm_settings(kwargs),
@@ -2332,6 +2376,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 # Cancel ends this build between shots instead of finishing
                 # every missing setup before the queue stops.
                 cancelled=_interrupted,
+                on_shot=queue_blocking_shot if node_id else None,
             )
         segments = ""
         if node_id and all(value is not None for value in (model, clip, video_vae, audio_vae)):
@@ -2835,6 +2880,57 @@ def _publish_blocking_job(state, node_id=""):
         print("[FilmAuteurStudio] could not publish the blocking job: %s" % error)
 
 
+def _blocking_shot_text(shot):
+    """The shot-text key the Blocking tab uses to reject stale progress."""
+    source = shot if isinstance(shot, dict) else {}
+    return "\u0000".join(
+        str(source.get(key) or "")
+        for key in ("heading", "description", "action", "start_state",
+                    "end_state", "camera")
+    )
+
+
+def _publish_blocking_shot(node_id, shot, blocking, position=0, total=0,
+                           job_id=""):
+    """Send one finished blocking setup to the tab before the job ends.
+
+    Generate Camera Setups builds shots in order. Publishing each setup as
+    soon as it exists lets the bin grid fill in one shot at a time instead of
+    waiting for the whole film. The job id keeps a late event from an older
+    rebuild off a newer one, and the shot text keeps an event off a replaced
+    film that reuses the same shot ids.
+    """
+    if not str(node_id or "").strip():
+        return
+    try:
+        from server import PromptServer
+    except Exception:
+        return
+    instance = getattr(PromptServer, "instance", None)
+    if instance is None:
+        return
+    shot = shot if isinstance(shot, dict) else {}
+    blocking = blocking if isinstance(blocking, dict) else {}
+    shot_id = str(shot.get("id") or "").strip()
+    if not shot_id or not blocking:
+        return
+    try:
+        instance.send_sync(
+            "film_auteur_studio.blocking_shot",
+            {
+                "node_id": str(node_id),
+                "job_id": str(job_id or ""),
+                "shot_id": shot_id,
+                "blocking": blocking,
+                "text": _blocking_shot_text(shot),
+                "index": int(position or 0),
+                "total": int(total or 0),
+            },
+        )
+    except Exception as error:
+        print("[FilmAuteurStudio] could not publish the blocking shot: %s" % error)
+
+
 def _publish_asset_progress(node_id, asset):
     """Name the one asset a generation run is building right now.
 
@@ -3025,14 +3121,16 @@ def _debug_bundle_start(project_path, node_id=""):
     directory = os.path.join(root, DEBUG_BUNDLE_DIR)
     try:
         os.makedirs(directory, exist_ok=True)
+        # A new run starts from an empty folder, so no file from the last run
+        # remains for the review or the user to mistake for this run.
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path)
+                else:
+                    os.remove(entry.path)
         with open(os.path.join(directory, "run.log"), "w", encoding="utf-8") as handle:
             handle.write("triXope debug bundle\n")
-        # A new run starts with an empty shot list, so the review never
-        # inherits the last run's report or checks a shot this run skipped.
-        try:
-            os.remove(os.path.join(directory, "review.txt"))
-        except OSError:
-            pass
         with open(os.path.join(directory, "rendered.json"), "w", encoding="utf-8") as handle:
             json.dump({"shots": []}, handle, indent=2)
     except OSError as error:
@@ -4976,6 +5074,74 @@ def _shot_audio_attempt_key(digest):
     return "audio-v%d|%s" % (SHOT_AUDIO_ATTEMPT_VERSION, digest)
 
 
+#: Short linear fade on each side of a hard shot cut in the export. It removes
+#: the splice step that clicks without touching crossfades or gaps.
+AUDIO_JOIN_FADE_SECONDS = 0.010
+#: Level matching stays within +/-20 dB so near-silence is not boosted to hiss.
+AUDIO_LEVEL_MATCH_MIN_GAIN = 0.1
+AUDIO_LEVEL_MATCH_MAX_GAIN = 10.0
+AUDIO_LEVEL_HEADROOM = 0.99
+
+
+def _level_match_audio_chunks(chunks):
+    """Bring audible shot clips to one common loudness before user volume."""
+    import math
+
+    import numpy as np
+
+    levels = []
+    for chunk in chunks:
+        if chunk is None or chunk.size == 0:
+            continue
+        rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float32))))
+        if rms > AUDIO_SILENT_PEAK:
+            levels.append(math.log(rms))
+    if len(levels) < 2:
+        return list(chunks)
+    ordered = sorted(levels)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        target = math.exp(ordered[middle])
+    else:
+        target = math.exp(0.5 * (ordered[middle - 1] + ordered[middle]))
+    matched = []
+    for chunk in chunks:
+        if chunk is None or chunk.size == 0:
+            matched.append(chunk)
+            continue
+        rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float32))))
+        if rms <= AUDIO_SILENT_PEAK:
+            matched.append(chunk)
+            continue
+        gain = target / rms
+        gain = max(AUDIO_LEVEL_MATCH_MIN_GAIN,
+                   min(AUDIO_LEVEL_MATCH_MAX_GAIN, gain))
+        peak = float(np.max(np.abs(chunk)))
+        if peak > 0.0:
+            gain = min(gain, AUDIO_LEVEL_HEADROOM / peak)
+        if abs(gain - 1.0) > 1e-6:
+            chunk = (chunk * gain).astype(np.float32, copy=False)
+        matched.append(chunk)
+    return matched
+
+
+def _fade_hard_join(output, chunk, sample_rate):
+    """Fade the outgoing tail and incoming head of a hard splice to zero."""
+    import numpy as np
+
+    fade_samples = int(round(AUDIO_JOIN_FADE_SECONDS * max(0, int(sample_rate))))
+    if fade_samples < 2:
+        return output, chunk
+    tail = min(fade_samples, output.shape[1])
+    head = min(fade_samples, chunk.shape[1])
+    if tail > 0 and head > 0:
+        output = output.copy()
+        output[:, -tail:] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)
+        chunk = chunk.copy()
+        chunk[:, :head] *= np.linspace(0.0, 1.0, head, dtype=np.float32)
+    return output, chunk
+
+
 def _shot_audio_arrays(shots):
     """Load the saved audio of rendered shots in timeline order.
 
@@ -5041,10 +5207,15 @@ def _shot_audio_arrays(shots):
             )
             waveform = window["waveform"]
             sample_rate = int(window.get("sample_rate") or sample_rate)
-        gain = shot_volume(shot)
-        if abs(gain - 1.0) > 1e-6:
-            waveform = (waveform * gain).astype(np.float32, copy=False)
         chunks.append(waveform)
+    if chunks and sample_rate:
+        chunks = _level_match_audio_chunks(chunks)
+        for index, (shot, chunk) in enumerate(zip(shots, chunks)):
+            if chunk is None or not isinstance(shot, dict):
+                continue
+            gain = shot_volume(shot)
+            if abs(gain - 1.0) > 1e-6:
+                chunks[index] = (chunk * gain).astype(np.float32, copy=False)
     return chunks, sample_rate
 
 
@@ -5145,6 +5316,7 @@ def _concat_shot_audio(shots, overlap_frames=0, fps=24, overlaps=None):
             mixed = output[:, -count:] * (1.0 - fade) + chunk[:, :count] * fade
             output = np.concatenate((output[:, :-count], mixed, chunk[:, count:]), axis=1)
         else:
+            output, chunk = _fade_hard_join(output, chunk, sample_rate)
             output = np.concatenate((output, chunk), axis=1)
     return output, sample_rate
 
@@ -5966,7 +6138,10 @@ def _load_shot_latent_window(shot, fps=None):
     identity when it runs at a configured denoise.
     """
     span = _shot_latent_span(shot)
-    path = _asset_path({"file": (shot or {}).get("latent_file")})
+    file = str((shot or {}).get("latent_file") or "")
+    if not file:
+        return None
+    path = _asset_path({"file": file})
     if not path or not os.path.isfile(path):
         return None
     try:
@@ -9854,6 +10029,7 @@ def _plan_shots(prompt, shot_lengths=None, length_seconds=5.0,
         story_beats=story_beats, total_seconds=total_seconds,
         warnings=messages,
     )
+    messages.extend(long_shot_warnings(shots))
     for message in messages:
         print("[FilmAuteurStudio] plan: %s" % message)
     # FilmAuteurH3 feeds the writer's camera line as written. The camera
@@ -10288,7 +10464,8 @@ def _h3_transition_mode(mode):
 _RENDER_SETTING_KEYS = (
     "steps", "sampler_name", "scheduler", "denoise", "context_windows",
     "window_frames", "overlap_frames", "cross_shot_context",
-    "cross_shot_context_frames", "voice_continuity", "transition_mode",
+    "cross_shot_context_frames", "voice_continuity",
+    "transition_mode",
     "transition_prompt", "enforce_cuts", "ref_image_size", "ref_alpha",
     "aspect_ratio", "megapixels", "fps", "scale_to_megapixels",
     "upscale_mode", "latent_upscale_model", "latent_segment_upscale",
@@ -10328,7 +10505,7 @@ def _render_signature(settings, fps, aspect_ratio, megapixels, seed, duration):
 def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_hash,
                         key_hash, audio_signature, settings, fps, aspect_ratio,
                         megapixels, seed, project_path, duration_override=None,
-                        blocking_hash=""):
+                        blocking_hash="", chain_hash=""):
     """What the base H3 pass was made from.
 
     The base pass's own length is used, not the edited timeline length, so
@@ -10349,18 +10526,25 @@ def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_has
             )
         except (TypeError, ValueError):
             base_duration = 0.0
-    return _hash_text("%s|%s|%s|%s|%s|%s|%s|%s|%s" % (
+    # The chain is an extra field, not a replacement: a shot that does not
+    # chain keeps the exact digest it had before the feature existed, so
+    # adding the control does not re-render a whole current film.
+    digest = "%s|%s|%s|%s|%s|%s|%s|%s|%s" % (
         shot_prompt, shot_beats, ref_hash, location_hash, key_hash, audio_signature,
         _render_signature(settings, fps, aspect_ratio, megapixels, seed, base_duration),
         _hash_text(project_path), blocking_hash or "",
-    ))
+    )
+    if chain_hash:
+        digest += "|" + str(chain_hash)
+    return _hash_text(digest)
 
 
 def _is_missing_cross_shot_channel(error):
     """True when the installed H3 does not accept an external context channel."""
     message = str(error)
     return ("external_cross_shot_video_reference" in message
-            or "external_cross_shot_video_audio" in message)
+            or "external_cross_shot_video_audio" in message
+            or "external_cross_shot_stills" in message)
 
 
 _OUTDATED_NODES_FILM_WARNED = False
@@ -10390,9 +10574,11 @@ def _sampling_window_args(window_frames, overlap_frames, context_windows):
     """The base pass's window pickers -> H3 window arguments.
 
     The pickers are dropdowns; an older workflow can still hold a stored
-    integer. Auto sizes the window from the shot and the overlap, so the engine
-    ignores the window number in that mode. With context off the whole shot is
-    one pass, so the picked lengths are not checked against each other.
+    integer.     Auto sizes the window from the shot and the overlap, so the engine
+    ignores the window number in that mode. With context off the picked lengths
+    are not checked here: a shot that fits one pass stays one pass, while a
+    long shot the engine windows checks them before sampling.
+
     """
     sliding_windows = bool(context_windows)
     overlap = _picked_frame_count(overlap_frames, SAMPLING_AUTO_OVERLAP_FRAMES)
@@ -10416,7 +10602,10 @@ def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_video
                    ref_image_size, ref_alpha, transition_mode, transition_prompt,
                    enforce_cuts, cross_shot_context_frames, voice_continuity,
                    audio_drive=False, drive_audio=None, story_beats="",
-                   cross_shot_video_reference=None, cross_shot_video_audio=None):
+                   cross_shot_video_reference=None, cross_shot_video_audio=None,
+                   cross_shot_stills=None,
+                   chain_video_latent=None, chain_audio_latent=None,
+                   chain_tail_fallback=None):
     """One H3 video pass for one planned shot."""
     from .nodes_film import H3FilmEngine
     transition_mode = _h3_transition_mode(transition_mode)
@@ -10467,16 +10656,64 @@ def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_video
     if cross_shot_video_reference is not None or cross_shot_video_audio is not None:
         arguments["external_cross_shot_video_reference"] = cross_shot_video_reference
         arguments["external_cross_shot_video_audio"] = cross_shot_video_audio
+    if cross_shot_stills is not None:
+        arguments["external_cross_shot_stills"] = cross_shot_stills
+    if chain_video_latent is not None or chain_audio_latent is not None:
+        arguments["chain_video_latent"] = chain_video_latent
+        arguments["chain_audio_latent"] = chain_audio_latent
     try:
-        result = H3FilmEngine.execute(**arguments)
-    except TypeError as error:
-        if not _is_missing_cross_shot_channel(error):
+        try:
+            result = H3FilmEngine.execute(**arguments)
+        except TypeError as error:
+            if not _is_missing_cross_shot_channel(error):
+                raise
+            # An older nodes_film.py beside a newer studio file: render the shots
+            # without the external video tail rather than failing every one of them.
+            _warn_outdated_nodes_film()
+            arguments.pop("external_cross_shot_video_reference", None)
+            arguments.pop("external_cross_shot_video_audio", None)
+            arguments.pop("external_cross_shot_stills", None)
+            result = H3FilmEngine.execute(**arguments)
+    except Exception as error:
+        message = str(error).lower()
+        if chain_video_latent is None or not (
+                "keyframe" in message or "frame index" in message
+                or "anchor" in message or "resolved_frame_index" in message):
             raise
-        # An older nodes_film.py beside a newer studio file: render the shots
-        # without the external video tail rather than failing every one of them.
-        _warn_outdated_nodes_film()
-        arguments.pop("external_cross_shot_video_reference", None)
-        arguments.pop("external_cross_shot_video_audio", None)
+        # A ComfyUI older than 0.34 rejects the negative anchor the chain
+        # uses. The tail reference was not loaded for this chained shot (the
+        # chain replaces it), so load the previous clip's tail now and retry
+        # with that reference instead of leaving this shot independent.
+        print(
+            "[FilmAuteurStudio] latent continuation is unavailable on this "
+            "ComfyUI (%s); retrying with the previous clip's tail reference."
+            % error
+        )
+        arguments.pop("chain_video_latent", None)
+        arguments.pop("chain_audio_latent", None)
+        tail_frames = tail_audio = None
+        if chain_tail_fallback is not None:
+            try:
+                tail_frames, tail_audio = chain_tail_fallback()
+            except Exception as fallback_error:
+                print(
+                    "[FilmAuteurStudio] cannot load the previous clip's tail "
+                    "reference for the fallback: %s" % fallback_error
+                )
+                tail_frames = tail_audio = None
+        if tail_frames is None and tail_audio is None:
+            print(
+                "[FilmAuteurStudio] no tail reference is available; rendering "
+                "this shot as an independent shot. Update ComfyUI to 0.34 or "
+                "later for a real latent chain."
+            )
+        else:
+            arguments["external_cross_shot_video_reference"] = tail_frames
+            arguments["external_cross_shot_video_audio"] = tail_audio
+            print(
+                "[FilmAuteurStudio] rendering this shot with the previous "
+                "clip's tail reference instead of the latent chain."
+            )
         result = H3FilmEngine.execute(**arguments)
     positives = result.args[0]
     sampled = result.args[1]
@@ -10524,7 +10761,7 @@ def _guard_shot_memory(shot, settings):
                 dlss_upscaling_scale,
             )
             aspect_ratio = str(settings.get("aspect_ratio") or "21:9 (Ultrawide)")
-            target_mp = max(0.05, float(settings.get("megapixels", 0.55) or 0.55))
+            target_mp = max(0.05, float(settings.get("megapixels", 0.54) or 0.54))
             latent_model = str(settings.get("latent_upscale_model") or "None")
             if latent_model not in ("", "None"):
                 target_mp = max(
@@ -10660,9 +10897,12 @@ _PROMPT_SUBJECT_DEFINITION_RE = re.compile(
 def _normalise_reference_name(value):
     """Case/punctuation-insensitive name used to match a definition to an asset."""
     text = str(value or "").casefold()
+    # Strip the scene prefix before the leading article: a heading
+    # "EXT. THE GOSSAMER WEALD" and its place "the gossamer weald" must
+    # normalise to the same key.
+    text = re.sub(r"^(?:int|ext|est)\.?\s*", "", text)
     text = re.sub(r"^the\s+", "", text)
     text = re.sub(r"\s+environment$", "", text)
-    text = re.sub(r"^(?:int|ext)\.?\s*", "", text)
     text = "".join(character if character.isalnum() else " " for character in text)
     return " ".join(text.split())
 
@@ -11482,7 +11722,8 @@ def _cite_shot_subjects(prompt):
     return text[:match.end()] + sentence + text[match.end():]
 
 
-def _select_shot_references(assets, prompt, time_of_day="", place=""):
+def _select_shot_references(assets, prompt, time_of_day="", place="",
+                            room_views=True, shot=None, project_path=""):
     """Pick cited character/prop images and cited location videos for one shot.
 
     A location video is attached only when it was made at the shot's locked
@@ -11520,6 +11761,53 @@ def _select_shot_references(assets, prompt, time_of_day="", place=""):
         if plate is not None and plate not in video_refs:
             video_refs.append(plate)
             text = _with_place_plate_definition(text, plate, len(video_refs))
+        if room_views:
+            matched = _camera_matched_location_view(
+                assets, place, time_of_day, shot, project_path,
+            )
+            if matched is not None:
+                room = list(image_refs or [])
+                seen = {
+                    str(asset.get("file") or "")
+                    for asset in room if isinstance(asset, dict)
+                }
+                if matched.get("file") not in seen and len(room) < ROOM_VIEW_MAX_PICTURES:
+                    room.append(matched)
+                    picture = len(room)
+                    plate = _place_plate_asset(assets, place, time_of_day)
+                    exterior = _place_is_exterior(
+                        place, (plate or {}).get("name"), text,
+                    )
+                    subject = _existing_room_view_subject(
+                        text, assets, place, plate,
+                    )
+                    if not subject:
+                        numbers = [
+                            int(value) for value in re.findall(
+                                r"<Subject\s+(\d+)>", str(text or ""),
+                            )
+                        ]
+                        subject = (max(numbers) + 1) if numbers else 1
+                    text = _with_room_view_definition(
+                        text, subject, [picture], exterior=exterior,
+                    )
+                    text = _cite_room_views(
+                        text, subject, [picture], exterior=exterior,
+                    )
+                    print(
+                        "[FilmAuteurStudio] location reference: <Subject %d> "
+                        "uses the camera-matched <Picture %d>"
+                        % (subject, picture)
+                    )
+                    image_refs = room
+                else:
+                    image_refs, text = _attach_room_views(
+                        assets, text, image_refs, place, time_of_day,
+                    )
+            else:
+                image_refs, text = _attach_room_views(
+                    assets, text, image_refs, place, time_of_day,
+                )
     return image_refs, video_refs, _cite_shot_subjects(text)
 
 
@@ -11551,6 +11839,57 @@ def _place_plate_asset(assets, place, time_of_day=""):
     return None
 
 
+def _attach_location_environment(scene, assets, place, time_of_day=""):
+    """Attach a place's equirectangular environment pack to one Blocking scene.
+
+    The colour panorama is the picture the Blocking tab draws behind the cast;
+    its matching depth panorama is the far band the ControlNet guide samples.
+    A manual backdrop already on the scene is never replaced. A project with
+    no pack, or a pack whose file is missing, keeps the sky colour and the
+    scene as it is.
+    """
+    if not isinstance(scene, dict):
+        return False
+    plate = _place_plate_asset(assets, place, time_of_day)
+    if not isinstance(plate, dict):
+        return False
+    pano = str(plate.get("env_pano_file") or "").strip()
+    pano_path = _asset_path({"file": pano}) if pano else ""
+    if not pano_path or not os.path.isfile(pano_path):
+        return False
+    env = scene.get("env")
+    if not isinstance(env, dict):
+        env = {}
+        scene["env"] = env
+    existing = env.get("backdrop") if isinstance(env.get("backdrop"), dict) else {}
+    existing_image = str(existing.get("image") or "").strip()
+    if existing_image and existing_image != pano:
+        return False
+    backdrop = {
+        "image": pano,
+        "yaw": float(plate.get("env_pano_yaw") or 0.0),
+        "projection": "equirect",
+    }
+    depth = str(plate.get("env_depth_file") or "").strip()
+    depth_path = _asset_path({"file": depth}) if depth else ""
+    if depth_path and os.path.isfile(depth_path):
+        backdrop["depth"] = depth
+    clear = str(plate.get("image_file") or "").strip()
+    clear_path = _asset_path({"file": clear}) if clear else ""
+    if clear_path and os.path.isfile(clear_path):
+        # The clear main still backs the Blocking preview when the generated
+        # panorama came back wrong, while the panorama depth still guides
+        # the ControlNet pass.
+        backdrop["clear_image"] = clear
+    level = float(plate.get("env_pano_level") or 0.0)
+    if abs(level) > 1e-9:
+        backdrop["level"] = level
+    if existing == backdrop:
+        return False
+    env["backdrop"] = backdrop
+    return True
+
+
 def _with_place_plate_definition(prompt, plate, number):
     """Name an attached place plate in the prompt, so H3 reads it as the set.
 
@@ -11577,6 +11916,736 @@ def _with_place_plate_definition(prompt, plate, number):
             return text.rstrip() + "\n" + line
         return text[:end + 1] + line + "\n" + text[end + 1:]
     return "subject_definitions:\n%s\n\n%s" % (line, text.lstrip())
+
+
+#: H3 takes at most nine reference pictures in one pass.
+ROOM_VIEW_MAX_PICTURES = 9
+
+
+#: The interior/exterior slug at the start of a place name, a plate name, a
+#: "Location Name:" line or a shot line. The first slug found decides whether
+#: the room-view wording may name interior parts.
+_PLACE_SLUG_RE = re.compile(
+    r"(?:^|[\n\[\]:]\s*)"
+    r"(?P<slug>INT\.?\s*/\s*EXT\.?|EXT\.?\s*/\s*INT\.?|INT\.?|EXT\.?|EST\.?|I/E\.?)"
+    r"(?=\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _place_is_exterior(*values):
+    """True when a place name, heading or prompt marks an exterior place.
+
+    The first scene slug found decides, in the order the values are given.
+    A place called by name alone ("HOUSE") is read from the next value: the
+    plate's name, the shot line or the location prompt. With no slug at all
+    the place is treated as interior, the older behaviour.
+    """
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        match = _PLACE_SLUG_RE.search(value)
+        if match is None:
+            continue
+        slug = re.sub(r"\s+", "", match.group("slug")).upper()
+        return slug.startswith("EXT") and "INT" not in slug
+    return False
+
+
+def _location_panorama_prompt(still_prompt, exterior=None):
+    """Ask for the whole empty place as a 2:1 equirectangular panorama.
+
+    The supplied still is the centre of the panorama, so the side 180 degrees
+    behind the camera is a real opposite view rather than a copy of the main
+    picture. The same prompt serves an interior and an exterior; only the
+    fixed parts it names change.
+    """
+    text = " ".join(str(still_prompt or "").split()).strip()
+    if exterior is None:
+        exterior = _place_is_exterior(text)
+    fixed = (
+        "terrain, trees, paths, structures and landmarks"
+        if exterior else
+        "walls, doors, windows, lamps and fixed furniture"
+    )
+    instruction = (
+        "Create a seamless equirectangular 360-degree environment panorama of "
+        "this same empty place. The image is 2:1, covers 360 degrees "
+        "horizontally and 180 degrees vertically, and wraps seamlessly at the "
+        "left and right edges. The centre of the panorama faces the same "
+        "direction as the supplied picture; the opposite side is 180 degrees "
+        "behind that camera. Keep the same %s, materials, colours and light. "
+        "The place is empty, with no people. Build the whole surrounding "
+        "place, not a flat copy of the supplied framing." % fixed
+    )
+    return (text + " " + instruction).strip() if text else instruction
+
+
+def _location_panorama_depth_prompt():
+    """Ask for a grayscale depth panorama aligned to the colour panorama."""
+    return (
+        "Return one grayscale equirectangular depth map aligned pixel for "
+        "pixel with the supplied 2:1 environment panorama. Use white for near "
+        "surfaces and black for far surfaces, with smooth continuous depth. "
+        "Keep the exact same layout and 360-degree wrap. No colour, no labels, "
+        "no people, no borders, no text."
+    )
+
+
+def _reverse_view_from_panorama(images, width=1024, height=576):
+    """Cut the true opposite side from an equirectangular panorama."""
+    from .nodes_previz import equirect_perspective_view
+    array = _first_image_array(images)
+    return equirect_perspective_view(
+        array, yaw=math.pi, pitch=0.0, fov=70.0,
+        width=int(width), height=int(height),
+    )
+
+
+def _room_view_prompt(still_prompt, exterior=None):
+    """The same empty place from the side the still's camera never showed.
+
+    The first still is attached as the edit's reference, so the reverse is a
+    turn of the same place, not a new place invented from text. The wording
+    names the fixed parts that drift: an interior names its doors, windows and
+    furniture, an exterior names its terrain, trees, paths and landmarks and
+    asks the camera to turn truly around instead of repeating the still.
+    """
+    text = " ".join(str(still_prompt or "").split()).strip()
+    if exterior is None:
+        exterior = _place_is_exterior(text)
+    if exterior:
+        instruction = (
+            "Show the same place from the opposite side: the camera has turned "
+            "180 degrees around the same spot and now faces the other way. "
+            "What was behind the camera in the supplied picture fills the new "
+            "view, and what was in front of the camera is now behind it. Keep "
+            "the same terrain, trees, structures, materials, colours and "
+            "light. Keep every landmark, path, opening and fixed object in "
+            "the same state and in the same spot, now seen from the other "
+            "side. The place is empty, with no people. Do not repeat the "
+            "supplied picture's view or framing."
+        )
+    else:
+        instruction = (
+            "Show the same room from the opposite side: the camera has turned "
+            "180 degrees from the supplied picture. Keep the same architecture, "
+            "materials, colours and light. Keep every door, window, lamp and "
+            "piece of fixed furniture in the same state and at the same height, "
+            "now seen from the other side. Show the walls that were behind the "
+            "camera in the supplied picture. The room is empty, with no people."
+        )
+    return (text + " " + instruction).strip() if text else instruction
+
+
+def _room_view_assets(assets, place, time_of_day="", exterior=None):
+    """The saved empty stills of one place: the main view and the reverse.
+
+    Both are pictures, never the orbit video: a still keeps its own camera
+    side, which is what lets a shot read the place from a known direction.
+    """
+    plate = _place_plate_asset(assets, place, time_of_day)
+    if not isinstance(plate, dict):
+        return []
+    if exterior is None:
+        exterior = _place_is_exterior(place, plate.get("name"))
+    name = " ".join(str(plate.get("name") or "").split()) or "the place"
+    base = name if exterior else "%s room" % name
+    views = []
+    for label, field, url_field in (
+        ("main view", "image_file", "image_url"),
+        ("reverse view", "room_view_file", "room_view_url"),
+    ):
+        file = str(plate.get(field) or "")
+        if not file or not os.path.isfile(_asset_path({"file": file})):
+            continue
+        views.append({
+            "name": "%s, %s" % (base, label),
+            "file": file,
+            "image_file": file,
+            "url": plate.get(url_field) or "",
+            "hash": plate.get("hash") or file,
+            "kind": "image",
+            "storyboard_role": "setting",
+            "room_view": label,
+        })
+    return views
+
+
+def _camera_framed_location_still(source_path, yaw, pitch, fov,
+                                  width=1280, height=720):
+    """Reframe a clear location still with a bounded shot-camera crop.
+
+    This is the fallback when a place has no readable environment panorama.
+    Shot lens and direction only nudge the crop inside a tight zoom range,
+    keeping the location readable rather than zooming into a texture or the
+    sky.
+    """
+    from PIL import Image
+    with Image.open(source_path) as handle:
+        image = handle.convert("RGB")
+        src_w, src_h = image.size
+        if src_w < 2 or src_h < 2:
+            return None
+        aspect = float(width) / float(height)
+        base_w = min(float(src_w), float(src_h) * aspect)
+        base_h = base_w / aspect
+        if base_h > float(src_h):
+            base_h = float(src_h)
+            base_w = base_h * aspect
+        try:
+            yaw = float(yaw or 0.0)
+            pitch = float(pitch or 0.0)
+            fov = float(fov or 45.0)
+        except (TypeError, ValueError):
+            yaw, pitch, fov = 0.0, 0.0, 45.0
+        zoom = max(1.08, min(1.30, 52.0 / max(20.0, fov)))
+        crop_w = max(1.0, base_w / zoom)
+        crop_h = max(1.0, crop_w / aspect)
+        if crop_h > base_h:
+            crop_h = base_h
+            crop_w = crop_h * aspect
+        base_cx, base_cy = float(src_w) * 0.5, float(src_h) * 0.5
+        shift_x = max(-1.0, min(1.0, yaw / (math.pi * 0.75)))
+        shift_y = max(-1.0, min(1.0, pitch / (math.pi * 0.55)))
+        cx = base_cx + shift_x * (base_w - crop_w) * 0.5
+        cy = base_cy - shift_y * (base_h - crop_h) * 0.5
+        left = max(0.0, min(float(src_w) - crop_w, cx - crop_w * 0.5))
+        top = max(0.0, min(float(src_h) - crop_h, cy - crop_h * 0.5))
+        box = (
+            int(round(left)), int(round(top)),
+            int(round(left + crop_w)), int(round(top + crop_h)),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return None
+        view = image.crop(box)
+        resampling = getattr(Image, "Resampling", Image)
+        return view.resize((int(width), int(height)), resampling.LANCZOS)
+
+
+def _still_comparison_array(path, width=64, height=36):
+    """A small centre-cropped RGB copy of a still, for panorama checks."""
+    import numpy as np
+    from PIL import Image
+    with Image.open(path) as handle:
+        image = handle.convert("RGB")
+        src_w, src_h = image.size
+        aspect = float(width) / float(height)
+        crop_w = min(float(src_w), float(src_h) * aspect)
+        crop_h = crop_w / aspect
+        left = (float(src_w) - crop_w) * 0.5
+        top = (float(src_h) - crop_h) * 0.5
+        image = image.crop((
+            int(round(left)), int(round(top)),
+            int(round(left + crop_w)), int(round(top + crop_h)),
+        ))
+        resampling = getattr(Image, "Resampling", Image)
+        image = image.resize((int(width), int(height)), resampling.LANCZOS)
+        return np.asarray(image, dtype=np.float32) / 255.0
+
+
+def _panorama_view_usable(array, plate, raw_yaw, pitch, fov, main_path=""):
+    """Whether the 360 panorama can stand in for the clear main still here.
+
+    A generated panorama can come back as clouds or a ground close-up instead
+    of the place. The guard checks the 2:1 equirect shape, that the requested
+    view has detail in its middle band, and, when a main still exists, that
+    the panorama's centre view still matches the still's layout and colour.
+    """
+    import numpy as np
+    from .nodes_previz import equirect_perspective_view
+    height, width = array.shape[:2]
+    if height < 16 or width < 32:
+        return False
+    ratio = float(width) / float(height)
+    if ratio < 1.75 or ratio > 2.25:
+        return False
+    pano_yaw = float(plate.get("env_pano_yaw") or 0.0)
+    level = float(plate.get("env_pano_level") or 0.0)
+    view = equirect_perspective_view(
+        array, yaw=raw_yaw - pano_yaw, pitch=pitch, fov=fov,
+        width=64, height=36, level=level,
+    )
+    if view is None:
+        return False
+    lum = view[..., 0] * 0.299 + view[..., 1] * 0.587 + view[..., 2] * 0.114
+    if float(lum.std()) < 0.015:
+        return False
+    if float(lum[9:27, :].std()) < 0.010:
+        return False
+    if main_path and os.path.isfile(main_path):
+        try:
+            still = _still_comparison_array(main_path)
+        except Exception:
+            return True
+        center = equirect_perspective_view(
+            array, yaw=0.0, pitch=0.0, fov=70.0,
+            width=64, height=36, level=level,
+        )
+        if center is None:
+            return False
+        center_lum = (
+            center[..., 0] * 0.299 + center[..., 1] * 0.587
+            + center[..., 2] * 0.114
+        )
+        still_lum = (
+            still[..., 0] * 0.299 + still[..., 1] * 0.587
+            + still[..., 2] * 0.114
+        )
+        left = center_lum - center_lum.mean()
+        right = still_lum - still_lum.mean()
+        denom = float(np.sqrt((left * left).sum() * (right * right).sum()))
+        corr = float((left * right).sum() / denom) if denom > 1e-6 else 0.0
+        color_gap = float(np.abs(
+            center.mean(axis=(0, 1)) - still.mean(axis=(0, 1)),
+        ).mean())
+        if corr < 0.10 or color_gap > 0.25:
+            return False
+        view_gap = float(np.abs(
+            view.mean(axis=(0, 1)) - still.mean(axis=(0, 1)),
+        ).mean())
+        if view_gap > 0.45:
+            return False
+    return True
+
+
+def _camera_matched_location_view(assets, place, time_of_day, shot, project_path=""):
+    """Show the place from this shot's Blocking camera, clearly and empty.
+
+    The place's equirectangular environment panorama is cut at the shot's
+    opening yaw, pitch and lens, so two shots from different sides of the same
+    place get different location references. A panorama that fails the
+    usability guard, or a project with no readable panorama, falls back to a
+    bounded crop of the clear main still.
+    """
+    plate = _place_plate_asset(assets, place, time_of_day)
+    if not isinstance(plate, dict):
+        return None
+    blocking = _shot_blocking(shot, recorded_prompt=True)
+    scene = blocking.get("scene") if isinstance(blocking, dict) else None
+    keys = scene.get("keyframes") if isinstance(scene, dict) else None
+    if not isinstance(keys, list) or not keys or not isinstance(keys[0], dict):
+        return None
+    pose = keys[0]
+    try:
+        raw_yaw = float(pose.get("yaw") or 0.0)
+        pitch = float(pose.get("pitch") or 0.0)
+        fov = float(pose.get("fov") or 45.0)
+    except (TypeError, ValueError):
+        return None
+    main_file = str(plate.get("image_file") or "").strip()
+    main_path = _asset_path({"file": main_file}) if main_file else ""
+    pano_file = str(plate.get("env_pano_file") or "").strip()
+    pano_path = _asset_path({"file": pano_file}) if pano_file else ""
+    use_pano = bool(pano_path and os.path.isfile(pano_path))
+    use_still = bool(main_path and os.path.isfile(main_path))
+    if not use_pano and not use_still:
+        return None
+    try:
+        root = _clean_project_path(project_path)
+        if not root:
+            import tempfile
+            root = os.path.join(tempfile.gettempdir(), "film_auteur_studio_views")
+        directory = os.path.join(root, "location_views")
+        os.makedirs(directory, exist_ok=True)
+        shot_id = _safe_component(str((shot or {}).get("id") or "shot"), "shot")
+        place_id = _safe_component(str(plate.get("name") or place or "place"), "place")
+        path = ""
+        if use_pano:
+            try:
+                import numpy as np
+                from PIL import Image
+                from .nodes_previz import equirect_perspective_view
+                with Image.open(pano_path) as handle:
+                    array = np.asarray(
+                        handle.convert("RGB"), dtype=np.float32,
+                    ) / 255.0
+                if not _panorama_view_usable(
+                    array, plate, raw_yaw, pitch, fov,
+                    main_path if use_still else "",
+                ):
+                    print(
+                        "[FilmAuteurStudio] panorama camera view rejected for "
+                        "shot %s; using the main still" % shot_id
+                    )
+                else:
+                    yaw = raw_yaw - float(plate.get("env_pano_yaw") or 0.0)
+                    level = float(plate.get("env_pano_level") or 0.0)
+                    tag = hashlib.sha1(
+                        ("pano|%s|%s|%.4f|%.4f|%.2f|%.4f" % (
+                            pano_path, shot_id, yaw, pitch, fov, level,
+                        )).encode("utf-8")
+                    ).hexdigest()[:10]
+                    path = os.path.join(
+                        directory,
+                        "%s_%s_camera_%s.png" % (place_id, shot_id, tag),
+                    )
+                    if not os.path.isfile(path):
+                        view = equirect_perspective_view(
+                            array, yaw=yaw, pitch=pitch, fov=fov,
+                            width=1280, height=720, level=level,
+                        )
+                        if view is None:
+                            path = ""
+                        else:
+                            Image.fromarray(
+                                (view * 255.0).round().astype("uint8"), "RGB",
+                            ).save(path, "PNG")
+            except Exception as error:
+                print(
+                    "[FilmAuteurStudio] panorama camera view failed (%s); "
+                    "using the main still" % error
+                )
+                path = ""
+        if not path and use_still:
+            tag = hashlib.sha1(
+                ("still|%s|%s|%.4f|%.4f|%.2f" % (
+                    main_path, shot_id, raw_yaw, pitch, fov,
+                )).encode("utf-8")
+            ).hexdigest()[:10]
+            path = os.path.join(
+                directory, "%s_%s_camera_%s.png" % (place_id, shot_id, tag),
+            )
+            if not os.path.isfile(path):
+                view = _camera_framed_location_still(
+                    main_path, raw_yaw, pitch, fov,
+                )
+                if view is None:
+                    return None
+                view.save(path, "PNG")
+        if not path:
+            return None
+    except Exception as error:
+        print("[FilmAuteurStudio] camera-matched location view failed: %s" % error)
+        return None
+    exterior = _place_is_exterior(place, plate.get("name"))
+    base = " ".join(str(plate.get("name") or place or "the place").split())
+    if not exterior:
+        base = "%s room" % base
+    from urllib.parse import quote
+    return {
+        "name": "%s, camera view" % base,
+        "file": path,
+        "image_file": path,
+        "url": "/film_auteur_studio/backdrop?path=%s" % quote(path),
+        "hash": hashlib.sha1(path.encode("utf-8")).hexdigest()[:16],
+        "kind": "image",
+        "storyboard_role": "setting",
+        "room_view": "camera view",
+        "camera_matched": True,
+    }
+
+
+def _room_view_place_names(plate, place):
+    """Normalised names that identify the plate's place."""
+    values = [place]
+    if isinstance(plate, dict):
+        values.append(plate.get("name"))
+        aliases = plate.get("aliases")
+        if isinstance(aliases, (list, tuple)):
+            values.extend(aliases)
+    names = set()
+    for value in values:
+        key = _normalise_reference_name(value)
+        if key:
+            names.add(key)
+    return names
+
+
+def _existing_room_view_subject(prompt, assets, place, plate):
+    """The <Subject N> that already names this place, or 0.
+
+    A video plate already defines the place as a subject. Attaching the empty
+    room stills must extend that subject, not create a second subject with the
+    same place name. A video definition wins because it owns the plate.
+    """
+    names = _room_view_place_names(plate, place)
+    if not names:
+        return 0
+    definitions = _prompt_subject_definitions(prompt)
+    for kind in ("video", None):
+        for definition in definitions:
+            if kind is not None and definition.get("kind") != kind:
+                continue
+            named = _normalise_reference_name(definition.get("name")) in names
+            if not named:
+                continue
+            if kind == "video" or _resolve_prompt_subject(
+                    assets, ("location_list",), definition.get("name")) is not None:
+                return int(definition["subject"])
+    return 0
+
+
+def _with_room_view_definition(prompt, subject, pictures, exterior=None):
+    """Bind the empty views to one subject, not a second place subject.
+
+    When the place already has a definition line, add the views to that line
+    so both the video plate and the empty stills stay under one <Subject N>.
+    A place with no definition gets the place subject line as before. An
+    exterior place never calls its setting a room.
+    """
+    if not pictures:
+        return prompt
+    subject = int(subject)
+    if exterior is None:
+        exterior = _place_is_exterior(prompt)
+    if len(pictures) > 1:
+        if exterior:
+            sentence = (
+                "The same place is shown empty in <Picture %d> (main view) and "
+                "<Picture %d> (reverse view); both pictures are empty and only "
+                "the setting is taken from them."
+                % (pictures[0], pictures[1])
+            )
+            line = (
+                "<Subject %d> is the place, one location with two sides. It "
+                "is shown in <Picture %d> (main view) and <Picture %d> "
+                "(reverse view); both pictures are empty and only the setting "
+                "is taken from them."
+                % (subject, pictures[0], pictures[1])
+            )
+        else:
+            sentence = (
+                "The same place is shown empty in <Picture %d> (main view) and "
+                "<Picture %d> (reverse view); both pictures are empty and only "
+                "the room is taken from them."
+                % (pictures[0], pictures[1])
+            )
+            line = (
+                "<Subject %d> is the place, one room with two sides. It is shown "
+                "in <Picture %d> (main view) and <Picture %d> (reverse view); "
+                "both pictures are empty and only the room is taken from them."
+                % (subject, pictures[0], pictures[1])
+            )
+    else:
+        if exterior:
+            sentence = (
+                "The same place is shown empty in <Picture %d>; the picture is "
+                "empty and only the setting is taken from it."
+                % pictures[0]
+            )
+            line = (
+                "<Subject %d> is the place, shown in <Picture %d>; the picture "
+                "is empty and only the setting is taken from it."
+                % (subject, pictures[0])
+            )
+        else:
+            sentence = (
+                "The same place is shown empty in <Picture %d>; the picture is "
+                "empty and only the room is taken from it."
+                % pictures[0]
+            )
+            line = (
+                "<Subject %d> is the place, shown in <Picture %d>; the picture is "
+                "empty and only the room is taken from it."
+                % (subject, pictures[0])
+            )
+    text = str(prompt or "")
+    marker = "shown empty in <Picture %d>" % pictures[0]
+    existing = re.search(
+        r"(?m)^[ \t]*<Subject\s+%d>\s+is\s+[^\n]*" % subject, text,
+        re.IGNORECASE,
+    )
+    if existing is not None:
+        current = existing.group(0)
+        if marker in current:
+            return text
+        base = current.rstrip()
+        if base and base[-1] not in ".!?":
+            base += "."
+        return text[:existing.start()] + base + " " + sentence + text[existing.end():]
+    if line in text:
+        return text
+    header = re.search(r"(?m)^\s*subject_definitions\s*:", text)
+    if header is not None:
+        end = text.find("\n", header.end())
+        if end < 0:
+            return text.rstrip() + "\n" + line
+        return text[:end + 1] + line + "\n" + text[end + 1:]
+    return "subject_definitions:\n%s\n\n%s" % (line, text.lstrip())
+
+
+def _cite_room_views(prompt, subject, pictures, exterior=None):
+    """Name the place subject in the shot line, where H3 reads the action.
+
+    An exterior place is cited with its own fixed parts (structures, terrain,
+    landmarks), never with the interior words walls, doors, windows or
+    furniture.
+    """
+    text = str(prompt or "")
+    match = _SHOT_LINE_BLOCK_RE.search(text)
+    if match is None:
+        return text
+    line = match.group(0)
+    label = "<Subject %d>" % subject
+    if label in line:
+        return text
+    if exterior is None:
+        exterior = _place_is_exterior(text)
+    if len(pictures) > 1:
+        if exterior:
+            sentence = (
+                " The place is %s. The side this shot shows is the one behind "
+                "the actors; fixed structures, terrain, landmarks and their "
+                "positions stay exactly as the two empty views show them."
+                % label
+            )
+        else:
+            sentence = (
+                " The place is %s. The side this shot shows is the one behind the "
+                "actors; fixed walls, doors, windows, furniture and their heights "
+                "stay exactly as the two empty views show them." % label
+            )
+    else:
+        if exterior:
+            sentence = (
+                " The place is %s; fixed structures, terrain and landmarks "
+                "stay exactly as its empty view shows them." % label
+            )
+        else:
+            sentence = (
+                " The place is %s; fixed walls, doors, windows and furniture stay "
+                "exactly as its empty view shows them." % label
+            )
+    return text[:match.end()] + sentence + text[match.end():]
+
+
+def _attach_room_views(assets, prompt, image_refs, place, time_of_day=""):
+    """Add the place's empty views to a shot and bind them as one subject.
+
+    The views come after the cited pictures, so every <Picture N> the writer
+    already used keeps its number. If the nine-picture cap leaves no room for
+    both, the reverse goes first and the main view stays: one known side is
+    still better than none. An exterior place keeps exterior wording in the
+    reference names, the definition and the shot line.
+    """
+    plate = _place_plate_asset(assets, place, time_of_day)
+    exterior = _place_is_exterior(place, (plate or {}).get("name"), prompt)
+    views = _room_view_assets(assets, place, time_of_day, exterior=exterior)
+    if not views:
+        return image_refs, prompt
+    room = list(image_refs or [])
+    # A shot may already cite the same still as a picture; attaching it twice
+    # would add a duplicate row and shift the reverse view's number.
+    seen = {
+        str(asset.get("file") or "")
+        for asset in room if isinstance(asset, dict)
+    }
+    views = [view for view in views if view.get("file") not in seen]
+    if not views:
+        return image_refs, prompt
+    free = max(0, ROOM_VIEW_MAX_PICTURES - len(room))
+    if free < len(views):
+        print(
+            "[FilmAuteurStudio] room views: %d picture slot(s) left, so %d of "
+            "%d empty view(s) are attached"
+            % (free, min(free, len(views)), len(views))
+        )
+        views = views[:free]
+    if not views:
+        return image_refs, prompt
+    room.extend(views)
+    first_picture = len(room) - len(views) + 1
+    pictures = list(range(first_picture, first_picture + len(views)))
+    subject = _existing_room_view_subject(prompt, assets, place, plate)
+    if not subject:
+        numbers = [
+            int(value) for value in re.findall(r"<Subject\s+(\d+)>", str(prompt or ""))
+        ]
+        subject = (max(numbers) + 1) if numbers else 1
+    prompt = _with_room_view_definition(
+        prompt, subject, pictures, exterior=exterior,
+    )
+    prompt = _cite_room_views(prompt, subject, pictures, exterior=exterior)
+    print(
+        "[FilmAuteurStudio] room views: <Subject %d> uses <Picture %d>%s"
+        % (subject, pictures[0],
+           " and <Picture %d>" % pictures[1] if len(pictures) > 1 else "")
+    )
+    return room, prompt
+
+
+def _insert_definition(prompt, line):
+    """Add one definition line after the section header, or make the section."""
+    text = str(prompt or "")
+    if line in text:
+        return text
+    header = re.search(r"(?m)^\s*subject_definitions\s*:", text)
+    if header is not None:
+        end = text.find("\n", header.end())
+        if end < 0:
+            return text.rstrip() + "\n" + line
+        return text[:end + 1] + line + "\n" + text[end + 1:]
+    return "subject_definitions:\n%s\n\n%s" % (line, text.lstrip())
+
+
+def _subject_for_name(prompt, name):
+    """The <Subject N> a definition gives a named asset, or 0."""
+    wanted = str(name or "").strip().casefold()
+    if not wanted:
+        return 0
+    for match in re.finditer(
+            r"(?m)^\s*<Subject\s+(\d+)>\s+is\s+([^\n]+)", str(prompt or "")):
+        if wanted in match.group(2).casefold():
+            return int(match.group(1))
+    return 0
+
+
+def _cite_character_voices(prompt, assets, text):
+    """Bind each attached character voice to its own <Audio N> tag.
+
+    A voice file is only useful when the prompt says what it is. The H3
+    conditioner attaches one audio reference per cited character, in character
+    order, so the same order numbers the tags here. The wording is fixed on
+    purpose: the model must take the timbre, not the reference's words.
+    """
+    text = str(text or "")
+    citations = []
+    audio_number = 0
+    seen = set()
+    for index, asset in enumerate((assets or {}).get("character_list") or [], 1):
+        if not isinstance(asset, dict):
+            continue
+        name = " ".join(str(asset.get("name") or "").split())
+        choice = str(asset.get("audio_ref") or "none")
+        if not name or choice == "none":
+            continue
+        if name.casefold() not in text.casefold() and (
+                "<character %d>" % index not in text.casefold()):
+            continue
+        # Only bind a voice that can actually be loaded. A missing file or a
+        # silent take is dropped by the loader, so citing it would leave a tag
+        # with no reference behind it and shift every later <Audio N>.
+        try:
+            source = (
+                _asset_path({"file": asset.get("voice_file")})
+                if choice == CHARACTER_AUDIO_AI else _input_audio_path(choice)
+            )
+        except Exception:
+            continue
+        if not source or not os.path.isfile(source):
+            continue
+        audio_number += 1
+        subject = _subject_for_name(prompt, name)
+        target = "<Subject %d>" % subject if subject else name
+        if target in seen:
+            continue
+        seen.add(target)
+        citations.append(target)
+        prompt = _insert_definition(
+            prompt,
+            "<Audio %d> is the voice-timbre reference for %s. Keep that "
+            "timbre for every line %s speaks; do not copy the reference's "
+            "words or its sentences." % (audio_number, target, target),
+        )
+    if citations:
+        prompt = _insert_definition(
+            prompt,
+            "Spoken lines keep the voice timbres bound to %s."
+            % ", ".join("<Audio %d>" % (index + 1)
+                         for index in range(len(citations))),
+        )
+    return prompt
 
 
 def _shot_reference_lines(prompt, image_refs, video_refs):
@@ -11815,6 +12884,111 @@ def _ensure_mode_assets(*, node_id, project, values, assets, mode, model,
     )
 
 
+#: H3 speaks at a near-fixed pace. These are planning rates, not measured
+#: per-language benchmarks; they only catch a line that cannot fit at all.
+DIALOGUE_SECONDS_PER_WORD = {
+    "english": 0.30, "german": 0.28, "french": 0.32, "spanish": 0.32,
+    "italian": 0.32, "portuguese": 0.32, "dutch": 0.30,
+    "japanese": 0.35, "korean": 0.35, "mandarin": 0.35, "chinese": 0.35,
+}
+DIALOGUE_LANGUAGE_ALIASES = {
+    "de": "german", "en": "english", "fr": "french", "es": "spanish",
+    "it": "italian", "pt": "portuguese", "nl": "dutch",
+    "ja": "japanese", "ko": "korean", "zh": "mandarin",
+}
+
+
+def _dialogue_language(text):
+    """The language tag H3 will speak, or an empty string."""
+    match = re.search(r"<d>\s*\[([^\]]{1,40})\]", str(text or ""))
+    if match is None:
+        return ""
+    language = match.group(1).strip().casefold()
+    return DIALOGUE_LANGUAGE_ALIASES.get(language, language)
+
+
+def _dialogue_plan(shot, prompt="", beats=""):
+    """Whether a shot's authored talk can fit inside its own duration.
+
+    H3 does not stretch a line to fill a clip. A shot that carries more words
+    than its seconds can hold spends the rest in silence, which reads as
+    robotic acting. The plan is advisory: it never changes a duration.
+    """
+    text = str(prompt or "") + "\n" + str(beats or "")
+    blocks = re.findall(r"<d>\s*\[[^\]]*\](.*?)</d>", text, re.S)
+    if blocks:
+        spoken = " ".join(blocks)
+    else:
+        quoted = re.findall(r"[\"\u201c]([^\"\u201d]{2,})[\"\u201d]", str(beats or ""))
+        spoken = " ".join(quoted)
+    words = len(re.findall(r"[^\W\d_]+(?:['\u2019-][^\W\d_]+)*", spoken, re.UNICODE))
+    if words < 2:
+        return {"words": words, "seconds": 0.0, "needed": 0.0,
+                "too_short": False, "suggested_frames": 0,
+                "language": _dialogue_language(text)}
+    language = _dialogue_language(text) or "english"
+    rate = DIALOGUE_SECONDS_PER_WORD.get(language, 0.30)
+    lines = max(1, len(blocks) if blocks else len(re.findall(
+        r"\b(?:says|said|speaks|whispers|shouts|mutters|asks|replies|answers|yells|adds)\b",
+        str(beats or ""), re.I,
+    )))
+    # A latent chain pins its hold before frame 0; the delivered clip keeps
+    # its own opening, so there is no held seconds to subtract here. The
+    # 0.5 s is the action beat before the first word.
+    needed = 0.5 + words * rate + max(0, lines - 1) * 1.2 + 1.0
+    try:
+        seconds = float((shot or {}).get("duration") or 0.0)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    too_short = bool(seconds and needed > seconds + 0.5)
+    frames = 0
+    if too_short:
+        wanted = int(math.ceil(needed * 24.0))
+        frames = 5 + 17 * max(0, int(math.ceil((max(22, wanted) - 5) / 17.0)))
+    return {"words": words, "seconds": round(seconds, 3),
+            "needed": round(needed, 2), "too_short": too_short,
+            "suggested_frames": frames, "language": language,
+            "lines": lines}
+
+
+def _shot_plan_warnings(shots, story_beats=""):
+    """One list of plan faults that would cost a render to discover later.
+
+    The wording is a warning, never a refusal: a deliberately silent beat or
+    an authored cut can be right. A shot with no written arrangement is the
+    gap that matters most, because the previous shot's ending cannot be
+    checked against anything.
+    """
+    shots = [shot for shot in (shots or ()) if isinstance(shot, dict)]
+    missing = []
+    for position, shot in enumerate(shots):
+        if position == 0:
+            continue
+        previous = shots[position - 1]
+        if not _same_place(previous, shot) or _shot_time_jump(shot):
+            continue
+        if not str(shot.get("start_state") or "").strip() or not str(
+                shot.get("end_state") or "").strip():
+            missing.append(str(shot.get("id") or shot.get("index") or position + 1))
+    warnings = []
+    if missing:
+        warnings.append(
+            "%d continuous shot(s) have no written start/end arrangement (%s); "
+            "the previous ending cannot be checked against them"
+            % (len(missing), ", ".join(missing[:6]))
+        )
+    for position, shot in enumerate(shots, 1):
+        line = beats_for_shot(story_beats, shot.get("index") or position, len(shots))
+        count = len(re.findall(r"\[\s*\d{1,3}:\d{2}", str(line or "")))
+        if count > 12:
+            warnings.append(
+                "shot %s has %d timed beats; a shot reads better with 1 to 12 "
+                "connected actions" % (shot.get("id") or position, count)
+            )
+    warnings.extend(long_shot_warnings(shots))
+    return warnings
+
+
 def _guard_continuity(project, values, assets, settings, uses_references=True):
     """Warn before rendering when the existing continuity controls are unarmed."""
     shots = [shot for shot in (project.get("shots") or []) if isinstance(shot, dict)]
@@ -11868,6 +13042,10 @@ CROSS_SHOT_MIN_FRAMES = 22
 # two seconds H3 starts playing the old take instead of the new one, so a
 # longer request is capped here and the shot keeps its own action.
 CROSS_SHOT_TAIL_MAX_FRAMES = 44
+# A camera cut carries a few stills of the previous look, not its moving
+# action, so the new shot starts on its own framing.
+CROSS_SHOT_STILL_COUNT = 3
+CROSS_SHOT_STILL_SPAN_FRAMES = 24
 # A clip always keeps at least this much of its media on screen.
 _MIN_SHOT_SECONDS = 0.5
 
@@ -13101,7 +14279,7 @@ def _apply_shot_extension(
             scheduler=str(settings.get("scheduler") or "simple"),
             denoise=float(settings.get("denoise", 1.0) or 1.0),
             aspect_ratio=str(settings.get("aspect_ratio") or "21:9 (Ultrawide)"),
-            megapixels=float(settings.get("megapixels", 0.55) or 0.55),
+            megapixels=float(settings.get("megapixels", 0.54) or 0.54),
             length_seconds=seconds + _EXTENSION_OVERLAP_SECONDS,
             window_frames=str(settings.get("window_frames") or "auto"),
             overlap_frames=str(settings.get("overlap_frames") or "auto"),
@@ -13809,6 +14987,195 @@ _ASSET_GENERATION_ACTIONS = (
 _CURRENT_SHOT_BEATS = contextvars.ContextVar(
     "film_auteur_shot_beats", default="",
 )
+H3_CHAIN_NOTE = (
+    "\nThis clip continues the previous shot's own last moment, picture and "
+    "sound. Start from that motion. Do not restart the action, do not repeat "
+    "its opening, and do not return to its first frame."
+)
+
+
+def _chain_frames_setting(settings):
+    """The supported hold length this run asks for, snapped to H3's windows."""
+    try:
+        value = int(float(str((settings or {}).get("latent_continuation_frames") or 22)))
+    except (TypeError, ValueError, OverflowError):
+        value = 22
+    return min((5, 22, 39, 56), key=lambda frames: abs(frames - value))
+
+
+def _camera_phrase_key(value):
+    return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+
+def _blocking_camera_pose(shot, at_end):
+    """One shot's blocking camera pose at its end (True) or start (False)."""
+    if not isinstance(shot, dict):
+        return None
+    blocking = shot.get("blocking")
+    if not _blocking_scene_ready(blocking):
+        return None
+    try:
+        from .nodes_previz import camera_at
+        pose = camera_at(blocking["scene"], 1.0 if at_end else 0.0)
+        return (
+            [float(value) for value in pose["pos"]],
+            float(pose["yaw"]), float(pose["pitch"]), float(pose["fov"]),
+        )
+    except Exception:
+        return None
+
+
+def _chain_camera_continues(previous, shot):
+    """Whether the camera carries on across the seam instead of cutting.
+
+    A latent chain pins the previous clip's last frames before frame 0, so the
+    new clip opens on the old view. That suits one camera move split over two
+    shots. A new setup is a cut: chaining it repeats the old framing and then
+    jumps to the new one. Blocking cameras are compared first (previous end
+    against current start); without them the planned camera phrases are.
+    """
+    before = _blocking_camera_pose(previous, at_end=True)
+    after = _blocking_camera_pose(shot, at_end=False)
+    if before is not None and after is not None:
+        pos_a, yaw_a, pitch_a, fov_a = before
+        pos_b, yaw_b, pitch_b, fov_b = after
+        distance = math.sqrt(sum((a - b) ** 2 for a, b in zip(pos_a, pos_b)))
+        if distance > 0.35:
+            return False
+        yaw_gap = abs((yaw_a - yaw_b + math.pi) % (2.0 * math.pi) - math.pi)
+        return (yaw_gap <= math.radians(5.0)
+                and abs(pitch_a - pitch_b) <= math.radians(5.0)
+                and abs(fov_a - fov_b) <= 5.0)
+    left = _camera_phrase_key(
+        previous.get("camera") if isinstance(previous, dict) else ""
+    )
+    right = _camera_phrase_key(
+        shot.get("camera") if isinstance(shot, dict) else ""
+    )
+    if left and right:
+        return left == right
+    return True
+
+
+def _chain_allowed(*, context_source, shot, position, scene_breaks, settings,
+                   shots=None):
+    """Whether this shot may continue the previous clip's latent.
+
+    A chain is only for the same place in the same moment. A new place, a
+    scene break or a written time jump is a cut, and a cut starts a new shot
+    with its own opening. The previous clip also has to exist and to be the
+    shot immediately before this one: a placeholder cannot be skipped over.
+    """
+    if not bool((settings or {}).get("latent_continuation", True)):
+        return False
+    if context_source is None or position <= 0:
+        return False
+    if not isinstance(shot, dict) or not isinstance(context_source, dict):
+        return False
+    if shots is not None and position < len(shots):
+        previous = shots[position - 1]
+        if not isinstance(previous, dict) or (
+                previous.get("id") != context_source.get("id")):
+            return False
+    if shot.get("id") in set(scene_breaks or ()):
+        return False
+    if _shot_time_jump(shot):
+        return False
+    # The old tail reference treats an unknown place as "not elsewhere". A
+    # latent chain is stronger: two shots with no heading cannot prove they
+    # are the same moment, so they do not chain.
+    left = _shot_place_key(context_source)
+    right = _shot_place_key(shot)
+    if not (left and right and left == right):
+        return False
+    return _chain_camera_continues(context_source, shot)
+
+
+def _chain_video_tail(*, source, frames, live_av_latent=None, live_shot="",
+                      width=None, height=None):
+    """The previous clip's last real latent steps, or None.
+
+    A live in-memory latent from this run is exact. A resumed run reads the
+    base latent the shot saved, which is the same tensor before any upscale
+    or grade. A picture tail is never used here: a chain must carry motion,
+    not a reference the model may imitate.
+    """
+    from .nodes_film import (
+        _tail_video_context, h3_video_latents_for_frames,
+        video_frames_for_latents,
+    )
+    from .core import latent_step_range_for_frames
+    steps = h3_video_latents_for_frames(int(frames))
+    if live_av_latent is not None and live_shot == (source or {}).get("id"):
+        video = live_av_latent.unbind()[0]
+    else:
+        video = _load_shot_latent(source)
+    if video is None or int(video.shape[2]) < steps:
+        return None
+    # The saved latent covers the whole sampled take. A trimmed clip ends
+    # earlier, and the chain must continue from what the viewer saw, not from
+    # the hidden tail the trim removed.
+    total = int(video.shape[2])
+    end = _cross_shot_end(source)
+    if end is not None:
+        covered = video_frames_for_latents(total)
+        visible = min(covered, max(1, int(round(float(end) * 24.0))))
+        _, end_step = latent_step_range_for_frames(total, 0, visible)
+        video = video[:, :, :end_step]
+        if int(video.shape[2]) < steps:
+            return None
+    tail = video[:, :, -steps:]
+    if int(tail.shape[0]) != 1 or int(tail.shape[1]) != 24:
+        return None
+    if width is not None and int(tail.shape[4]) * 16 != int(width):
+        raise ValueError(
+            "the previous latent is %dpx wide but this shot is %dpx"
+            % (int(tail.shape[4]) * 16, int(width))
+        )
+    if height is not None and int(tail.shape[3]) * 16 != int(height):
+        raise ValueError(
+            "the previous latent is %dpx high but this shot is %dpx"
+            % (int(tail.shape[3]) * 16, int(height))
+        )
+    # The step count is what the setting selects. A tail cut inside a grid
+    # group can cover a few more frames than the nominal 22; the per-step
+    # guides pin each step at its real offset, so that is still exact.
+    return tail.contiguous()
+
+
+def _chain_audio_tail(*, source, frames, audio_vae, live_av_latent=None,
+                      live_shot="", voice=True):
+    """The previous clip's sound for the pinned join, exactly framed."""
+    if not voice:
+        return None
+    from .nodes_film import frames_to_audio_latents
+    steps = frames_to_audio_latents(int(frames))
+    latent = None
+    if live_av_latent is not None and live_shot == (source or {}).get("id"):
+        latent = live_av_latent.unbind()[1]
+    else:
+        if audio_vae is None:
+            return None
+        audio = _load_segment_tail_audio(
+            {"file": (source or {}).get("audio_file") or (source or {}).get("segment")},
+            int(frames) / 24.0,
+            end_seconds=_cross_shot_end(source),
+        )
+        latent = _encode_tail_audio(audio_vae, audio)
+    if latent is None:
+        return None
+    # Slice the sound that ends on the clip's visible edge, not the old
+    # reference window that starts at the tail's first video frame. A trimmed
+    # clip may carry sound the picture tail does not cover.
+    end = _cross_shot_end(source)
+    end_steps = int(latent.shape[-1])
+    if end is not None:
+        end_steps = min(end_steps, max(1, int(round(float(end) * 40.0))))
+    if end_steps < steps:
+        return None
+    return latent[..., end_steps - steps:end_steps].contiguous()
+
+
 HARD_CUT_NOTE = (
     "\nThis shot begins after a hard cut: it is an independent new shot with its "
     "own framing, not a continuation of the previous shot's action. Any prior "
@@ -13862,6 +15229,178 @@ def _encode_tail_audio(audio_vae, audio):
     if isinstance(latent, dict):
         latent = latent.get("samples")
     return latent
+
+
+def _load_cross_shot_tail_reference(*, shot, context_source, context_frames,
+                                    settings, base_w, base_h, vae,
+                                    audio_vae, live_av_latent=None,
+                                    live_av_shot=""):
+    """The previous clip's picture and voice tail reference, or two Nones.
+
+    A chained shot calls this only when an older ComfyUI rejects the chain's
+    negative anchors, so the retry keeps the previous clip's tail instead of
+    turning the shot into an independent one.
+    """
+    try:
+        from .nodes_film import (
+            _tail_audio_context,
+            _tail_video_reference_frames,
+        )
+    except Exception:
+        # A host without the film node (the Studio also runs as a standalone
+        # test module) has no live tail helper; a resumed or single-shot run
+        # falls back to the saved clip's tail below.
+        _tail_audio_context = None
+        _tail_video_reference_frames = None
+    tail_frames = tail_audio = None
+    live = False
+    try:
+        live = (
+            _tail_video_reference_frames is not None
+            and live_av_latent is not None
+            and live_av_shot == context_source.get("id")
+        )
+        if live:
+            # The working node decodes the previous shot's live sampled
+            # latent, before upscaling and Color FX.
+            try:
+                tail_frames = _tail_video_reference_frames(
+                    live_av_latent, context_frames, vae,
+                )
+            except Exception as error:
+                # The live latent may be video-only (a text pass) or already
+                # spent; the saved clip's visible tail is the resume fallback.
+                print(
+                    "[FilmAuteurStudio] shot %s live tail unavailable "
+                    "(%s); using the saved clip"
+                    % (shot.get("id"), error)
+                )
+                live = False
+        if not live:
+            # A resumed or single-shot run has no live latent: the saved
+            # clip's visible tail is the only source.
+            tail_frames = _load_video_frames(
+                {"file": context_source.get("segment")}, base_w, base_h,
+                last=context_frames,
+                end_seconds=_cross_shot_end(context_source),
+            )
+        if int(tail_frames.shape[0]) < 5:
+            tail_frames = None
+        if tail_frames is not None:
+            print(
+                "[FilmAuteurStudio] shot %s carries shot %s's %d-frame tail"
+                % (shot.get("id"), context_source.get("id"),
+                   int(tail_frames.shape[0]))
+            )
+    except Exception as error:
+        print("[FilmAuteurStudio] cross-shot context skipped for shot %s: %s"
+              % (shot.get("id"), error))
+        tail_frames = tail_audio = None
+    if tail_frames is not None and bool(settings.get("voice_continuity", True)):
+        try:
+            if live:
+                try:
+                    tail_audio = _tail_audio_context(
+                        live_av_latent, context_frames,
+                    )
+                except Exception as error:
+                    print(
+                        "[FilmAuteurStudio] shot %s live voice tail "
+                        "unavailable (%s); using the saved clip"
+                        % (shot.get("id"), error)
+                    )
+            if not live or tail_audio is None:
+                audio = _load_segment_tail_audio(
+                    {"file": context_source.get("segment")},
+                    context_frames / 24.0,
+                    end_seconds=_cross_shot_end(context_source),
+                )
+                tail_audio = _encode_tail_audio(audio_vae, audio)
+            if tail_audio is not None:
+                print(
+                    "[FilmAuteurStudio] shot %s carries shot %s's voice tail"
+                    % (shot.get("id"), context_source.get("id"))
+                )
+        except Exception as error:
+            print("[FilmAuteurStudio] cross-shot voice skipped for shot %s: %s"
+                  % (shot.get("id"), error))
+            tail_audio = None
+    return tail_frames, tail_audio
+
+
+def _cross_shot_still_frames(frames):
+    """Pick a few evenly spaced stills from a decoded clip tail."""
+    try:
+        count = int(frames.shape[0])
+    except Exception:
+        return None
+    if count < 1:
+        return None
+    take = min(CROSS_SHOT_STILL_COUNT, count)
+    if take == 1:
+        picks = [count - 1]
+    else:
+        picks = [int(round(i * (count - 1) / float(take - 1)))
+                 for i in range(take)]
+    picks = sorted(set(picks))
+    try:
+        return frames[picks]
+    except Exception:
+        return None
+
+
+def _load_cross_shot_tail_stills(*, shot, context_source, context_frames,
+                                 settings, base_w, base_h, vae,
+                                 live_av_latent=None, live_av_shot=""):
+    """Still references from the previous clip's visible tail for a camera cut.
+
+    A moving tail across a camera cut invites H3 to replay the old framing and
+    action, which reads as a jump cut. A few stills keep casting, wardrobe,
+    location and light without carrying the old motion into the new shot.
+    """
+    try:
+        from .nodes_film import _tail_video_reference_frames
+    except Exception:
+        _tail_video_reference_frames = None
+    span = max(5, min(int(context_frames or 0), CROSS_SHOT_STILL_SPAN_FRAMES))
+    frames = None
+    live = False
+    try:
+        live = (
+            _tail_video_reference_frames is not None
+            and live_av_latent is not None
+            and live_av_shot == context_source.get("id")
+        )
+        if live:
+            try:
+                frames = _tail_video_reference_frames(
+                    live_av_latent, span, vae,
+                )
+            except Exception as error:
+                print(
+                    "[FilmAuteurStudio] shot %s live still tail unavailable "
+                    "(%s); using the saved clip"
+                    % (shot.get("id"), error)
+                )
+                live = False
+        if not live:
+            frames = _load_video_frames(
+                {"file": context_source.get("segment")}, base_w, base_h,
+                last=span, end_seconds=_cross_shot_end(context_source),
+            )
+    except Exception as error:
+        print("[FilmAuteurStudio] camera-cut stills skipped for shot %s: %s"
+              % (shot.get("id"), error))
+        return None
+    stills = _cross_shot_still_frames(frames)
+    if stills is None:
+        return None
+    print(
+        "[FilmAuteurStudio] shot %s carries shot %s's look as %d still(s) "
+        "across the camera cut"
+        % (shot.get("id"), context_source.get("id"), int(stills.shape[0]))
+    )
+    return stills
 
 
 def _render_shots(*, node_id, project, values, assets, model, upscale_model=None,
@@ -13943,7 +15482,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     continuity_states = _storyboard_continuity_states(shots, scene_breaks)
     fps = int(settings.get("fps") or 24)
     aspect_ratio = str(settings.get("aspect_ratio") or "21:9 (Ultrawide)")
-    megapixels = float(settings.get("megapixels", 0.55) or 0.55)
+    megapixels = float(settings.get("megapixels", 0.54) or 0.54)
     base_seed = int(settings.get("seed", 0) or 0)
     project_path = project.get("project_path") or ""
     debug_dir = ""
@@ -13984,6 +15523,8 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     for warning in _render_start_warnings(settings):
         print("[FilmAuteurStudio] warning: %s" % warning)
     for warning in _shot_room_warnings(shots) + _shot_backdrop_warnings(shots):
+        print("[FilmAuteurStudio] warning: %s" % warning)
+    for warning in _shot_plan_warnings(shots, values.get("story_beats") or ""):
         print("[FilmAuteurStudio] warning: %s" % warning)
     context_frames, requested_tail = _context_tail_frames(settings)
     if context_frames != requested_tail:
@@ -14062,9 +15603,14 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             )
             image_refs, video_refs, selected_prompt = _select_shot_references(
                 assets, shot_prompt, shot_time, place=_shot_place_key(shot),
+                room_views=bool(settings.get("room_views", True)),
+                shot=shot, project_path=project_path,
             )
             if selected_prompt:
                 shot_prompt = selected_prompt
+            shot_prompt = _cite_character_voices(
+                shot_prompt, assets, shot_prompt + "\n" + str(shot_beats or ""),
+            )
         else:
             image_refs, video_refs = [], []
         # Smart mode narrows the face detailer to shots that name a character.
@@ -14118,13 +15664,115 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         # reference, never a continuation, which the hard-cut note says.
         context_source = (
             _tail_source(shots, shot_position, shot)
-            if (context_on and local_number > 1) else None
+            if ((context_on or bool(settings.get("latent_continuation", True)))
+                and local_number > 1) else None
         )
+        chain_frames = 0
+        chain_video = chain_audio = None
+        chain_hash = ""
+        if _chain_allowed(
+                context_source=context_source, shot=shot,
+                position=shot_position, scene_breaks=scene_breaks,
+                settings=settings, shots=shots):
+            chain_frames = _chain_frames_setting(settings)
+            try:
+                chain_video = _chain_video_tail(
+                    source=context_source, frames=chain_frames,
+                    live_av_latent=live_av_latent, live_shot=live_av_shot,
+                    width=base_w, height=base_h,
+                )
+                if chain_video is None:
+                    raise RuntimeError(
+                        "shot %s has no saved latent covering %d frames"
+                        % (context_source.get("id"), chain_frames)
+                    )
+                chain_audio = _chain_audio_tail(
+                    source=context_source, frames=chain_frames,
+                    audio_vae=audio_vae, live_av_latent=live_av_latent,
+                    live_shot=live_av_shot,
+                    voice=bool(settings.get("voice_continuity", True)),
+                )
+                # The hold length and the sound change the joined rows, so
+                # they belong in the digest: changing 22 to 39 must re-render
+                # the shot even when the previous take is unchanged.
+                chain_hash = "%s:%s:%s:%d:%s" % (
+                    str(context_source.get("hash")
+                        or context_source.get("latent_file") or ""),
+                    context_source.get("source_duration") or "",
+                    context_source.get("trim_out") or 0,
+                    chain_frames,
+                    "voice" if chain_audio is not None else "silent",
+                )
+                print(
+                    "[FilmAuteurStudio] shot %s continues shot %s's latent: "
+                    "%d frame(s) pinned before frame 0%s"
+                    % (shot.get("id"), context_source.get("id"), chain_frames,
+                       " and its sound" if chain_audio is not None else "")
+                )
+                _debug_bundle_log(
+                    debug_dir,
+                    "shot %s latent chain: source=%s frames=%d sound=%s"
+                    % (shot.get("id"), context_source.get("id"),
+                       chain_frames, chain_audio is not None),
+                )
+            except Exception as error:
+                print(
+                    "[FilmAuteurStudio] shot %s has no latent continuation "
+                    "(%s); it renders as an independent shot"
+                    % (shot.get("id"), error)
+                )
+                _debug_bundle_log(
+                    debug_dir,
+                    "shot %s latent chain skipped: %s"
+                    % (shot.get("id"), error),
+                )
+                chain_frames = 0
+                chain_video = chain_audio = None
+                chain_hash = ""
+        elif (context_source is not None
+              and bool(settings.get("latent_continuation", True))):
+            print(
+                "[FilmAuteurStudio] shot %s renders as a cut: place, time or "
+                "camera starts a new setup instead of continuing shot %s"
+                % (shot.get("id"), context_source.get("id"))
+            )
+            _debug_bundle_log(
+                debug_dir,
+                "shot %s latent chain skipped: place, time or camera does not "
+                "continue shot %s" % (shot.get("id"), context_source.get("id")),
+            )
+        hard_cut = False
+        if context_source is not None:
+            hard_cut = (
+                shot.get("id") in set(scene_breaks or ())
+                or bool(_shot_time_jump(shot))
+                or not _chain_camera_continues(context_source, shot)
+            )
+        if context_on and hard_cut and not chain_frames:
+            # A hard cut starts from its own blocking camera and references.
+            # Carrying the previous shot's tail or stills across the cut
+            # invites H3 to copy the old framing, which reads as a jump cut.
+            # The digest names the cut so a newly rendered shot does not reuse
+            # the old take that was made with the carried look.
+            chain_hash = "cut"
         # The writer's prompt keeps its own overall_soundscape. FilmAuteurH3
         # hands the beat sheet to the sampler separately, so quoting it here
         # spoke every line twice.
-        if bool(settings.get("enforce_cuts", True)) and local_number > 1:
+        if chain_frames:
+            # A chain and a hard-cut note contradict each other.
+            shot_prompt += H3_CHAIN_NOTE
+        elif bool(settings.get("enforce_cuts", True)) and local_number > 1:
             shot_prompt += HARD_CUT_NOTE
+        dialogue_plan = _dialogue_plan(shot, shot_prompt, shot_beats)
+        if dialogue_plan["too_short"]:
+            print(
+                "[FilmAuteurStudio] warning: shot %s has %d spoken word(s) in "
+                "%.2fs; the line needs about %.2fs. The rest of the clip "
+                "will read as silence. Suggested H3 length: %d frames."
+                % (shot.get("id"), dialogue_plan["words"],
+                   dialogue_plan["seconds"], dialogue_plan["needed"],
+                   dialogue_plan["suggested_frames"])
+            )
         if preview:
             # The exact text this shot would be fed, kept without a pass so More
             # in the Shot List can show it before the first render.
@@ -14164,7 +15812,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             audio_signature=audio_signature, settings=settings, fps=fps,
             aspect_ratio=aspect_ratio, megapixels=megapixels, seed=shot_seed,
             project_path=project_path, duration_override=shot_seconds,
-            blocking_hash=_shot_blocking_hash(shot),
+            blocking_hash=_shot_blocking_hash(shot), chain_hash=chain_hash,
         )
         digest = full_digest
         edge_plan = _shot_edge_plan(shot)
@@ -14199,7 +15847,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 megapixels=megapixels, seed=shot_seed,
                 project_path=project_path,
                 duration_override=edge_plan["media"],
-                blocking_hash=_shot_blocking_hash(shot),
+                blocking_hash=_shot_blocking_hash(shot), chain_hash=chain_hash,
             )
             if shot.get("hash") != base_digest:
                 extension_ready = False
@@ -14260,91 +15908,45 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 ref_audios = _load_character_audio_refs(assets)
         if ref_audios:
             print("[FilmAuteurStudio] character voice references: %d" % len(ref_audios))
-        try:
-            from .nodes_film import (
-                _tail_audio_context,
-                _tail_video_reference_frames,
-            )
-        except Exception:
-            # A host without the film node (the Studio also runs as a
-            # standalone test module) has no live tail helper; a resumed or
-            # single-shot run falls back to the saved clip's tail below.
-            _tail_audio_context = None
-            _tail_video_reference_frames = None
-        tail_frames = tail_audio = None
-        if context_source is not None:
-            try:
-                live = (
-                    _tail_video_reference_frames is not None
-                    and live_av_latent is not None
-                    and live_av_shot == context_source.get("id")
+        tail_frames = tail_audio = tail_stills = None
+        chain_tail_fallback = None
+        if context_source is not None and context_on:
+            if not chain_frames:
+                if hard_cut:
+                    _debug_bundle_log(
+                        debug_dir,
+                        "shot %s camera cut: no prior stills or tail from %s"
+                        % (shot.get("id"), context_source.get("id")),
+                    )
+                else:
+                    tail_frames, tail_audio = _load_cross_shot_tail_reference(
+                        shot=shot, context_source=context_source,
+                        context_frames=context_frames, settings=settings,
+                        base_w=base_w, base_h=base_h, vae=vae,
+                        audio_vae=audio_vae, live_av_latent=live_av_latent,
+                        live_av_shot=live_av_shot,
+                    )
+            else:
+                # Load the tail only if an older ComfyUI rejects the chain's
+                # negative anchors, so a normal chain pays nothing for a
+                # fallback it does not use.
+                chain_tail_fallback = functools.partial(
+                    _load_cross_shot_tail_reference,
+                    shot=shot, context_source=context_source,
+                    context_frames=context_frames, settings=settings,
+                    base_w=base_w, base_h=base_h, vae=vae,
+                    audio_vae=audio_vae, live_av_latent=live_av_latent,
+                    live_av_shot=live_av_shot,
                 )
-                if live:
-                    # The working node decodes the previous shot's live sampled
-                    # latent, before upscaling and Color FX.
-                    try:
-                        tail_frames = _tail_video_reference_frames(
-                            live_av_latent, context_frames, vae,
-                        )
-                    except Exception as error:
-                        # The live latent may be video-only (a text pass) or
-                        # already spent; the saved clip's visible tail is the
-                        # resume fallback.
-                        print(
-                            "[FilmAuteurStudio] shot %s live tail unavailable "
-                            "(%s); using the saved clip"
-                            % (shot.get("id"), error)
-                        )
-                        live = False
-                if not live:
-                    # A resumed or single-shot run has no live latent: the
-                    # saved clip's visible tail is the only source.
-                    tail_frames = _load_video_frames(
-                        {"file": context_source.get("segment")}, base_w, base_h,
-                        last=context_frames,
-                        end_seconds=_cross_shot_end(context_source),
-                    )
-                if int(tail_frames.shape[0]) < 5:
-                    tail_frames = None
-                if tail_frames is not None:
-                    print(
-                        "[FilmAuteurStudio] shot %s carries shot %s's %d-frame tail"
-                        % (shot.get("id"), context_source.get("id"),
-                           int(tail_frames.shape[0]))
-                    )
-            except Exception as error:
-                print("[FilmAuteurStudio] cross-shot context skipped for shot %s: %s"
-                      % (shot.get("id"), error))
-                tail_frames = tail_audio = None
-            if tail_frames is not None and bool(settings.get("voice_continuity", True)):
-                try:
-                    if live:
-                        try:
-                            tail_audio = _tail_audio_context(
-                                live_av_latent, context_frames,
-                            )
-                        except Exception as error:
-                            print(
-                                "[FilmAuteurStudio] shot %s live voice tail "
-                                "unavailable (%s); using the saved clip"
-                                % (shot.get("id"), error)
-                            )
-                    if not live or tail_audio is None:
-                        audio = _load_segment_tail_audio(
-                            {"file": context_source.get("segment")},
-                            context_frames / 24.0,
-                            end_seconds=_cross_shot_end(context_source),
-                        )
-                        tail_audio = _encode_tail_audio(audio_vae, audio)
-                    if tail_audio is not None:
-                        print(
-                            "[FilmAuteurStudio] shot %s carries shot %s's voice tail"
-                            % (shot.get("id"), context_source.get("id"))
-                        )
-                except Exception as error:
-                    print("[FilmAuteurStudio] cross-shot voice skipped for shot %s: %s"
-                          % (shot.get("id"), error))
-                    tail_audio = None
+        if chain_frames and (tail_frames is not None or tail_audio is not None):
+            # The latent chain already carries the previous clip's picture and
+            # sound. Attaching the same tail again would double its rows and
+            # invite H3 to copy the old take instead of continuing it.
+            print(
+                "[FilmAuteurStudio] shot %s: the latent chain replaces the "
+                "picture tail reference" % shot.get("id")
+            )
+            tail_frames = tail_audio = None
         has_refs = refs is not None
         has_videos = ref_videos is not None
         has_audio_refs = ref_audios is not None
@@ -14474,6 +16076,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 voice_continuity=bool(settings.get("voice_continuity", True)),
                 cross_shot_video_reference=tail_frames,
                 cross_shot_video_audio=tail_audio,
+                cross_shot_stills=tail_stills,
+                chain_video_latent=chain_video,
+                chain_audio_latent=chain_audio,
+                chain_tail_fallback=chain_tail_fallback,
                 audio_drive=audio_drive,
                 drive_audio=(
                     _slice_drive_audio(
@@ -14634,7 +16240,8 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         finally:
             frames = positive = latent = sampled = shot_audio = None
             refs = ref_videos = ref_audios = keyframe = None
-            tail_frames = tail_audio = None
+            tail_frames = tail_audio = tail_stills = None
+            chain_video = chain_audio = None
             _release_generation_memory()
         project["assets"] = assets
         _publish_project(node_id, project)
@@ -17953,6 +19560,11 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                 still_prompt = _empty_location_prompt(
                     _location_still_prompt(location_prompt)
                 )
+                # An exterior place gets its own reverse-view prompt and its
+                # own cache tag, so a saved interior or old near-copy reverse
+                # still is rebuilt while interior caches stay valid.
+                exterior = _place_is_exterior(entry.get("name"), still_prompt)
+                room_view_signature = "room-view-v3-pano"
                 cached = _cached_location_for_time(
                     old_lists.get("location_list") or [], entry,
                 )
@@ -18007,7 +19619,9 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                             str(LOCATION_REFERENCE_SELECT_EVERY_NTH),
                             str(LOCATION_REFERENCE_SKIP_FIRST_IMAGES),
                             LOCATION_PIPELINE,
-                            "location-still-prompt-v1",
+                            "location-still-prompt-v1", room_view_signature,
+                            "environment-pack-v1",
+                            str(bool(settings.get("room_views", True))),
                             str(settings.get("ref_image_size") or "mixed"),
                             str(settings.get("ref_alpha") or "off"),
                         )),
@@ -18038,7 +19652,9 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                         str(LOCATION_REFERENCE_SKIP_FIRST_IMAGES),
                         _hash_text(project_path),
                         LOCATION_PIPELINE,
-                        "location-still-prompt-v1",
+                        "location-still-prompt-v1", room_view_signature,
+                        "environment-pack-v1",
+                        str(bool(settings.get("room_views", True))),
                         str(settings.get("ref_image_size") or "mixed"),
                         str(settings.get("ref_alpha") or "off"),
                     )))
@@ -18099,6 +19715,136 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                         "[FilmAuteurStudio] location %s: still saved to %s"
                         % (entry["name"], still_asset["file"])
                     )
+                    pano_asset = pano_depth_asset = None
+                    pano_images = pano_depth_images = None
+                    try:
+                        pano_prompt = _location_panorama_prompt(
+                            still_prompt, exterior=exterior,
+                        )
+                        print(
+                            "[FilmAuteurStudio] location %s: 2:1 environment "
+                            "panorama from the saved still" % entry["name"]
+                        )
+                        if use_h3_image:
+                            pano_images = _run_h3_image_pass(
+                                model=image_model, clip=clip, vae=image_vae,
+                                prompt=pano_prompt, refs=images,
+                                seed=still_seed + 2, settings=settings,
+                                size=LOCATION_PANO_SIZE, dlss=False,
+                            )
+                        else:
+                            pano_images, _pano_positive = _run_image_pass(
+                                model=image_model, clip=clip, vae=image_vae,
+                                audio_vae=audio_vae, prompt=pano_prompt,
+                                mode="reference", refs=images,
+                                ref_alpha=location_ref_alpha,
+                                ref_image_size=str(settings.get("ref_image_size") or "mixed"),
+                                seed=still_seed + 2, steps=steps,
+                                sampler_name=sampler_name, scheduler=scheduler,
+                                aspect_ratio=LOCATION_PANO_ASPECT,
+                                megapixels=1.0,
+                            )
+                        pano_asset = _save_image_asset(
+                            node_id, pano_images, "location_views", index,
+                            "%s environment panorama" % entry["name"],
+                            created_files=created_files, project_path=project_path,
+                        )
+                        depth_prompt = _location_panorama_depth_prompt()
+                        if use_h3_image:
+                            pano_depth_images = _run_h3_image_pass(
+                                model=image_model, clip=clip, vae=image_vae,
+                                prompt=depth_prompt, refs=pano_images,
+                                seed=still_seed + 3, settings=settings,
+                                size=LOCATION_PANO_SIZE, dlss=False,
+                            )
+                        else:
+                            pano_depth_images, _depth_positive = _run_image_pass(
+                                model=image_model, clip=clip, vae=image_vae,
+                                audio_vae=audio_vae, prompt=depth_prompt,
+                                mode="reference", refs=pano_images,
+                                ref_alpha=location_ref_alpha,
+                                ref_image_size=str(settings.get("ref_image_size") or "mixed"),
+                                seed=still_seed + 3, steps=steps,
+                                sampler_name=sampler_name, scheduler=scheduler,
+                                aspect_ratio=LOCATION_PANO_ASPECT,
+                                megapixels=1.0,
+                            )
+                        pano_depth_asset = _save_image_asset(
+                            node_id, pano_depth_images, "location_views", index,
+                            "%s environment depth" % entry["name"],
+                            created_files=created_files, project_path=project_path,
+                        )
+                        print(
+                            "[FilmAuteurStudio] location %s: environment pack "
+                            "saved (%s, %s)"
+                            % (entry["name"], pano_asset["file"],
+                               pano_depth_asset["file"])
+                        )
+                    except Exception as error:
+                        print(
+                            "[FilmAuteurStudio] location %s: environment pack "
+                            "failed (%s); the still and video are kept"
+                            % (entry["name"], error)
+                        )
+                    room_view_file = room_view_url = ""
+                    if bool(settings.get("room_views", True)):
+                        room_images = None
+                        try:
+                            if pano_images is not None:
+                                room_images = _reverse_view_from_panorama(
+                                    pano_images,
+                                )
+                                print(
+                                    "[FilmAuteurStudio] location %s: reverse "
+                                    "view cut 180 degrees from the panorama"
+                                    % entry["name"]
+                                )
+                            else:
+                                room_prompt = _room_view_prompt(
+                                    still_prompt, exterior=exterior,
+                                )
+                                print(
+                                    "[FilmAuteurStudio] location %s: reverse empty "
+                                    "view from the saved still" % entry["name"]
+                                )
+                                if use_h3_image:
+                                    room_images = _run_h3_image_pass(
+                                        model=image_model, clip=clip, vae=image_vae,
+                                        prompt=room_prompt, refs=images,
+                                        seed=still_seed + 1, settings=settings,
+                                        aspect_ratio=aspect_ratio,
+                                    )
+                                else:
+                                    room_images, _room_positive = _run_image_pass(
+                                        model=image_model, clip=clip, vae=image_vae,
+                                        audio_vae=audio_vae, prompt=room_prompt,
+                                        mode="reference", refs=images,
+                                        ref_alpha=location_ref_alpha,
+                                        ref_image_size=str(settings.get("ref_image_size") or "mixed"),
+                                        seed=still_seed + 1, steps=steps,
+                                        sampler_name=sampler_name, scheduler=scheduler,
+                                        aspect_ratio=aspect_ratio, megapixels=megapixels,
+                                    )
+                            room_asset = _save_image_asset(
+                                node_id, room_images, "location_views", index,
+                                "%s reverse" % entry["name"],
+                                created_files=created_files, project_path=project_path,
+                            )
+                            room_view_file = room_asset["file"]
+                            room_view_url = room_asset["url"]
+                            print(
+                                "[FilmAuteurStudio] location %s: reverse view "
+                                "saved to %s" % (entry["name"], room_view_file)
+                            )
+                        except Exception as error:
+                            print(
+                                "[FilmAuteurStudio] location %s: reverse view "
+                                "failed (%s); the main view is used alone"
+                                % (entry["name"], error)
+                            )
+                        finally:
+                            room_images = None
+                    pano_images = pano_depth_images = None
                     keyframes = _keyframes_from_still(images)
                     images = positive = refs = None
                     _release_generation_memory()
@@ -18139,6 +19885,17 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                     asset["reference_skip_first"] = LOCATION_REFERENCE_SKIP_FIRST_IMAGES
                     asset["image_file"] = still_asset["file"]
                     asset["image_url"] = still_asset["url"]
+                    if room_view_file:
+                        asset["room_view_file"] = room_view_file
+                        asset["room_view_url"] = room_view_url
+                    if pano_asset is not None:
+                        asset["env_pano_file"] = pano_asset["file"]
+                        asset["env_pano_url"] = pano_asset["url"]
+                        asset["env_pano_yaw"] = 0.0
+                        asset["environment_pack"] = "equirect-v1"
+                    if pano_depth_asset is not None:
+                        asset["env_depth_file"] = pano_depth_asset["file"]
+                        asset["env_depth_url"] = pano_depth_asset["url"]
                     asset["pipeline"] = LOCATION_PIPELINE
                     asset["hash"] = digest
                     if use_h3_image:
@@ -18155,6 +19912,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                 finally:
                     frames = filtered = refs = keyframes = None
                     images = positive = None
+                    pano_images = pano_depth_images = None
                     _release_generation_memory()
             if entries or force_references:
                 staged["location_list"] = generated
@@ -21632,8 +23390,15 @@ def _register_routes():
                     {"error": "shot is required"}, status=400,
                 )
             assets, stored = _blocking_route_context(body)
+            previous = shot.get("previous") if isinstance(shot.get("previous"), dict) else body.get("previous")
+            previous_heading = str(
+                shot.get("previous_heading") or body.get("previous_heading") or ""
+            )
             try:
-                payload = _blocking_initial_payload(shot, assets, stored)
+                payload = _blocking_initial_payload(
+                    shot, assets, stored,
+                    previous=previous, previous_heading=previous_heading,
+                )
             except ValueError as error:
                 return web.json_response({"error": str(error)}, status=400)
             except RuntimeError as error:
@@ -21658,8 +23423,15 @@ def _register_routes():
                     {"error": "shot and blocking are required"}, status=400,
                 )
             assets, stored = _blocking_route_context(body)
+            previous = shot.get("previous") if isinstance(shot.get("previous"), dict) else body.get("previous")
+            previous_heading = str(
+                shot.get("previous_heading") or body.get("previous_heading") or ""
+            )
             try:
-                payload = _blocking_migrate_payload(shot, blocking, assets, stored)
+                payload = _blocking_migrate_payload(
+                    shot, blocking, assets, stored,
+                    previous=previous, previous_heading=previous_heading,
+                )
             except ValueError as error:
                 return web.json_response({"error": str(error)}, status=400)
             except Exception as error:
@@ -21732,7 +23504,7 @@ def _register_routes():
                     None, _blocking_regenerate_job,
                     shots, assets, stored, llm,
                     str(body.get("story_beats") or ""),
-                    node_id,
+                    node_id, str(body.get("job_id") or ""),
                 )
             except ValueError as error:
                 return web.json_response({"error": str(error)}, status=400)
@@ -21782,6 +23554,10 @@ def _register_routes():
                 "blocking_llm": body.get("blocking_llm"),
                 "text_clip": body.get("text_clip"),
             })
+            previous = shot.get("previous") if isinstance(shot.get("previous"), dict) else body.get("previous")
+            previous_heading = str(
+                shot.get("previous_heading") or body.get("previous_heading") or ""
+            )
             # A stop from an older rebuild belongs to that rebuild, not this
             # one: start this job with a clear stop.
             _BLOCKING_CANCEL.clear()
@@ -21794,6 +23570,7 @@ def _register_routes():
                     None, _blocking_retry_job,
                     shot, assets, stored, llm,
                     str(body.get("story_beats") or ""), node_id,
+                    previous, previous_heading,
                 )
             except ValueError as error:
                 return web.json_response({"error": str(error)}, status=400)
@@ -22352,8 +24129,10 @@ def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.
     from .nodes_writing import ScreenplayFormatterNode
     from .nodes_previz import (
         _apply_beat_timing, _apply_end_state_continuity,
-        _apply_screen_continuity, _same_location, _separate_marks,
-        blocking_llm_prompt, enforce_shot_framing, scene_from_llm,
+        _apply_screen_continuity, _hide_unmentioned_blockers,
+        _same_location, _separate_marks,
+        blocking_llm_prompt, enforce_shot_framing, environment_from_prompt,
+        repair_generated_scene, scene_from_llm,
     )
 
     writer = ScreenplayFormatterNode()
@@ -22372,6 +24151,10 @@ def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.
             raise RuntimeError("no Local: text model is available")
         reply = writer._call_clip_api(prompt, clip)
     scene = scene_from_llm(reply, cast=cast)
+    # A text model can invent a yellow sky or grey foliage; the ambient
+    # palette is the builder's, not the reply's, so Blocking and the ControlNet
+    # guide match the place the offline builder and the shot words describe.
+    scene["env"] = environment_from_prompt(text, cast=cast, heading=heading)
     objects = scene.get("objects") or []
     _apply_beat_timing(objects, beats, duration)
     if _same_location(heading, previous_heading):
@@ -22398,11 +24181,21 @@ def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.
     # own words name is kept.
     _separate_marks(objects, text=text)
     scene["objects"] = objects
+    # The same staging rules the offline builder applies: carry an actor's
+    # height from the previous shot, support it, stage a forgotten cast prop,
+    # remove a ground duplicate, and hide an unnamed piece over the subject.
+    repair_generated_scene(
+        scene, text, cast=cast, previous=previous,
+        heading=heading, previous_heading=previous_heading,
+    )
     # A text model picks its own lens: an "extreme wide" came back at 40
     # degrees on a 20 metre mark while the shot list asked for 55 at 14. The
     # named size is the shot list's framing, so it is written over the reply's
     # camera while the reply's staging and move stay as staged.
-    scene = enforce_shot_framing(scene, camera)
+    scene = enforce_shot_framing(
+        scene, camera, beats=beats, duration=duration,
+    )
+    _hide_unmentioned_blockers(scene, text)
     return scene
 
 
@@ -22457,7 +24250,9 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
             flush=True,
         )
     try:
-        from .nodes_previz import _shot_location, scene_from_prompt
+        from .nodes_previz import (
+            _shot_location, scene_from_prompt, settle_blocking_cut_camera,
+        )
     except Exception as error:
         raise RuntimeError("blocking previz is unavailable: %s" % error)
     # Props travel too: a caps prop name followed by an action verb ("CHAIR
@@ -22478,7 +24273,7 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
     mode = str(settings.get("mode") or "off").strip().lower()
     if mode in ("clip", "ollama"):
         try:
-            return _blocking_scene_from_text_model(
+            scene = _blocking_scene_from_text_model(
                 text, cast, settings,
                 camera=_single_camera_move(shot.get("camera")),
                 duration=duration, beats=beats,
@@ -22487,6 +24282,17 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
                 previous_heading=str(shot.get("previous_heading") or ""),
                 layout=shot.get("scene_layout"),
             )
+            _attach_location_environment(
+                scene, assets, _shot_location(str(shot.get("heading") or "")),
+                _shot_time_of_day(shot),
+            )
+            settle_blocking_cut_camera(
+                scene, camera=_single_camera_move(shot.get("camera") or ""),
+                previous=shot.get("previous"),
+                heading=str(shot.get("heading") or ""),
+                previous_heading=str(shot.get("previous_heading") or ""),
+            )
+            return scene
         except Exception as error:
             if _is_interrupt(error):
                 # A stop is not a parse failure: the caller must end the job,
@@ -22496,7 +24302,7 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
                 "[FilmAuteurStudio] blocking parse failed (%s); "
                 "using the offline builder." % error
             )
-    return scene_from_prompt(
+    scene = scene_from_prompt(
         text,
         duration=duration,
         camera=_single_camera_move(shot.get("camera")),
@@ -22510,6 +24316,17 @@ def _generated_blocking_scene(shot, assets=None, stored=None, llm=None,
         layout=shot.get("scene_layout"),
         plate=plate,
     )
+    _attach_location_environment(
+        scene, assets, _shot_location(str(shot.get("heading") or "")),
+        _shot_time_of_day(shot),
+    )
+    settle_blocking_cut_camera(
+        scene, camera=_single_camera_move(shot.get("camera") or ""),
+        previous=shot.get("previous"),
+        heading=str(shot.get("heading") or ""),
+        previous_heading=str(shot.get("previous_heading") or ""),
+    )
+    return scene
 
 
 def _initial_blocking_scene(shot, assets=None, stored=None):
@@ -22545,18 +24362,32 @@ def _blocking_route_context(body):
     return assets, _normalise_subject_labels(body.get("subject_labels"))
 
 
-def _blocking_initial_payload(shot, assets=None, stored=None):
+def _blocking_previous_context(shot, previous=None, previous_heading=""):
+    """The previous shot's scene and heading for a single-shot rebuild."""
+    record = dict(shot) if isinstance(shot, dict) else {}
+    if not isinstance(record.get("previous"), dict) and isinstance(previous, dict):
+        record["previous"] = previous
+    if not str(record.get("previous_heading") or "").strip() and previous_heading:
+        record["previous_heading"] = str(previous_heading)
+    return record
+
+
+def _blocking_initial_payload(shot, assets=None, stored=None,
+                              previous=None, previous_heading=""):
     """The Reset route's answer for one shot.
 
     The route rebuilds the shot's generated setup, so it takes the project's
     lists and label map too: a shot whose prompt has no definitions keeps the
-    names the writer gave its labels.
+    names the writer gave its labels. The previous shot's scene and heading
+    travel with it so the rebuilt camera keeps a new side across the cut.
     """
+    shot = _blocking_previous_context(shot, previous, previous_heading)
     scene = _initial_blocking_scene(shot, assets, stored)
     payload = {
         "scene": scene,
         "prompt": _shot_blocking_prompt(shot, stored),
         "fingerprints": _scene_fingerprints(scene),
+        "version": BLOCKING_SCENE_VERSION,
     }
     beats = _shot_beat_line(shot, shot.get("story_beats"), shot.get("shot_count"))
     if beats:
@@ -22564,32 +24395,35 @@ def _blocking_initial_payload(shot, assets=None, stored=None):
     return payload
 
 
-def _blocking_migrate_payload(shot, blocking, assets=None, stored=None):
+def _blocking_migrate_payload(shot, blocking, assets=None, stored=None,
+                              previous=None, previous_heading=""):
     """The migrate route's answer: one shot's blocking record after an upgrade.
 
     The upgrade regenerates a scene from the shot text, so the project's lists
-    and label map are passed with it or the rebuilt scene loses its cast.
+    and label map are passed with it or the rebuilt scene loses its cast. The
+    previous shot's scene and heading keep the rebuilt camera on a new side.
     """
     if not isinstance(shot, dict) or not isinstance(blocking, dict):
         raise ValueError("shot and blocking are required")
-    record = dict(shot)
+    record = _blocking_previous_context(shot, previous, previous_heading)
     record["blocking"] = blocking
     _ensure_shot_blocking([record], assets, stored)
     return {"blocking": record.get("blocking") or blocking}
 
 
 def _blocking_retry_payload(shot, assets=None, stored=None, llm=None,
-                           story_beats=""):
+                           story_beats="", previous=None, previous_heading=""):
     """One shot's setup, built again from its own text.
 
     The retry is the small door beside Generate Camera Setups: only this shot
     is restaged, so a shot that came out wrong is fixed without touching the
     rest of the film. A shot without an id cannot be put back, so it is
-    refused instead of guessed at.
+    refused instead of guessed at. The previous shot's scene and heading
+    travel with it so the rebuilt camera keeps a new side across the cut.
     """
     if not isinstance(shot, dict) or not str(shot.get("id") or "").strip():
         raise ValueError("a shot with an id is required")
-    record = dict(shot)
+    record = _blocking_previous_context(shot, previous, previous_heading)
     record.pop("blocking", None)
     # The whole-film beat sheet needs the film's shot count to find this
     # shot's block. A retry sends one shot, so resolve its line here and store
@@ -22613,7 +24447,8 @@ def _blocking_retry_payload(shot, assets=None, stored=None, llm=None,
 
 
 def _blocking_retry_job(shot, assets=None, stored=None, llm=None,
-                        story_beats="", node_id=""):
+                        story_beats="", node_id="", previous=None,
+                        previous_heading=""):
     """Rebuild one shot's blocking after the job already running.
 
     The retry asks the server directly, outside ComfyUI's prompt queue, so it
@@ -22628,6 +24463,7 @@ def _blocking_retry_job(shot, assets=None, stored=None, llm=None,
         try:
             payload = _blocking_retry_payload(
                 shot, assets, stored, llm, story_beats,
+                previous=previous, previous_heading=previous_heading,
             )
             # A Stop pressed during the parse keeps this shot's setup: no
             # half-built setup goes back, exactly as a stopped rebuild does.
@@ -22639,7 +24475,7 @@ def _blocking_retry_job(shot, assets=None, stored=None, llm=None,
 
 
 def _blocking_regenerate_job(shots, assets=None, stored=None, llm=None,
-                             story_beats="", node_id=""):
+                             story_beats="", node_id="", job_id=""):
     """Rebuild blocking as one job, after the job already running.
 
     The Blocking tab asks the server directly, outside ComfyUI's prompt queue,
@@ -22647,6 +24483,8 @@ def _blocking_regenerate_job(shots, assets=None, stored=None, llm=None,
     This waits for the running job and holds the next one back until it ends.
     ``node_id`` lets the tab's corner pill name the rebuild as the next
     process while it waits, and as the running one once it holds the lock.
+    Each setup is also published under ``job_id`` as soon as it is built, so
+    the Blocking tab fills its bins during the run instead of after it.
     """
     with _JOB_LOCK:
         if _BLOCKING_CANCEL.is_set():
@@ -22659,13 +24497,15 @@ def _blocking_regenerate_job(shots, assets=None, stored=None, llm=None,
             return _blocking_regenerate_payload(
                 shots, assets, stored, llm, story_beats,
                 cancelled=_BLOCKING_CANCEL.is_set,
+                node_id=node_id, job_id=job_id,
             )
         finally:
             _publish_blocking_job("idle", node_id)
 
 
 def _blocking_regenerate_payload(shots, assets=None, stored=None, llm=None,
-                                 story_beats="", cancelled=None):
+                                 story_beats="", cancelled=None,
+                                 node_id="", job_id=""):
     """Reset every shot's blocking setup, then build it again.
 
     The Blocking tab's Generate Camera Setups button sends the whole shot list in story
@@ -22696,10 +24536,17 @@ def _blocking_regenerate_payload(shots, assets=None, stored=None, llm=None,
         raise ValueError("shots with ids are required")
     if cancelled and cancelled():
         return {"cancelled": True, "shots": []}
+
+    def publish_shot(shot, blocking, position=0, total=0):
+        _publish_blocking_shot(
+            node_id, shot, blocking, position, total, job_id=job_id,
+        )
+
     _ensure_shot_blocking(
         records, assets, stored, llm,
         story_beats=str(story_beats or "").strip() or None,
         cancelled=cancelled,
+        on_shot=publish_shot,
     )
     if cancelled and cancelled():
         # The stop landed mid-build. No setup goes back, so every shot keeps
@@ -22788,8 +24635,14 @@ def _merge_action_paths(scene, generated):
 #: text-model scene, and refreshes the camera of a staging edit whose keys
 #: were never touched. Version 7 carries each beat's facing from the last key,
 #: so a walk is not spun to camera between beats, and reads a falling hair or
-#: light as scenery instead of laying the actor down.
-BLOCKING_SCENE_VERSION = 7
+#: light as scenery instead of laying the actor down. Version 8 keeps an
+#: actor's carried elevation and its support, stages a forgotten cast prop,
+#: removes a ground duplicate, hides an unnamed piece over the subject, and
+#: attaches the place's equirectangular environment pack. Version 9 keeps a
+#: characterless set at a human eye-line aim, uses natural tree colors, and
+#: gives every location pack backdrop a fresh attach. Version 10 repairs
+#: saved camera moves and turns each same-place cut to a new camera side.
+BLOCKING_SCENE_VERSION = 11
 
 
 def _blocking_scene_edits(scene, fingerprints=None):
@@ -22868,6 +24721,36 @@ def _upgrade_blocking_scene(shot, blocking, assets=None, stored=None, llm=None,
             # still matches the baseline it was generated from is rebuilt.
             return False
     before = json.dumps(blocking, sort_keys=True, default=str)
+    if version in (9, 10) and _blocking_scene_untouched(scene, blocking):
+        # Version 9 and 10 saved scenes can carry defects from the old builder:
+        # a support hidden by the lens-clear pass, a tall stand-in through the
+        # actor's path, a low-angle camera dropped by the actor's absolute
+        # elevation, flattened push/pull moves, and a missed prone beat. Repair
+        # those in place instead of asking the text model to rebuild every
+        # untouched shot.
+        try:
+            from .nodes_previz import repair_saved_blocking_scene
+        except Exception:
+            repair_saved_blocking_scene = None
+        if repair_saved_blocking_scene is not None:
+            repaired = repair_saved_blocking_scene(
+                scene,
+                text=_shot_blocking_prompt(shot, stored),
+                camera=_single_camera_move(shot.get("camera") or ""),
+                cast=_blocking_cast(shot, assets, stored),
+                beats=_shot_beat_line(
+                    shot, shot.get("story_beats"), shot.get("shot_count"),
+                ),
+                duration=float(shot.get("duration") or 6.0),
+            )
+            blocking["scene"] = repaired
+            blocking.pop("edited", None)
+            blocking.pop("framing_stale", None)
+            blocking["built"] = "heuristic"
+            blocking["prompt"] = _shot_blocking_prompt(shot, stored)
+            blocking["version"] = BLOCKING_SCENE_VERSION
+            blocking.update(scene_fingerprints(repaired))
+            return json.dumps(blocking, sort_keys=True, default=str) != before
     generated = _generated_blocking_scene(
         shot, assets, stored, llm, progress=progress,
     )
@@ -23121,7 +25004,7 @@ def _shot_blocking(shot, stored=None, recorded_prompt=False, ghost_free=False):
 
 
 def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
-                          story_beats=None, cancelled=None):
+                          story_beats=None, cancelled=None, on_shot=None):
     """Give every shot its own blocking scene, built from its text.
 
     ``assets`` is the project's reference lists, used when a shot's prompt has
@@ -23134,6 +25017,11 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
     A missing or empty scene is filled here. A scene the Blocking tab made is
     kept exactly; an older generated scene is upgraded once by
     ``_upgrade_blocking_scene``, which keeps every edit it can detect.
+
+    ``on_shot`` is called as ``(shot, blocking, position, total)`` right after
+    a shot's setup is ready, and again if the final place-set pass changes
+    it. The queue and Generate Camera Setups use it to populate the Blocking
+    tab one shot at a time instead of waiting for the whole build.
     """
     try:
         from .nodes_previz import (
@@ -23158,6 +25046,17 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
     # holds the whole set, which every shot of the place receives.
     layouts = {}
     place_sets = {}
+
+    def notify(shot, blocking):
+        if not callable(on_shot) or not isinstance(blocking, dict):
+            return
+        try:
+            on_shot(shot, blocking, position, total)
+        except Exception as error:
+            print(
+                "[FilmAuteurStudio] blocking progress callback failed: %s"
+                % error
+            )
 
     def remember(place, scene, text):
         place_sets[place] = merge_scene_layout(
@@ -23220,9 +25119,36 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
                     raise
                 print("[FilmAuteurStudio] blocking upgrade failed: %s" % error)
             if isinstance(blocking.get("scene"), dict):
-                previous_scene = blocking["scene"]
+                scene = blocking["scene"]
+                untouched = _blocking_scene_untouched(scene, blocking)
+                try:
+                    changed = _attach_location_environment(
+                        scene, assets, place, _shot_time_of_day(shot),
+                    )
+                except Exception as error:
+                    print("[FilmAuteurStudio] location environment not attached: %s" % error)
+                    changed = False
+                if untouched:
+                    try:
+                        from .nodes_previz import settle_blocking_cut_camera
+                        if settle_blocking_cut_camera(
+                            scene,
+                            camera=_single_camera_move(shot.get("camera") or ""),
+                            previous=previous_scene,
+                            heading=str(shot.get("heading") or ""),
+                            previous_heading=previous_heading,
+                        ):
+                            changed = True
+                    except Exception as error:
+                        print("[FilmAuteurStudio] cut camera turn failed: %s" % error)
+                if changed and untouched:
+                    # An automatic environment and cut camera turn are part of
+                    # the generated baseline, not a director's edit.
+                    blocking.update(_scene_fingerprints(scene))
+                previous_scene = scene
                 previous_heading = str(shot.get("heading") or "")
-                remember(place, blocking["scene"], shot_text)
+                remember(place, scene, shot_text)
+                notify(shot, blocking)
             continue
         # A record can exist without a scene: an older publish, a shot the
         # editor opened before this builder ran, or a write that stored only
@@ -23262,6 +25188,7 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
         previous_scene = scene
         previous_heading = str(shot.get("heading") or "")
         remember(place, scene, shot_text)
+        notify(shot, record)
     # A place's whole set plays in every shot of that place. The loop builds
     # each shot in story order, so the first shot cannot know a prop that a
     # later shot of the same place names. The place's layout now holds them
@@ -23270,7 +25197,7 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
     # kept, so a close-up stays a close-up.
     if cancelled and cancelled():
         return
-    for shot in shots:
+    for position, shot in enumerate(shots, 1):
         if not isinstance(shot, dict):
             continue
         blocking = shot.get("blocking")
@@ -23286,6 +25213,7 @@ def _ensure_shot_blocking(shots, assets=None, stored=None, llm=None,
             continue
         if add_place_set(scene, layout, _shot_blocking_prompt(shot, stored)):
             blocking.update(_scene_fingerprints(scene))
+            notify(shot, blocking)
 
 
 def _scene_fingerprints(scene):
@@ -23421,7 +25349,38 @@ def _blocking_needs_upgrade(blocking):
     return _blocking_scene_untouched(blocking.get("scene"), blocking)
 
 
-def _queue_blocking_targets(action, settings, shots, stored=None):
+def _blocking_missing_location_backdrop(shot, blocking, assets):
+    """Whether a saved generated scene still lacks its place's backdrop.
+
+    A project can generate the location pack after the Blocking setup already
+    exists. That setup then has no backdrop to draw or to feed the depth map.
+    The queue re-targets it only when its place really has a panorama and the
+    scene carries no backdrop of its own; a manual backdrop is never touched.
+    """
+    if not isinstance(assets, dict) or not isinstance(blocking, dict):
+        return False
+    if str(blocking.get("built") or "") != "heuristic":
+        return False
+    scene = blocking.get("scene")
+    if not isinstance(scene, dict):
+        return False
+    env = scene.get("env") if isinstance(scene.get("env"), dict) else {}
+    backdrop = env.get("backdrop") if isinstance(env.get("backdrop"), dict) else {}
+    if str(backdrop.get("image") or "").strip():
+        return False
+    try:
+        from .nodes_previz import _shot_location
+    except Exception:
+        return False
+    place = _shot_location(str((shot or {}).get("heading") or ""))
+    plate = _place_plate_asset(assets, place, _shot_time_of_day(shot or {}))
+    return bool(
+        isinstance(plate, dict)
+        and str(plate.get("env_pano_file") or "").strip()
+    )
+
+
+def _queue_blocking_targets(action, settings, shots, stored=None, assets=None):
     """The shots a whole-film queue must stage before it renders them.
 
     Blocking is built by the Blocking tab and by a Queue all with Enable
@@ -23440,7 +25399,10 @@ def _queue_blocking_targets(action, settings, shots, stored=None):
         if not str(shot.get("id") or "").strip():
             continue
         blocking = _shot_blocking(shot, stored)
-        if blocking is not None and not _blocking_needs_upgrade(blocking):
+        if (blocking is not None
+                and not _blocking_needs_upgrade(blocking)
+                and not _blocking_missing_location_backdrop(
+                    shot, blocking, assets)):
             continue
         targets.append(shot)
     return targets

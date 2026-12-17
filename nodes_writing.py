@@ -2172,7 +2172,7 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 1. Universal Exact Entity Naming (CRITICAL): Always use the EXACT, verbatim registry NAME of every character, prop and location. Never use nicknames, truncated names, plurals or aliases (if a character is named "JOHN DOE", never write "John", "Johnny", "Doe" or "the detective" for them).
 2. Production Brief Mindset: Treat the generation like a professional production brief. Translate abstract adjectives (e.g., "she looks confident") into explicit, observable physical behaviors (e.g., "she walks steadily, maintaining eye contact, and straightens her jacket").
 3. Character Presence: List in `characters` EVERY registered character who is visible or audible on-screen in the shot. A character present in a scene stays listed in every consecutive shot of that scene unless an explicit action line removes them.
-4. Prop Selection: List in `props` only registered props that are clearly visible in the frame of this shot. Do not list a prop that is merely mentioned in passing: every listed asset is defined and tracked in that shot's brief, so list only what the camera actually sees.
+4. Prop Selection: List in `props` only registered props that are clearly visible in the frame of this shot. Do not list a prop that is merely mentioned in passing: every listed asset is defined and tracked in that shot's brief, so list only what the camera actually sees. Write every listed prop's EXACT registry NAME in `action` and `continuity` wherever it appears on screen; never swap that name for a lowercase or partial description (write "an ornate brass SWEET-SENSE COMPASS", not "an ornate brass compass").
 5. Location: Set `location` to the one registered location where the shot takes place (empty string if none fits).
 6. Extended 7-Shot Bidirectional Context & Continuity: For every shot N, evaluate a 7-shot sliding window: the 3 preceding shots (N-3, N-2, N-1) AND the 3 upcoming shots (N+1, N+2, N+3). Ensure visual continuity of lighting, environmental tone, character trajectory, camera vector alignment and action momentum across the whole sequence.
 7. Subject Persistence & Positional Locking:
@@ -2182,10 +2182,14 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 8. Zero Meta-References (CRITICAL): never refer to other shots by number and never write "as seen in Shot 1". In `action` and `continuity`, explicitly state every active character's posture, spatial coordinates and the lighting condition so each shot is unambiguous.
 9. One Shot = One Continuous Take: describe no timestamps, cuts or dissolves inside a shot; a cut starts a new shot.
 10. On-Screen Text Rule: any text readable on screen (signs, labels, banners, UI) must be enclosed in standard English double quotes inside `action` and enumerated exactly.
-11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Inside the quotes write the character's real name, never a `<Subject N>` label: a name that is only spoken is not a person in the frame. Keep dialogue within about 2.5 words per second of the shot duration. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
+11. Spoken Dialogue: record every spoken line verbatim in `action` as `SPEAKER NAME says in <delivery>: "line"`; for narration over a silent on-screen character write `in an off-screen voiceover`. Inside the quotes write the character's real name, never a `<Subject N>` label: a name that is only spoken is not a person in the frame. H3 speaks at a near-fixed pace and does not stretch a line to fill the shot: allow about 0.30 seconds per word, plus about 1.2 seconds for each change of speaker and 1 second at the end. If the words do not fit the shot duration, shorten the line or ask for a longer shot; do not pad the pause. Every spoken line belongs to exactly ONE shot: write it only in the shot where it is delivered and never repeat it in the shots that lead into or react to it.
 12. Fixed vs Variable Mapping: begin `continuity` with `FIXED:` (the assets, postures, positions and lighting that must remain consistent, including those carried over from the 3 preceding shots) followed by `VARIABLE:` (what changes in this shot, including what the 3 following shots will expect). Write each half as shot-local state a camera can see (posture, position in frame, wardrobe state, prop in hand, light direction, screen direction) in about 25 words; never restate an asset's face, hair, body or build, because appearance lives in the subject definitions.
-13. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
-14. Dynamic Shot Duration: set `duration_seconds` to an integer of at least @@MIN@@ seconds, proportional to the visual action and spoken dialogue. There is no maximum duration; do not truncate a shot or dialogue to fit a time cap. Target roughly 60 seconds per formatted screenplay page (about 55 screenplay lines), with dialogue paced at a natural speaking rate and holds/actions allowed time as needed.
+13. Spatial Continuity Field (CRITICAL): end every `action` with `Spatial continuity: at the first frame <posture, position, screen side and prop state>; by the last frame <the same, after this shot's action>.` Name concrete, visible facts: sitting or standing, where each person is in the frame, which side of the furniture, what each hand holds and whether a door is open or shut. The software reads this sentence into the shot's start and end arrangement, so a later shot can inherit the real ending instead of guessing it.
+14. Acting Rules: give each person ONE basic mood per scene and keep it; when in doubt, quieter. Write one small behaviour per line, not a list of gestures. In a marked emotional moment write the reaction in order (eyes first, then head or lips) and add one quiet breath to the sound, never in ordinary talk or wide shots. Give listeners a calm task: lips closed, eyes on the speaker, hands still or busy.
+15. Eyelines and Screen Sides: two people in conversation stand opposite each other and both cameras stay on the SAME side of the line between them, so each person keeps the same screen side across the cut. State where the partner's eyes are when one sits and the other stands. Never let a cut mirror the room or swap two people's sides.
+16. Continuous Runs: a continuous run in one place opens on its widest useful shot and, when possible, ends on a wide view that shows people and props. Close-ups happen inside the run. A new place or a clear time jump gets a hard cut and its own opening picture; never insert a separately staged shot into the middle of a continuous run.
+17. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
+18. Dynamic Shot Duration: set `duration_seconds` to an integer of at least @@MIN@@ seconds, proportional to the visual action and spoken dialogue. There is no maximum duration; do not truncate a shot or dialogue to fit a time cap. Target roughly 60 seconds per formatted screenplay page (about 55 screenplay lines), with dialogue paced at a natural speaking rate and holds/actions allowed time as needed.
 
 # Output Format (STRICT)
 Output EXACTLY ONE single-line JSON object per shot, in screenplay order, and nothing else:
@@ -2215,11 +2219,14 @@ Write each asset's EXACT registry NAME in UPPERCASE every time you refer to it; 
 1. One line per shot, formatted `[Shot N] [00:00.000] first beat [00:01.000] second beat ...`. Timestamps are shot-local (every shot restarts at 00:00), written as `[MM:SS.mmm]`, strictly ascending, and inside that shot's `duration_seconds`. Never write an end timestamp: each beat runs until the next beat or the end of the shot.
 2. The first beat of every shot MUST start at `[00:00.000]`.
 3. Split the shot into beats of roughly two to three seconds: about one beat per 2-3 seconds of duration (a 5-second shot gets 2-3 beats, a 12-second shot 4-6). Each beat is one observable action clause of roughly 8-20 words in present tense: what an asset does, where it moves, and the intention or feeling that drives it (a breath before a line, a weight shift, a beat of hesitation, a glance). Never re-state a pose an earlier beat already holds: describe the change or the sustained behaviour instead.
-4. Beats are micro-direction inside ONE continuous shot: never write timestamps in the prose, never mention shots or cuts, never write "the camera cuts to", and do not repeat camera moves the `camera` field already covers.
+4. Beats are micro-direction inside ONE continuous shot: never write timestamps in the prose, never mention shots or cuts, never write "the camera cuts to", and do not repeat camera moves the `camera` field already covers. Use 1 to 12 beats, and prefer a few connected actions over a checklist.
 5. Name the assets on screen on the first beat of the shot and whenever a beat changes who is acting; a beat that continues the same action does not need to repeat every name. Describe positions as explicit spatial relationships (e.g., "at frame-left"), and keep postures and positions consistent with the neighboring beats.
 6. Dialogue: write each spoken line verbatim inside its beat as `SPEAKER NAME says: "exact line"`; for a voiceover write `SPEAKER NAME says in an off-screen voiceover: "exact line"` and, if the speaker is visible on screen, add "while their lips remain completely closed" right after the line. Inside the quotes write the speaker's and any named person's real name, never a `<Subject N>` label: a name that is only spoken is not a person on screen. The software converts these to the official speaker-ID syntax. Keep the same speaker spelled the same way every time. Each line is delivered exactly once in the whole sequence: never repeat it in another shot's beats and never anticipate it before its own shot.
 7. Any text readable on screen goes in standard English double quotes, spelled exactly.
 8. Never refer to other shots by number and never use the vertical bar character.
+9. Continuity between beats: link each action to the balance, distance and state the beat before produced. Do not reset everyone into a neutral pose between actions, and do not repeat the shot's opening position in a later beat unless the action returns there.
+10. Acting: one small behaviour per line. Give each person one basic mood per scene and keep it; when in doubt, quieter. In an emotional moment write the reaction as it unfolds (eyes first, then head or lips), with one or two small signs only. Give listeners a calm task: lips closed, eyes on the speaker, hands still or busy.
+11. A beat shows only what a camera can see or a microphone can hear in this shot. Do not explain backstory, motive or a feeling that no visible action carries.
 
 # Output Format (STRICT)
 Exactly one line per shot in the form `[Shot N] [00:00.000] beat [00:01.000] beat`, nothing else (no headers, no markdown, no commentary).
@@ -2456,7 +2463,7 @@ def _asset_summary(asset, max_words=35):
         # A character keeps one fixed identity string: it is the sentence every shot
         # repeats, so it must not be cut down to a caller's word budget.
         return _canonical_identity(asset, max(50, int(max_words) + 15))
-    d = asset.get("description", "")
+    d = str(asset.get("description") or "")
     text = ""
     if asset["kind"] == KIND_PROP:
         f = _parse_fields(d, PROP_FIELD_KEYS)
@@ -2465,10 +2472,28 @@ def _asset_summary(asset, max_words=35):
         text = "; ".join(p.strip(" .") for p in parts if p.strip(" ."))
     elif asset["kind"] == KIND_LOCATION:
         f = _parse_fields(d, LOCATION_FIELD_KEYS)
-        parts = [f.get(k, "") for k in ("style & era", "scale & layout", "color palette", "lighting & atmosphere")]
+        # A location definition is the set the whole shot is built from. Its
+        # palette, dressing and condition are not optional tail words: cutting
+        # the summary at a word budget dropped the last field mid-sentence
+        # ("...and a soft."). Keep every field whole and let the caller's
+        # budget apply only to characters and props.
+        parts = [
+            f.get(k, "") for k in (
+                "style & era", "scale & layout", "color palette",
+                "lighting & atmosphere", "key props & set dressing",
+                "condition & traits",
+            )
+        ]
         text = "; ".join(p.strip(" .") for p in parts if p.strip(" ."))
+        if text.strip():
+            return text.strip()
     if not text.strip():
         text = d
+    if asset["kind"] == KIND_LOCATION and text.strip():
+        # A location whose fields did not parse still keeps its whole
+        # description: a word budget must not cut the palette or the last
+        # set-dressing sentence off the prompt.
+        return text.strip()
     return _short_desc(text, max_words)
 
 
