@@ -205,11 +205,51 @@ const audioLaneTop = (project, index = 0) => LANE_TOP
   + videoTrackCount(project) * (LANE_H + TRACK_GAP)
   + Math.max(0, index) * (AUDIO_LANE_H + 8);
 const timelineCanvasHeight = (project) => audioLaneTop(project, audioTrackCount(project) - 1) + AUDIO_LANE_H + 10;
+// The left rail beside each lane holds only the eye or speaker button, so the
+// lane itself starts at PAD and the clip time axis is unchanged.
+const trackIndexList = (value) => {
+  if (!Array.isArray(value)) return [];
+  const picked = new Set();
+  for (const item of value) {
+    const index = Math.trunc(Number(item));
+    if (Number.isInteger(index) && index >= 0 && index < MAX_TRACKS) picked.add(index);
+  }
+  return [...picked].sort((left, right) => left - right);
+};
+const videoTrackHidden = (project, index) => trackIndexList(project?.hidden_video_tracks).includes(index);
+const audioTrackMuted = (project, index) => trackIndexList(project?.muted_audio_tracks).includes(index);
+const shotAudioLinked = (shot) => !Boolean(shot?.audio_unlinked);
+const shotVideoDeleted = (shot) => Boolean(shot?.video_deleted);
+const shotAudioDeleted = (shot) => Boolean(shot?.audio_deleted);
+const shotAudioSpan = (shot) => {
+  if (shotAudioLinked(shot)) {
+    const start = Math.max(0, Number(shot?.start) || 0);
+    const rawDuration = Number(shot?.duration);
+    const rawEnd = Number(shot?.end);
+    let duration = Number.isFinite(rawDuration) ? Math.max(0, rawDuration) : 0;
+    let end = Number.isFinite(rawEnd) ? Math.max(start, rawEnd) : start + duration;
+    if (!(duration > 0)) duration = Math.max(0, end - start);
+    if (!(end > 0) || end < start) end = start + duration;
+    return { start: round3(start), duration: round3(duration), end: round3(end) };
+  }
+  const start = Math.max(0, Number(shot?.audio_start ?? shot?.start) || 0);
+  let duration = Number(shot?.audio_duration);
+  let end = Number(shot?.audio_end);
+  if (!Number.isFinite(duration) || !(duration > 0)) {
+    duration = Number.isFinite(end) && end > start
+      ? end - start
+      : Math.max(0, Number(shot?.duration) || 0);
+  }
+  if (!Number.isFinite(end) || end < start) end = start + duration;
+  if (end < start + duration) end = start + duration;
+  if (!Number.isFinite(duration) || !(duration > 0)) duration = Math.max(0, end - start);
+  return { start: round3(start), duration: round3(duration), end: round3(end) };
+};
 // A scene renders one clip on its first row; the rows it covers keep their
 // planned lengths but are unrendered, so they never draw or drag on the
 // timeline. Re-plan drops covered_by and brings them back as placeholders.
 const shotsOnVideoTrack = (shots, index) => (shots || [])
-  .filter((shot) => !shot?.covered_by)
+  .filter((shot) => !shot?.covered_by && !shotVideoDeleted(shot))
   .filter((shot) => Math.max(0, Math.trunc(Number(shot?.video_track) || 0)) === index);
 
 // A scene's covered rows are unrendered placeholders: the scene's one clip
@@ -852,9 +892,15 @@ const TAB_HELP = {
       "The panel edits an audio clip's gain; the monitor plays above 100% too.",
       "It edits an adjustment layer's strength, grade and effects.",
       "Delete asks first, then removes the selected clip from the Timeline and Shot List. This cannot be undone.",
+      "Deleting an unlinked video or audio clip removes only that side; deleting a linked clip, or the last remaining side, removes the whole shot.",
+      "Right-click a clip to unlink its video from its audio, or select both unlinked clips and right-click Link to reconnect them.",
+      "An unlinked video and audio clip can each be moved, stretched or deleted without changing the other.",
+      "Click the eye left of a video track to hide or show its video, and the speaker left of an audio track to mute or unmute its audio.",
+      "Shift-click video and/or audio clips to select several; Shift-drag a box from empty timeline space to select the clips it touches.",
       "The Finishing section on a rendered clip offers Upscale, DLSS5 and Face Detailer; each disappears once applied, and an older clip with no pass record says (unknown).",
-      "Queue all renders every dirty shot and reuses finished shots.",
+      "Queue all renders every dirty shot and reuses finished shots. When the film still needs assets, storyboards or camera setups, it queues each one first in run order, then the shots.",
       "Actions clicked while a run is going stack in the order clicked; the corner pill lists every item still to run.",
+      "Each item in the corner queue has its own × to cancel and remove that item; the rest of the queue keeps running.",
       "Cancel stops the queue, clears every waiting item and keeps the finished shots.",
       "Re-plan asks first, then restores every clip's planned order and length, closes every gap and returns deleted clips as placeholders.",
       "Space plays or pauses, and S cuts the clip under the playhead.",
@@ -1204,9 +1250,15 @@ const CSS = `
 .h3t-progress-value{stroke:#6f8fd8;stroke-linecap:round;stroke-dasharray:100;stroke-dashoffset:100;transition:stroke-dashoffset .18s linear}
 .h3t-progress-pct{position:relative;z-index:1;font-variant-numeric:tabular-nums}
 .h3t-screen>.h3t-progress-ring{position:absolute;right:16px;bottom:16px;z-index:8}
-.h3t-queue-next{display:none;position:fixed;right:92px;bottom:18px;z-index:40;max-width:min(460px,calc(100vw - 150px));padding:5px 9px;background:rgba(12,14,18,.86);border:1px solid #2c3441;border-radius:5px;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#dbe3ee;font:600 11px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;pointer-events:none;white-space:normal;overflow-wrap:anywhere;box-sizing:border-box}
+.h3t-queue-next{display:none;position:fixed;right:92px;bottom:18px;z-index:40;max-width:min(460px,calc(100vw - 150px));padding:5px 9px;background:rgba(12,14,18,.86);border:1px solid #2c3441;border-radius:5px;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#dbe3ee;font:600 11px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;pointer-events:auto;white-space:normal;overflow-wrap:anywhere;box-sizing:border-box}
 .h3t-queue-next[data-visible="1"]{display:block}
 .h3t-screen>.h3t-queue-next{position:absolute;right:90px;bottom:16px;z-index:8}
+.h3t-queue-next[data-items="1"]>.h3t-queue-next-text{display:none}
+.h3t-queue-next-list{display:flex;flex-direction:column;gap:3px}
+.h3t-queue-next-item{display:flex;align-items:center;justify-content:space-between;gap:7px;min-width:0}
+.h3t-queue-next-item-label{min-width:0;overflow-wrap:anywhere}
+.h3t-queue-next-cancel{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;padding:0;border:1px solid #3a4759;border-radius:3px;background:#232933;color:#cfd6e2;font:600 11px/1 system-ui,sans-serif;cursor:pointer}
+.h3t-queue-next-cancel:hover{background:#3a2429;border-color:#8a4a5e;color:#f0b7bd}
 .h3t-transport{display:flex;align-items:center;gap:10px;padding:5px 8px;border-top:1px solid #222833;flex-wrap:wrap}
 .h3t-transport-left,.h3t-transport-right{display:flex;align-items:center;gap:5px;min-width:0}
 .h3t-transport-right{margin-left:auto}
@@ -1239,6 +1291,14 @@ const CSS = `
 .h3t-transition-menu button[data-active="1"]::after{content:" ✓";color:#8fdfae}
 .h3t-transition-menu button[data-transition="remove"]:hover{background:#3a2528;color:#ffd9d9}
 .h3t-transition-menu [data-role="transition-continue"]{border-top:1px solid #2a3340;border-radius:0 0 4px 4px;margin-top:2px;padding-top:7px}
+.h3t-clip-menu{position:fixed;z-index:96;display:none;flex-direction:column;min-width:202px;background:#171c23;border:1px solid #3a4759;border-radius:7px;box-shadow:0 14px 38px rgba(0,0,0,.62);padding:5px;box-sizing:border-box}
+.h3t-clip-menu[data-open="1"]{display:flex}
+.h3t-clip-title{padding:5px 8px 6px;border-bottom:1px solid #2a3340;color:#dbe3ee;font-size:10.5px;font-weight:600;line-height:1.35}
+.h3t-clip-menu button{display:block;width:100%;background:transparent;border:0;border-radius:4px;color:#cbd6e6;padding:6px 8px;text-align:left;font:500 11px/1.2 system-ui,sans-serif;cursor:pointer}
+.h3t-clip-menu button:hover:not(:disabled),.h3t-clip-menu button:focus-visible{background:#26354a;color:#eef5ff;outline:none}
+.h3t-clip-menu button:disabled{color:#647184;cursor:default}
+.h3t-clip-menu button[data-clip-action="unlink"]{color:#e2c68e}
+.h3t-clip-menu button[data-clip-action="link"]{color:#b9e8ce}
 .h3t-tracks{display:flex;align-items:center;gap:4px;margin-left:6px}
 .h3t-tracks button{padding:4px 6px;font-size:11px}
 .h3t-foot{display:flex;align-items:center;gap:12px;padding:4px 9px;border-top:1px solid #222833;color:#8b96a7;font-size:10.5px;white-space:nowrap;overflow:hidden}
@@ -1589,6 +1649,115 @@ function prettyName(name) {
   return String(name || "")
     .replace(/_/g, " ")
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+// Base render size for an aspect label and megapixel budget, matching
+// nodes_film.aspect_megapixel_size: 1 MP is 1,000,000 pixels and both sides
+// snap to the H3 32 px grid.
+function aspectMegapixelSize(aspectRatio, megapixels, multiple = 32) {
+  const match = /^\s*(\d+)\s*:\s*(\d+)/.exec(String(aspectRatio || ""));
+  const ratioW = match ? Number(match[1]) : 16;
+  const ratioH = match ? Number(match[2]) : 9;
+  const area = Math.max(Number(megapixels) || 0, 1e-3) * 1000000.0;
+  const height = Math.max(
+    multiple,
+    Math.round(Math.sqrt(area * ratioH / ratioW) / multiple) * multiple,
+  );
+  const width = Math.max(
+    multiple,
+    Math.round(height * (ratioW / ratioH) / multiple) * multiple,
+  );
+  return [width, height];
+}
+
+// Upscale target size for a megapixel budget, matching
+// nodes_film.scale_to_megapixel_target: search the grid-aligned heights around
+// the source aspect and pick the one with the least aspect and area error.
+function scaleToMegapixelTarget(width, height, megapixels, multiple = 32) {
+  const sourceW = Math.max(0, Number(width) || 0);
+  const sourceH = Math.max(0, Number(height) || 0);
+  if (sourceW <= 0 || sourceH <= 0) return [0, 0];
+  const budget = Math.max(Number(megapixels) || 0, 1e-4) * 1000000.0;
+  const sourceAspect = sourceW / sourceH;
+  const scale = Math.max(Math.sqrt(budget / (sourceW * sourceH)), 1.0);
+  const minW = Math.ceil(sourceW / multiple) * multiple;
+  const minH = Math.ceil(sourceH / multiple) * multiple;
+  const baseH = Math.max(minH, Math.round(sourceH * scale / multiple) * multiple);
+  let best = null;
+  for (let step = -6; step <= 6; step += 1) {
+    const targetH = baseH + step * multiple;
+    if (targetH < minH) continue;
+    const targetW = Math.max(
+      minW,
+      Math.round(sourceAspect * targetH / multiple) * multiple,
+    );
+    if (targetW <= 0) continue;
+    const aspectErr = Math.abs(targetW / targetH - sourceAspect) / sourceAspect;
+    const areaErr = Math.abs(targetW * targetH - budget) / budget;
+    const score = areaErr + 3.0 * aspectErr;
+    if (best === null || score < best[0]) best = [score, targetW, targetH];
+  }
+  if (best === null) return [minW, minH];
+  return [best[1], best[2]];
+}
+
+function formatMegapixelAmount(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return String(value ?? "");
+  return String(Math.round(number * 1000) / 1000);
+}
+
+function dlssUpscaleFactor(label) {
+  const match = /^\s*(\d+(?:\.\d+)?)/.exec(String(label || ""));
+  if (!match) return 1;
+  const factor = Number(match[1]);
+  return Number.isFinite(factor) && factor > 0 ? factor : 1;
+}
+
+function controlBaseLabel(widgetItem) {
+  return widgetItem?.label && widgetItem.label !== widgetItem.name
+    ? widgetItem.label
+    : (LABELS[widgetItem?.name] || prettyName(widgetItem?.name));
+}
+
+function controlWidgetValue(node, name, fallback = "") {
+  const value = widget(node, name)?.value;
+  return value === undefined || value === null || value === "" ? fallback : value;
+}
+
+// Appended resolution hints for the two megapixel fields and the DLSS size
+// field. They follow the current aspect, megapixels, upscale mode and DLSS
+// factor, so the label and the render calculate the same size.
+function controlLabelText(node, widgetItem) {
+  const base = controlBaseLabel(widgetItem);
+  const name = widgetItem?.name;
+  if (name !== "megapixels" && name !== "scale_to_megapixels" && name !== "upscaling_mode") {
+    return base;
+  }
+  const aspectRatio = String(controlWidgetValue(node, "aspect_ratio", "21:9 (Ultrawide)"));
+  const baseMegapixels = Number(controlWidgetValue(node, "megapixels", 0.54)) || 0.54;
+  const [baseWidth, baseHeight] = aspectMegapixelSize(aspectRatio, baseMegapixels);
+  if (name === "megapixels") return `${base} (${baseWidth} x ${baseHeight})`;
+  const scaleMegapixels = Number(controlWidgetValue(node, "scale_to_megapixels", 1.4)) || 1.4;
+  const [scaledWidth, scaledHeight] = scaleToMegapixelTarget(
+    baseWidth, baseHeight, scaleMegapixels,
+  );
+  if (name === "scale_to_megapixels") {
+    return `${base} (${scaledWidth} x ${scaledHeight})`;
+  }
+  const upscaleMode = String(controlWidgetValue(node, "upscale_mode", "Latent"))
+    .trim().toLowerCase();
+  const latentModel = String(controlWidgetValue(node, "latent_upscale_model", "None")).trim();
+  const hasLatentModel = latentModel !== "" && latentModel.toLowerCase() !== "none";
+  const usesUpscale = upscaleMode === "pixel" || upscaleMode === "both"
+    || (upscaleMode === "latent" && hasLatentModel);
+  const beforeWidth = usesUpscale ? scaledWidth : baseWidth;
+  const beforeHeight = usesUpscale ? scaledHeight : baseHeight;
+  const budget = formatMegapixelAmount(usesUpscale ? scaleMegapixels : baseMegapixels);
+  const factor = dlssUpscaleFactor(controlWidgetValue(node, "upscaling_mode", ""));
+  const afterWidth = Math.round(beforeWidth * factor);
+  const afterHeight = Math.round(beforeHeight * factor);
+  return `${base} (${budget}mp x ${formatMegapixelAmount(factor)} = ${afterWidth} x ${afterHeight})`;
 }
 
 function timecode(seconds) {
@@ -2266,7 +2435,7 @@ function layOutTracks(shots) {
   const list = Array.isArray(shots) ? shots : [];
   const tracks = new Map();
   for (const shot of list) {
-    if (shot?.covered_by) continue;
+    if (shot?.covered_by || shotVideoDeleted(shot)) continue;
     const track = Math.max(0, Math.trunc(Number(shot?.video_track) || 0));
     if (!tracks.has(track)) tracks.set(track, []);
     tracks.get(track).push(shot);
@@ -2283,6 +2452,22 @@ function layOutTracks(shots) {
       shot.end = round3(cursor);
       if (cursor > total) total = cursor;
     }
+  }
+  for (const shot of list) {
+    if (!shot || shot.covered_by || shotAudioDeleted(shot)) continue;
+    const span = shotAudioSpan(shot);
+    if (!shotAudioLinked(shot)) shot.audio_end = span.end;
+    if (span.end > total) total = span.end;
+  }
+  return round3(total);
+}
+
+function timelineShotsDuration(shots) {
+  let total = 0;
+  for (const shot of Array.isArray(shots) ? shots : []) {
+    if (!shot || shot.covered_by) continue;
+    if (!shotVideoDeleted(shot)) total = Math.max(total, Number(shot.end) || 0);
+    if (!shotAudioDeleted(shot)) total = Math.max(total, shotAudioSpan(shot).end);
   }
   return round3(total);
 }
@@ -2380,6 +2565,11 @@ const MERGED_SHOT_FIELDS = [
   // The Blocking tab's scene is the shot's own staging edit, so a re-plan
   // must not restage it.
   "blocking",
+  // The detached audio clip's own timing and edge trims. An unlinked shot lets
+  // the video and audio be moved, stretched and deleted independently.
+  "audio_unlinked", "audio_start", "audio_end", "audio_duration",
+  "audio_trim_in", "audio_trim_out", "audio_extend_head", "audio_extend_tail",
+  "video_deleted", "audio_deleted",
   // The clip's own grade, optical effects, opacity and audio gain.
   "opacity", "color_fx", "effects", "volume",
   // A scene pass writes one clip on its first row and leaves the rows it
@@ -2449,8 +2639,14 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     if (!ordered.includes(shot)) ordered.push(shot);
   }
   const transitions = projectTransitions({ transitions: state?.transitions });
+  const hiddenVideoTracks = trackIndexList(state?.hidden_video_tracks)
+    .filter((index) => index < trackCount(state?.video_tracks));
+  const mutedAudioTracks = trackIndexList(state?.muted_audio_tracks)
+    .filter((index) => index < trackCount(state?.audio_tracks));
   const project = {
     version: 1,
+    ...(hiddenVideoTracks.length ? { hidden_video_tracks: hiddenVideoTracks } : {}),
+    ...(mutedAudioTracks.length ? { muted_audio_tracks: mutedAudioTracks } : {}),
     name: typeof state?.name === "string" ? state.name : "Untitled film",
     project_path: String(state?.project_path || "").trim(),
     fps: Number(fps) || 24,
@@ -2550,9 +2746,9 @@ function mergeProject(state, shots, fps, freshLengths = false) {
   if (freshLengths) {
     total = layOutInPlanOrder(merged);
   } else {
-    layOutTracks(merged);
-    total = merged.reduce((end, shot) => Math.max(end, Number(shot.end) || 0), 0);
+    total = layOutTracks(merged);
   }
+  total = Math.max(total, timelineShotsDuration(merged));
   const adjustmentIds = new Set(projectAdjustments(project).map((entry) => entry.id));
   const selected = merged.some((shot) => shot.id === state?.selected)
     || adjustmentIds.has(state?.selected)
@@ -2572,6 +2768,12 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     delete project.deleted_shots;
   } else if (deleted.size) {
     project.deleted_shots = [...deleted];
+  }
+  for (const key of ["hidden_video_tracks", "muted_audio_tracks"]) {
+    if (!(key in project)) continue;
+    const cleaned = trackIndexList(project[key]);
+    if (cleaned.length) project[key] = cleaned;
+    else delete project[key];
   }
   // The locked write record (screenplay, shot list, beats, lengths and the
   // writer's character, prop and location lists) belongs to the project, not to
@@ -2737,12 +2939,18 @@ const CLIP_SHOT_FIELDS = [
 // put a moved clip back.
 const PLACEMENT_SHOT_FIELDS = [
   "start", "end", "video_track", "audio_track",
+  "audio_unlinked", "audio_start", "audio_end", "audio_duration",
+  "audio_trim_in", "audio_trim_out", "audio_extend_head", "audio_extend_tail",
+  "video_deleted", "audio_deleted",
 ];
 // Fields only the editor ever writes: the rewritten description, the spatial
 // state at each end, and the clip's grade, opacity and gain. No publish owns
 // them, so they are kept from the editor whatever the publish carries.
 const EDITOR_SHOT_FIELDS = [
   "description", "start_state", "end_state", "opacity", "color_fx", "effects", "volume",
+  "audio_unlinked", "audio_start", "audio_end", "audio_duration",
+  "audio_trim_in", "audio_trim_out", "audio_extend_head", "audio_extend_tail",
+  "video_deleted", "audio_deleted",
 ];
 
 function planTimingValue(shot, field) {
@@ -3208,9 +3416,7 @@ function applyPublishedProjectState(node, project) {
     // The ownership branch above rebuilds the order for the editor's plan; a
     // publish that carries a new plan still has to drop the deleted ids.
     next.order = next.shots.map((shot) => shot.id).filter(Boolean);
-    next.duration = round3(next.shots.reduce(
-      (end, shot) => Math.max(end, Number(shot.end) || 0), 0,
-    ));
+    next.duration = timelineShotsDuration(next.shots);
     next.missing_segments = (Array.isArray(next.missing_segments)
       ? next.missing_segments : []).filter((id) => !deleted.has(id));
   }
@@ -3225,6 +3431,14 @@ function applyPublishedProjectState(node, project) {
   // plan starts with the transitions that belong to that new plan.
   if (Array.isArray(previous.transitions) || Array.isArray(project.transitions)) {
     next.transitions = projectTransitions(editorOwnsPlan ? previous : project);
+  }
+  // The eye and speaker switches belong to the open editor, not to an older
+  // queued publish. Keep them (normalized to valid lane indices) across every
+  // status-only or plan publish.
+  for (const key of ["hidden_video_tracks", "muted_audio_tracks"]) {
+    const cleaned = trackIndexList(previous[key] ?? project[key]);
+    if (cleaned.length) next[key] = cleaned;
+    else delete next[key];
   }
   pruneShotLatents(next);
   const statusOnly = isStatusOnlyPublish(state.project, next);
@@ -3257,6 +3471,7 @@ function applyPublishedProjectState(node, project) {
   const livePlayhead = previous.playhead ?? next.playhead;
   next.playhead = round3(clamp(Number(livePlayhead) || 0, 0, Number(next.duration) || 0));
   state.selected = next.selected || null;
+  reconcileSelectionState(state);
   // Zoom is view state, like the folds and the open view above: a publish comes
   // from a run queued earlier and carries the zoom the editor had when it was
   // queued, so taking it would snap the timeline back under the user every time
@@ -3311,6 +3526,8 @@ function undoTimeline(node) {
   const project = JSON.parse(previous);
   state.project = project;
   state.selected = project?.selected || null;
+  state.selection = undefined;
+  state.selectedKind = null;
   state.zoom = clamp(Number(project?.zoom) || state.zoom || DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM);
   state.historyApplying = true;
   state.historySnapshot = previous;
@@ -3330,6 +3547,8 @@ function redoTimeline(node) {
   const project = JSON.parse(next);
   state.project = project;
   state.selected = project?.selected || null;
+  state.selection = undefined;
+  state.selectedKind = null;
   state.zoom = clamp(Number(project?.zoom) || state.zoom || DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM);
   state.historyApplying = true;
   state.historySnapshot = next;
@@ -3355,6 +3574,12 @@ function changeTrackCount(node, kind, delta) {
     if (track >= next) shot[field] = next - 1;
   }
   project[key] = next;
+  const flagKey = kind === "video" ? "hidden_video_tracks" : "muted_audio_tracks";
+  if (Array.isArray(project[flagKey])) {
+    const kept = trackIndexList(project[flagKey]).filter((index) => index < next);
+    if (kept.length) project[flagKey] = kept;
+    else delete project[flagKey];
+  }
   project.duration = layOutTracks(project.shots || []);
   project.playhead = round3(clamp(Number(project.playhead) || 0, 0, project.duration));
   writeProject(node);
@@ -4615,10 +4840,7 @@ function isWholeNumberWidget(node, widgetItem) {
 function buildControl(node, widgetItem) {
   const row = el("div", "h3t-row");
   row.dataset.widget = widgetItem.name;
-  const labelText = widgetItem.label && widgetItem.label !== widgetItem.name
-    ? widgetItem.label
-    : (LABELS[widgetItem.name] || prettyName(widgetItem.name));
-  const label = el("label", "h3t-label", labelText);
+  const label = el("label", "h3t-label", controlLabelText(node, widgetItem));
   if (widgetItem.options?.tooltip) row.title = widgetItem.options.tooltip;
   const rawValues = typeof widgetItem.options?.values === "function"
     ? widgetItem.options.values()
@@ -4636,6 +4858,10 @@ function buildControl(node, widgetItem) {
     }
     if (widgetItem.name === "transition_mode") updateHeader(node);
     if (widgetItem.name === "seed" && node._h3t?.paneShots) renderShotsPane(node);
+    if (["aspect_ratio", "megapixels", "scale_to_megapixels", "upscale_mode",
+      "latent_upscale_model", "upscaling_mode"].includes(widgetItem.name)) {
+      syncControlLabels(node);
+    }
   };
 
   if (typeof widgetItem.value === "boolean" || widgetItem.type === "toggle") {
@@ -4694,6 +4920,10 @@ function buildControl(node, widgetItem) {
   if (["prompt_text", "story_beats_text", "transition_prompt", "manual_face_boxes"].includes(widgetItem.name)) {
     row.classList.add("wide");
   }
+  const syncLabel = () => {
+    const text = controlLabelText(node, widgetItem);
+    if (label.textContent !== text) label.textContent = text;
+  };
   const sync = () => {
     const value = read();
     if (input.type === "checkbox") input.checked = Boolean(value);
@@ -4703,11 +4933,22 @@ function buildControl(node, widgetItem) {
     } else if (input.value !== String(value ?? "")) {
       input.value = String(value ?? "");
     }
+    syncLabel();
   };
   row.appendChild(label);
   row.appendChild(input);
-  node._h3t.controls.push({ widgetItem, sync });
+  node._h3t.controls.push({ widgetItem, sync, labelSync: syncLabel });
   return row;
+}
+
+function syncControlLabels(node) {
+  for (const control of node?._h3t?.controls || []) {
+    try {
+      control.labelSync?.();
+    } catch {
+      // A label whose widget left the schema cannot break the other labels.
+    }
+  }
 }
 
 function sourceFileLabel(path) {
@@ -5059,34 +5300,449 @@ async function resetGeneratedAssets(node, scope) {
   await queueNodeAction(node, "reset", scope);
 }
 
-// Labels for everything the studio still has to run, in click order. The
-// active job comes first and the waiting jobs follow as they were added.
-function actionQueueLabels(state) {
-  const labels = [];
+// Labels and tasks for everything the studio still has to run, in click
+// order. The active job comes first and the waiting jobs follow as they were
+// added, each with the task that owns it so the pill can remove it alone.
+function actionQueueEntries(state) {
+  const entries = [];
   const active = state?.activeActionTask;
   if (active && !active.finished && !active.cancelled) {
-    labels.push(`${active.label} (running)`);
+    const label = String(active.label || "Item");
+    entries.push({ task: active, label, text: `${label} (running)`, running: true });
   }
   for (const task of state?.actionQueue || []) {
     if (!task || task.finished || task.cancelled) continue;
-    labels.push(task.label);
+    const label = String(task.label || "Item");
+    entries.push({ task, label, text: label, running: false });
   }
-  return labels;
+  return entries;
+}
+
+function actionQueueLabels(state) {
+  return actionQueueEntries(state).map((entry) => entry.text);
 }
 
 function paintActionQueue(node) {
   const state = node?._h3t;
   if (!state) return false;
-  const labels = actionQueueLabels(state);
-  if (!labels.length) return false;
-  setQueueNext(node, labels);
+  const entries = actionQueueEntries(state);
+  if (!entries.length) return false;
+  setQueueNext(node, entries);
   return true;
+}
+
+// These helpers mirror the backend's missing-stage checks in
+// nodes_film_auteur_studio.py: _reference_assets_missing, _storyboards_missing,
+// _auto_mode, _queue_blocking_targets, _blocking_needs_upgrade and
+// _blocking_missing_location_backdrop. Keep them in step with the backend so
+// Queue all never skips a stage the shots pass needs.
+const QUEUE_LOCATION_PIPELINE = "transient-still-filtered-video";
+const QUEUE_LIST_DELIM = "\n\n| \n\n";
+const QUEUE_ENTRY_NAME_PREFIXES = ["Name:", "Object Name:", "Location Name:"];
+const QUEUE_TIME_OF_DAY_ALIASES = {
+  DAY: "DAY", DAYLIGHT: "DAY", SUNLIGHT: "DAY",
+  NIGHT: "NIGHT", NIGHTTIME: "NIGHT", MOONLIGHT: "NIGHT",
+  DAWN: "DAWN", DUSK: "DUSK", MORNING: "MORNING",
+  AFTERNOON: "AFTERNOON", EVENING: "EVENING",
+  MIDNIGHT: "MIDNIGHT", "MAGIC HOUR": "MAGIC HOUR",
+};
+const QUEUE_REFERENCE_TIME_WORD_RE = /\b(DAYLIGHT|SUNLIGHT|NIGHTTIME|MOONLIGHT|NIGHT|DAY|DAWN|DUSK|MORNING|AFTERNOON|EVENING|MIDNIGHT|MAGIC HOUR)\b/gi;
+const QUEUE_TIME_WORD = "(?:MORNING|AFTERNOON|EVENING|NIGHT|DAY|DAWN|DUSK)";
+const QUEUE_TIME_JUMP_PHRASE = `(?:(?:THE\\s+)?(?:NEXT|FOLLOWING)\\s+${QUEUE_TIME_WORD}|(?:A\\s+)?(?:MOMENTS?\\s+)?LATER(?:\\s+THAT\\s+(?:SAME\\s+)?${QUEUE_TIME_WORD})?)`;
+const QUEUE_SCENE_TIME_JUMP_RE = new RegExp(`\\s*[-\\u2013\\u2014]\\s*(?<jump>${QUEUE_TIME_JUMP_PHRASE})\\s*$`, "i");
+const QUEUE_LEADING_TIME_JUMP_RE = new RegExp(`^\\s*(?<jump>${QUEUE_TIME_JUMP_PHRASE})\\s*(?=[.:]|$)`, "i");
+const QUEUE_SCENE_TIME_OF_DAY_RE = /[-\u2013\u2014]\s*(DAY|NIGHT|DAWN|DUSK|MORNING|AFTERNOON|EVENING|MIDNIGHT|MAGIC HOUR)\s*$/i;
+const QUEUE_HEADING_PREFIX_RE = /^(?:INT\.?|EXT\.?|EST\.?|I\s*\/\s*E|INT\.?\s*\/\s*EXT\.?)[.\s]*/i;
+
+function queueToggleEnabled(node, name, fallback = true) {
+  const item = widget(node, name);
+  if (!item || item.value === undefined || item.value === null) return fallback;
+  const value = item.value;
+  if (typeof value === "string") {
+    const text = value.trim().toLowerCase();
+    return !["", "0", "false", "off", "no"].includes(text);
+  }
+  return Boolean(value);
+}
+
+function queueEntryName(line) {
+  let text = String(line ?? "").trim().replace(/^\|+|\|+$/g, "").trim();
+  for (const prefix of QUEUE_ENTRY_NAME_PREFIXES) {
+    if (text.toLowerCase().startsWith(prefix.toLowerCase())) {
+      text = text.slice(prefix.length).trim();
+      break;
+    }
+  }
+  return text.split(" - ")[0].trim().replace(/^\|+|\|+$/g, "").trim();
+}
+
+function queueHasEntryHeader(part) {
+  for (const rawLine of String(part ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^\|+|\|+$/g, "").trim();
+    if (!line) continue;
+    return QUEUE_ENTRY_NAME_PREFIXES.some((prefix) =>
+      line.toLowerCase().startsWith(prefix.toLowerCase()));
+  }
+  return false;
+}
+
+// The backend's _list_entries, including its blank-line fallback and its
+// legacy prompt-derived name when an entry has no Name: header.
+function queueListEntries(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return [];
+  let parts;
+  if (text.includes(QUEUE_LIST_DELIM)) {
+    parts = text.split(QUEUE_LIST_DELIM);
+  } else {
+    parts = text.split(/\n\s*\n/);
+    if (parts.length > 1 && !parts.every((part) => queueHasEntryHeader(part))) {
+      parts = [text];
+    }
+  }
+  const entries = [];
+  for (const rawPart of parts) {
+    const prompt = rawPart.trim().replace(/^\|+|\|+$/g, "").trim();
+    if (!prompt) continue;
+    const rawLines = prompt.split(/\r?\n/);
+    let headerName = "";
+    let bodyStart = 0;
+    for (let index = 0; index < rawLines.length; index += 1) {
+      const line = rawLines[index].trim().replace(/^\|+|\|+$/g, "").trim();
+      if (!line) continue;
+      for (const prefix of QUEUE_ENTRY_NAME_PREFIXES) {
+        if (line.toLowerCase().startsWith(prefix.toLowerCase())) {
+          headerName = queueEntryName(line);
+          bodyStart = index + 1;
+          break;
+        }
+      }
+      break;
+    }
+    const kept = [];
+    for (const rawLine of rawLines.slice(bodyStart)) {
+      if (/^\s*Voice\s*:/i.test(rawLine)) continue;
+      kept.push(rawLine);
+    }
+    const body = kept.join("\n").trim();
+    let legacyFull = "";
+    for (const rawLine of body.split(/\r?\n/)) {
+      const line = rawLine.trim().replace(/^\|+|\|+$/g, "").trim();
+      if (line) { legacyFull = line; break; }
+    }
+    const legacyName = queueEntryName(legacyFull);
+    entries.push({ name: headerName || legacyName || "Untitled", legacy_name: legacyName });
+  }
+  return entries;
+}
+
+// The backend's _asset_exists / _asset_path: an asset is only ready when it
+// has a real file path (and the extra reference/still files it names). The
+// browser cannot see the disk, so the existence check itself stays server-side;
+// every field check the backend makes is mirrored here.
+function queueNormalisePath(value) {
+  const raw = String(value ?? "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  const absolute = raw.startsWith("/");
+  const parts = [];
+  for (const part of raw.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") { if (parts.length) parts.pop(); continue; }
+    parts.push(part);
+  }
+  return (absolute ? "/" : "") + parts.join("/");
+}
+
+function queueAssetInProject(asset, projectPath) {
+  if (!queueAssetReady(asset)) return false;
+  const root = queueNormalisePath(projectPath);
+  if (!root) return true;
+  const raw = String(asset.file ?? "").trim().replace(/\\/g, "/");
+  // A relative path is resolved against ComfyUI's output folder on the
+  // server; the browser does not know that folder, so only an absolute path
+  // outside the project root can be rejected here.
+  if (!raw.startsWith("/")) return true;
+  const file = queueNormalisePath(raw);
+  return file === root || file.startsWith(`${root}/`);
+}
+
+function queueAssetReady(asset) {
+  if (!asset || typeof asset !== "object" || Array.isArray(asset)) return false;
+  if (!String(asset.file ?? "").trim()) return false;
+  for (const field of ["reference_file", "image_file"]) {
+    if (asset[field] && !String(asset[field]).trim()) return false;
+  }
+  return true;
+}
+
+function queueReferenceAssetReady(key, asset, projectPath = "") {
+  if (!queueAssetInProject(asset, projectPath)) return false;
+  if (key === "location_list" && asset.pipeline !== QUEUE_LOCATION_PIPELINE) return false;
+  return true;
+}
+
+function queueReferenceLists(project) {
+  const write = project?.write && typeof project.write === "object" ? project.write : {};
+  return write.lists && typeof write.lists === "object" ? write.lists : {};
+}
+
+function queueReferencesMissing(project, assets) {
+  const lists = queueReferenceLists(project);
+  const projectPath = project?.project_path || "";
+  for (const key of REFERENCE_LIST_KEYS) {
+    const entries = queueListEntries(lists[key]);
+    if (!entries.length) continue;
+    const ready = new Set();
+    for (const asset of Array.isArray(assets?.[key]) ? assets[key] : []) {
+      if (queueReferenceAssetReady(key, asset, projectPath)) ready.add(asset.name);
+    }
+    if (entries.some((entry) => !ready.has(entry.name))) return true;
+  }
+  return false;
+}
+
+function queueGeneratedReferences(project, assets) {
+  const projectPath = project?.project_path || "";
+  return REFERENCE_LIST_KEYS.some((key) =>
+    (Array.isArray(assets?.[key]) ? assets[key] : [])
+      .some((asset) => queueReferenceAssetReady(key, asset, projectPath)));
+}
+
+function queueGeneratedStoryboards(project, assets) {
+  const projectPath = project?.project_path || "";
+  return (Array.isArray(assets?.storyboards) ? assets.storyboards : [])
+    .some((asset) => queueAssetInProject(asset, projectPath));
+}
+
+function queueStoryboardsMissing(project, assets) {
+  const shots = (Array.isArray(project?.shots) ? project.shots : [])
+    .filter((shot) => shot && typeof shot === "object" && !Array.isArray(shot));
+  if (!shots.length) return false;
+  const projectPath = project?.project_path || "";
+  const ready = new Set();
+  for (const asset of Array.isArray(assets?.storyboards) ? assets.storyboards : []) {
+    if (queueAssetInProject(asset, projectPath)) ready.add(asset.shot_id);
+  }
+  return shots.some((shot) => !ready.has(shot.id));
+}
+
+function queueRenderMode(node, project, assets) {
+  let mode = String(widget(node, "mode")?.value ?? "reference").trim().toLowerCase();
+  if (!mode) mode = "reference";
+  if (mode !== "auto") return mode;
+  const haveReferences = queueGeneratedReferences(project, assets);
+  const haveStoryboards = queueGeneratedStoryboards(project, assets);
+  if (haveReferences && haveStoryboards) return "all";
+  if (haveStoryboards) return "keyframes";
+  if (haveReferences) return "reference";
+  return "text";
+}
+
+function queueBlockingSceneReady(blocking) {
+  const scene = blocking && typeof blocking === "object" ? blocking.scene : null;
+  return Boolean(scene && typeof scene === "object" && !Array.isArray(scene)
+    && Array.isArray(scene.objects)
+    && Array.isArray(scene.keyframes) && scene.keyframes.length);
+}
+
+function queueBlockingBaseline(blocking) {
+  const nested = blocking?.fingerprints;
+  if (nested && typeof nested === "object" && !Array.isArray(nested) && nested.generated) {
+    return nested;
+  }
+  return blocking && typeof blocking === "object" ? blocking : {};
+}
+
+function queueBlockingVersion(value) {
+  const raw = value || 0;
+  if (typeof raw === "number") return Number.isFinite(raw) ? Math.trunc(raw) : 0;
+  if (typeof raw === "boolean") return raw ? 1 : 0;
+  if (typeof raw === "string" && /^[+-]?\d+$/.test(raw.trim())) {
+    return Number.parseInt(raw.trim(), 10);
+  }
+  return 0;
+}
+
+function queueBlockingNeedsUpgrade(blocking) {
+  if (!blocking || typeof blocking !== "object" || Array.isArray(blocking)) return false;
+  if (String(blocking.built || "") !== "heuristic") return false;
+  if (blocking.edited === true) return false;
+  if (queueBlockingVersion(blocking.version) >= BLOCKING_SCENE_VERSION) return false;
+  if (!queueBlockingSceneReady(blocking)) return true;
+  // The backend rebuilds only when the current scene still matches its
+  // recorded fingerprint baseline. The browser cannot run that scene
+  // normaliser, so keep an older setup with a recorded baseline staged. The
+  // blocking stage is a no-op when the backend decides the scene was edited.
+  const baseline = queueBlockingBaseline(blocking);
+  return Boolean(baseline.generated);
+}
+
+function queueNormaliseReferenceName(value) {
+  let text = String(value ?? "").toLowerCase();
+  text = text.replace(/^(?:int|ext|est)\.?\s*/, "");
+  text = text.replace(/^the\s+/, "");
+  text = text.replace(/\s+environment$/, "");
+  text = text.replace(/[^\p{L}\p{N}]+/gu, " ");
+  return text.trim();
+}
+
+function queueNormaliseTimeOfDay(value) {
+  const text = String(value ?? "").trim().split(/\s+/).join(" ").toUpperCase();
+  return QUEUE_TIME_OF_DAY_ALIASES[text] || "";
+}
+
+function queueSplitSceneHeading(text) {
+  const value = String(text ?? "");
+  if (!SCENE_SLUG.test(value)) return ["", value];
+  const heading = sceneHeadingAt(value, 0);
+  return heading.trim() ? [heading, value.slice(heading.length)] : ["", value];
+}
+
+function queueJumpTimeOfDay(found) {
+  const words = String(found?.groups?.jump || "").toUpperCase().split(/\s+/);
+  for (const word of ["MORNING", "AFTERNOON", "EVENING", "NIGHT", "DAY", "DAWN", "DUSK"]) {
+    if (words.includes(word)) return word;
+  }
+  return "";
+}
+
+function queueShotTimeOfDay(shot) {
+  if (!shot || typeof shot !== "object") return "";
+  for (const field of ["heading", "action", "description"]) {
+    const value = String(shot[field] ?? "");
+    const heading = queueSplitSceneHeading(value)[0];
+    if (heading) {
+      const jumped = QUEUE_SCENE_TIME_JUMP_RE.exec(heading);
+      if (jumped) {
+        const implied = queueJumpTimeOfDay(jumped);
+        if (implied) return implied;
+      }
+      const found = QUEUE_SCENE_TIME_OF_DAY_RE.exec(heading);
+      if (found) return found[1].toUpperCase();
+      continue;
+    }
+    const leading = QUEUE_LEADING_TIME_JUMP_RE.exec(value);
+    if (leading) {
+      const implied = queueJumpTimeOfDay(leading);
+      if (implied) return implied;
+    }
+  }
+  return "";
+}
+
+function queueReferenceTimeOfDay(asset) {
+  let text;
+  if (asset && typeof asset === "object" && !Array.isArray(asset)) {
+    for (const field of ["time_of_day", "scene_time", "time"]) {
+      const hour = queueNormaliseTimeOfDay(asset[field]);
+      if (hour) return hour;
+    }
+    text = String(asset.prompt || asset.name || "");
+  } else {
+    text = String(asset ?? "");
+  }
+  const heading = queueSplitSceneHeading(text)[0];
+  if (heading) {
+    const hour = queueShotTimeOfDay({ heading });
+    if (hour) return hour;
+  }
+  const hours = new Set();
+  for (const match of text.matchAll(QUEUE_REFERENCE_TIME_WORD_RE)) {
+    const hour = QUEUE_TIME_OF_DAY_ALIASES[match[1].toUpperCase()] || "";
+    if (hour) hours.add(hour);
+  }
+  return hours.size === 1 ? [...hours][0] : "";
+}
+
+function queueLocationTimeMatches(assetTime, wanted) {
+  const target = queueNormaliseTimeOfDay(wanted);
+  if (!target) return true;
+  const actual = queueNormaliseTimeOfDay(assetTime);
+  return !actual || actual === target;
+}
+
+function queuePlacePlateAsset(assets, place, timeOfDay) {
+  const key = queueNormaliseReferenceName(place);
+  if (!key || !assets || typeof assets !== "object") return null;
+  const wanted = queueNormaliseTimeOfDay(timeOfDay);
+  for (const asset of Array.isArray(assets.location_list) ? assets.location_list : []) {
+    if (!asset || typeof asset !== "object") continue;
+    const name = queueNormaliseReferenceName(asset.name);
+    if (!name || !key.includes(name)) continue;
+    if (wanted && !queueLocationTimeMatches(queueReferenceTimeOfDay(asset), wanted)) continue;
+    return asset;
+  }
+  return null;
+}
+
+function queueShotLocation(heading) {
+  let text = String(heading ?? "").trim().split(/\s+/).join(" ");
+  if (!text) return "";
+  text = text.replace(QUEUE_HEADING_PREFIX_RE, "");
+  const cut = /\s+[-\u2013\u2014]\s+/.exec(text);
+  if (cut) text = text.slice(0, cut.index);
+  return text.replace(/^[ .]+|[ .]+$/g, "").toLowerCase();
+}
+
+function queueBlockingMissingLocationBackdrop(shot, blocking, assets) {
+  if (!assets || typeof assets !== "object" || !blocking || typeof blocking !== "object") return false;
+  if (String(blocking.built || "") !== "heuristic") return false;
+  const scene = blocking.scene;
+  if (!scene || typeof scene !== "object") return false;
+  const env = scene.env && typeof scene.env === "object" && !Array.isArray(scene.env) ? scene.env : {};
+  const backdrop = env.backdrop && typeof env.backdrop === "object" && !Array.isArray(env.backdrop)
+    ? env.backdrop : {};
+  if (String(backdrop.image || "").trim()) return false;
+  const place = queueShotLocation(shot?.heading || "");
+  const plate = queuePlacePlateAsset(assets, place, queueShotTimeOfDay(shot || {}));
+  return Boolean(plate && typeof plate === "object" && String(plate.env_pano_file || "").trim());
+}
+
+function queueBlockingMissing(project, assets) {
+  const shots = Array.isArray(project?.shots) ? project.shots : [];
+  for (const shot of shots) {
+    if (!shot || typeof shot !== "object" || Array.isArray(shot)) continue;
+    if (!String(shot.id || "").trim()) continue;
+    const blocking = queueBlockingSceneReady(shot.blocking) ? shot.blocking : null;
+    if (blocking !== null
+        && !queueBlockingNeedsUpgrade(blocking)
+        && !queueBlockingMissingLocationBackdrop(shot, blocking, assets)) continue;
+    return true;
+  }
+  return false;
+}
+
+// The Queue all stages in the order they run: missing references, then
+// missing storyboards, then missing blocking setups, then the shots. Each one
+// becomes its own queue item, so it can be cancelled without stopping the rest.
+function queueAllStagesForProject(node) {
+  const project = node?._h3t?.project || {};
+  const assets = project.assets && typeof project.assets === "object" ? project.assets : {};
+  const stages = [];
+  const mode = queueRenderMode(node, project, assets);
+  if ((mode === "reference" || mode === "all") && queueReferencesMissing(project, assets)) {
+    stages.push({ action: "references", label: "Assets" });
+  }
+  if ((mode === "keyframes" || mode === "all") && queueStoryboardsMissing(project, assets)) {
+    stages.push({ action: "storyboards", label: "Storyboards" });
+  }
+  if (queueToggleEnabled(node, "enable_controlnet", true)
+      && queueBlockingMissing(project, assets)) {
+    stages.push({ action: "blocking", label: "Camera setups" });
+  }
+  stages.push({ action: "shots", label: "Shots" });
+  return stages;
 }
 
 function enqueueActionTask(node, task) {
   const state = node?._h3t;
   if (!state || !task) return;
   state.actionQueue = Array.isArray(state.actionQueue) ? state.actionQueue : [];
+  state.nextActionTaskId = Number(state.nextActionTaskId) || 0;
+  if (!task.id) {
+    state.nextActionTaskId += 1;
+    task.id = `queued-${state.nextActionTaskId}`;
+  }
   if (typeof task.onEnqueue === "function") task.onEnqueue();
   // The first action starts at once; every click after it waits its turn.
   if (!state.activeActionTask && !state.actionQueueRunning && !state.actionQueue.length) {
@@ -5130,7 +5786,6 @@ async function pumpActionQueue(node) {
         }
       }
       if (state.activeActionTask === task) state.activeActionTask = null;
-      if (task.cancelled) state.actionQueue.length = 0;
       if (!state.activeActionTask && state.actionQueue.length) {
         state.activeActionTask = state.actionQueue.shift();
       }
@@ -5150,6 +5805,70 @@ async function pumpActionQueue(node) {
       updateHeader(node);
       scheduleQueueNext(node);
     }
+  }
+}
+
+async function promptQueueLocation(promptId) {
+  const id = String(promptId || "");
+  if (!id || typeof api.fetchApi !== "function") return "unknown";
+  try {
+    const response = await api.fetchApi("/queue");
+    if (!response.ok) return "unknown";
+    const data = await response.json();
+    if (!Array.isArray(data?.queue_pending) && !Array.isArray(data?.queue_running)) {
+      return "unknown";
+    }
+    const has = (items) => (Array.isArray(items) ? items : [])
+      .some((item) => String(item?.[1] || "") === id);
+    if (has(data.queue_pending)) return "pending";
+    if (has(data.queue_running)) return "running";
+    return "absent";
+  } catch (error) {
+    return "unknown";
+  }
+}
+
+async function deleteQueuedPromptId(promptId) {
+  const id = String(promptId || "");
+  if (!id || typeof api.fetchApi !== "function") return false;
+  try {
+    await api.fetchApi("/queue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete: [id] }),
+    });
+    return true;
+  } catch (error) {
+    console.warn("[FilmAuteurStudio] could not remove a queued prompt:", error);
+    return false;
+  }
+}
+
+async function interruptComfyQueue() {
+  if (typeof api.interrupt === "function") {
+    await api.interrupt();
+    return;
+  }
+  if (typeof api.fetchApi === "function") {
+    await api.fetchApi("/interrupt", { method: "POST" });
+    return;
+  }
+  throw new Error("Cancelling is unavailable in this frontend.");
+}
+
+// Stop one task's own prompt. A prompt still waiting in ComfyUI is deleted;
+// only a prompt that is running is interrupted, so the rest of the queue and
+// other workflows are left alone whenever possible.
+async function stopTaskPrompt(node, task, { interruptIfNotPending = true } = {}) {
+  const promptId = String(task?.promptId || "");
+  if (!promptId) return;
+  const location = await promptQueueLocation(promptId);
+  if (location === "pending") {
+    await deleteQueuedPromptId(promptId);
+    return;
+  }
+  if (location === "running" || location === "unknown") {
+    if (interruptIfNotPending) await interruptComfyQueue();
   }
 }
 
@@ -5306,13 +6025,25 @@ async function runPromptTask(node, task) {
       const nodeError = errors && Object.values(errors).flatMap((item) => item.errors || [item])[0];
       throw new Error(nodeError?.message || "ComfyUI rejected the generation prompt.");
     }
-    queued = true;
     task.promptId = result && typeof result === "object"
       ? String(result.prompt_id || result.promptId || "") : "";
-    // The queued prompt changes what runs next, so the overlay follows it.
-    scheduleQueueNext(node);
-    // A run that already started must keep its running text.
-    if (spec.status && !run.started) spec.status.textContent = spec.queuedText;
+    if (task.cancelled) {
+      // The item was removed while queuePrompt was still answering. Stop
+      // just this prompt; the rest of the queue runs on.
+      if (task.promptId) {
+        try {
+          await stopTaskPrompt(node, task, { interruptIfNotPending: true });
+        } catch (error) {
+          console.warn("[FilmAuteurStudio] could not stop a cancelled prompt:", error);
+        }
+      }
+    } else {
+      queued = true;
+      // The queued prompt changes what runs next, so the overlay follows it.
+      scheduleQueueNext(node);
+      // A run that already started must keep its running text.
+      if (spec.status && !run.started) spec.status.textContent = spec.queuedText;
+    }
   } catch (error) {
     // A queue that never started its cut has nothing to undo.
     if (spec.undoSnapshot && state.pendingSplitUndo === spec.undoSnapshot) {
@@ -5334,12 +6065,30 @@ async function runPromptTask(node, task) {
     }
     updateHeader(node);
   }
-  if (!queued) return;
+  if (!queued) {
+    const index = (state.queuedRuns || []).indexOf(run);
+    if (index >= 0) state.queuedRuns.splice(index, 1);
+    return;
+  }
   if (typeof api.fetchApi === "function") {
     await waitForPromptTask(node, task);
   }
   const index = (state.queuedRuns || []).indexOf(run);
   if (index >= 0) state.queuedRuns.splice(index, 1);
+}
+
+async function queueAllStages(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  if (state.project?.fresh && !(state.project?.shots || []).length) {
+    if (state.renderStatus) {
+      state.renderStatus.textContent = "This project has no shots yet. Press Re-plan to plan the film.";
+    }
+    return;
+  }
+  for (const stage of queueAllStagesForProject(node)) {
+    void queueNodeAction(node, stage.action);
+  }
 }
 
 async function queueNodeAction(node, action, target = "") {
@@ -5366,12 +6115,16 @@ async function queueNodeAction(node, action, target = "") {
   }
   // A project that was just created has no timeline to render until its own
   // script plans it, and queueing would plan the previous film's placeholders.
-  if (["render", "export", "shot", "regenerate", "upscale", "dlss", "face",
+  if (["render", "shots", "export", "shot", "regenerate", "upscale", "dlss", "face",
        "split", "find_cuts"].includes(action)
       && state.project?.fresh && !(state.project?.shots || []).length) {
     if (state.renderStatus) {
       state.renderStatus.textContent = "This project has no shots yet. Press Re-plan to plan the film.";
     }
+    return;
+  }
+  if (action === "render") {
+    await queueAllStages(node);
     return;
   }
   let splitUndo = null;
@@ -5390,18 +6143,21 @@ async function queueNodeAction(node, action, target = "") {
     };
   }
   const renderAll = action === "render";
+  const shotsOnly = action === "shots" || action === "render_shots";
+  const blockingStage = action === "blocking" || action === "blocking_build";
   const singleShot = ["shot", "regenerate", "upscale", "dlss", "face",
     "split", "find_cuts"].includes(action);
   const singleAsset = ["asset", "asset_edit", "asset_revert"].includes(action);
   // A reset wipes one asset set; the tab names the set.
   const resetting = action === "reset";
   const resetScope = resetting && target === "storyboards" ? "storyboards" : "references";
-  const usesRenderStatus = renderAll || singleShot || action === "export";
+  const usesRenderStatus = renderAll || shotsOnly || singleShot || action === "export";
   const assetName = (action === "asset_edit" || action === "asset_revert")
     ? String(pictureRequest.name)
     : singleAsset ? target.split(":").slice(1).join(":") : "";
   const status = resetting
     ? state.generateStatus?.[resetScope]
+    : blockingStage ? (state.blockingStatus || state.renderStatus)
     : state.generateStatus?.[action]
       || (action === "voice" || singleAsset
         ? state.generateStatus?.[state.tab === "storyboards" ? "storyboards" : "references"]
@@ -5410,13 +6166,15 @@ async function queueNodeAction(node, action, target = "") {
     : action === "voice" ? `${target}'s voice`
     : singleAsset ? (assetName || target)
     : action === "write" ? "the screenplay"
-    : renderAll ? "all shots"
+    : renderAll || shotsOnly ? "all shots"
+    : blockingStage ? "camera setups"
     : action === "find_cuts" && target === "all" ? "all clips"
     : target || action;
   // What the tab says once this run reaches the front of the queue. The
   // running text is built now, while the label and status element are known.
   const runningText = resetting ? `Wiping ${label}...`
-    : renderAll ? "Rendering all shots..."
+    : renderAll || shotsOnly ? "Rendering all shots..."
+    : blockingStage ? "Generating camera setups..."
     : action === "export" ? "Exporting film..."
       : action === "split" ? `Cutting ${label} at the playhead...`
         : action === "find_cuts" ? `Scanning ${label} for hard cuts...`
@@ -5424,7 +6182,8 @@ async function queueNodeAction(node, action, target = "") {
           : action === "asset_revert" ? `Undoing ${label}...`
           : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
   const startingText = resetting ? `Wiping ${label}...`
-    : renderAll ? "Queueing all shots..."
+    : renderAll || shotsOnly ? "Queueing all shots..."
+    : blockingStage ? "Generating camera setups..."
     : action === "export" ? "Exporting film..."
       : action === "split" ? `Cutting ${label} at the playhead...`
         : action === "find_cuts" ? `Scanning ${label} for hard cuts...`
@@ -5432,7 +6191,8 @@ async function queueNodeAction(node, action, target = "") {
           : action === "asset_revert" ? `Undoing ${label}...`
           : singleShot ? `Rendering ${label}...` : `Generating ${label}...`;
   const queuedText = resetting ? `Queued a ${label} reset.`
-    : renderAll ? "Queued all shots."
+    : renderAll || shotsOnly ? "Queued all shots."
+    : blockingStage ? "Queued camera setups."
     : action === "export" ? "Queued export."
       : action === "asset_edit" ? `Queued the edit of ${label}.`
       : action === "asset_revert" ? `Queued the undo of ${label}.`
@@ -5590,6 +6350,98 @@ async function cancelQueue(node) {
     console.error("[FilmAuteurStudio] cancel failed", error);
     if (state?.renderStatus) state.renderStatus.textContent = String(error?.message || error);
   }
+}
+
+function actionTaskForId(state, taskId) {
+  const id = String(taskId || "");
+  if (!state || !id) return null;
+  if (state.activeActionTask && String(state.activeActionTask.id || "") === id) {
+    return { task: state.activeActionTask, active: true };
+  }
+  const task = (state.actionQueue || []).find(
+    (entry) => entry && String(entry.id || "") === id,
+  );
+  return task ? { task, active: false } : null;
+}
+
+function releaseActionTaskControl(task) {
+  if (!task || typeof task.cleanup !== "function") return;
+  try { task.cleanup(); } catch (error) {
+    console.warn("[FilmAuteurStudio] could not release a queued control", error);
+  }
+}
+
+// Remove just one item from the queue. A waiting item is unlinked from the
+// queue and its pending prompt deleted; a running item has only its own prompt
+// stopped, then the pump moves on to the next waiting item.
+async function cancelQueuedTask(node, taskId) {
+  const state = node?._h3t;
+  const found = actionTaskForId(state, taskId);
+  if (!state || !found || !found.task) return false;
+  const { task, active } = found;
+  if (task.cancelled || task.finished) return false;
+  task.cancelled = true;
+  const label = String(task.label || "Item");
+  if (!active) {
+    const index = (state.actionQueue || []).indexOf(task);
+    if (index >= 0) state.actionQueue.splice(index, 1);
+    releaseActionTaskControl(task);
+    if (task.status) task.status.textContent = `${label} removed from the queue.`;
+    if (task.promptId) {
+      try {
+        await stopTaskPrompt(node, task, { interruptIfNotPending: false });
+      } catch (error) {
+        console.warn("[FilmAuteurStudio] could not remove a queued prompt:", error);
+      }
+    }
+    if (!paintActionQueue(node)) setQueueNext(node, "");
+    if (!state.activeActionTask && !(state.actionQueue || []).length) state.busy = false;
+    updateHeader(node);
+    return true;
+  }
+  if (task.kind === "blocking") {
+    state.blockingJob = "idle";
+    try {
+      if (typeof api.fetchApi === "function") {
+        await api.fetchApi("/film_auteur_studio/blocking_cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ node_id: String(node?.id || "") }),
+        });
+      }
+    } catch (error) {
+      console.warn("[FilmAuteurStudio] could not stop the camera setup build:", error);
+    }
+    if (task.status) task.status.textContent = `${label} cancelled.`;
+    scheduleQueueNext(node);
+  } else if (task.kind === "prompt" || !task.kind) {
+    if (task.status) task.status.textContent = `${label} cancelled.`;
+    if (String(task.promptId || "")) {
+      try {
+        await stopTaskPrompt(node, task, { interruptIfNotPending: true });
+      } catch (error) {
+        console.warn("[FilmAuteurStudio] could not stop a cancelled prompt:", error);
+      }
+      finishPromptTask(node, task);
+    } else if (task.trackedRun?.started) {
+      try {
+        await interruptComfyQueue();
+      } catch (error) {
+        console.warn("[FilmAuteurStudio] could not stop a cancelled prompt:", error);
+      }
+      finishPromptTask(node, task);
+    } else {
+      // queuePrompt is still answering; runPromptTask stops its own prompt
+      // when the answer arrives, so no other running prompt is interrupted.
+      finishPromptTask(node, task);
+    }
+  } else {
+    releaseActionTaskControl(task);
+    if (task.status) task.status.textContent = `${label} cancelled.`;
+  }
+  if (!paintActionQueue(node)) setQueueNext(node, "");
+  updateHeader(node);
+  return true;
 }
 
 function buildPane(node, tabId) {
@@ -6820,8 +7672,10 @@ function renderInspector(node) {
   host.dataset.open = "1";
   const head = el("div", "h3t-inspector-head");
   if (shot) {
-    head.appendChild(el("b", "", `${shot.label || shot.id} · ${Number(shot.duration || 0).toFixed(2)}s`));
-    head.appendChild(el("span", "", "clip"));
+    const audioSide = !shotAudioLinked(shot) && state.selectedKind === "audio";
+    const duration = audioSide ? shotAudioSpan(shot).duration : Number(shot.duration || 0);
+    head.appendChild(el("b", "", `${shot.label || shot.id} · ${Number(duration).toFixed(2)}s`));
+    head.appendChild(el("span", "", audioSide ? "audio clip" : (shotAudioLinked(shot) ? "clip" : "video clip")));
   } else {
     head.appendChild(el("b", "", "Adjustment layer"));
     head.appendChild(el("span", "", "all tracks below"));
@@ -6903,11 +7757,13 @@ function renderInspector(node) {
     clipActions.appendChild(extend);
     const removeClip = el("button", "h3t-shot-delete", "Delete");
     removeClip.type = "button";
-    removeClip.title = `Remove ${shot.label} from the Timeline and Shot List`;
+    removeClip.title = shotAudioLinked(shot)
+      ? `Remove ${shot.label} from the Timeline and Shot List`
+      : `Remove the selected ${state.selectedKind === "audio" ? "audio" : "video"} clip of ${shot.label}`;
     removeClip.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      deleteShot(node, shot.id);
+      deleteSelectedClip(node, shot);
     });
     clipActions.appendChild(removeClip);
     clip.appendChild(clipActions);
@@ -7561,6 +8417,257 @@ function audioLaneAtY(project, y) {
   return -1;
 }
 
+function projectShotById(project, id) {
+  return (project?.shots || []).find((shot) => shot?.id === id) || null;
+}
+
+// The selection is a list of clip sides: a linked shot is one item, and an
+// unlinked shot has separate video and audio items. state.selected stays the
+// last picked id so the inspector and older callers keep working.
+function selectionEntries(state) {
+  const project = state?.project;
+  const source = Array.isArray(state?.selection)
+    ? state.selection
+    : state?.selected
+      ? [{
+        id: state.selected,
+        kind: projectShotById(project, state.selected)
+          ? (shotAudioLinked(projectShotById(project, state.selected))
+            ? "linked" : (state.selectedKind === "audio" ? "audio" : "video"))
+          : "adjustment",
+      }]
+      : [];
+  const groups = new Map();
+  for (const item of source) {
+    const id = String(item?.id || "").trim();
+    if (!id) continue;
+    const shot = projectShotById(project, id);
+    if (shot) {
+      if (!groups.has(id)) groups.set(id, { shot, kinds: new Set() });
+      const group = groups.get(id);
+      const linked = shotAudioLinked(shot);
+      if (linked) group.kinds.add("linked");
+      else if (item.kind === "audio" && !shotAudioDeleted(shot)) group.kinds.add("audio");
+      else if (item.kind !== "audio" && item.kind !== "adjustment" && !shotVideoDeleted(shot)) group.kinds.add("video");
+      continue;
+    }
+    if (editableAdjustment(project, id)) {
+      if (!groups.has(id)) groups.set(id, { adjustment: true, kinds: new Set(["adjustment"]) });
+    }
+  }
+  const entries = [];
+  for (const [id, group] of groups) {
+    if (group.adjustment) {
+      entries.push({ id, kind: "adjustment" });
+      continue;
+    }
+    if (shotAudioLinked(group.shot)) {
+      if (!group.kinds.size) group.kinds.add("linked");
+      entries.push({ id, kind: "linked" });
+      continue;
+    }
+    for (const kind of ["video", "audio"]) {
+      if (group.kinds.has(kind)) entries.push({ id, kind });
+    }
+  }
+  return entries;
+}
+
+function clipSelectionEntry(shot, kind = "video") {
+  if (shotAudioLinked(shot)) return { id: shot.id, kind: "linked" };
+  return { id: shot.id, kind: kind === "audio" ? "audio" : "video" };
+}
+
+function clipSelected(state, shot, kind) {
+  if (!shot) return false;
+  const entries = selectionEntries(state);
+  if (shotAudioLinked(shot)) return entries.some((entry) => entry.id === shot.id);
+  return entries.some((entry) => entry.id === shot.id && entry.kind === kind);
+}
+
+function reconcileSelectionState(state) {
+  if (!state || !Array.isArray(state.selection)) return;
+  state.selection = selectionEntries(state);
+  if (!state.selection.length) {
+    state.selected = null;
+    state.selectedKind = null;
+    if (state.project) state.project.selected = null;
+    return;
+  }
+  if (!state.selection.some((entry) => entry.id === state.selected)) {
+    const chosen = state.selection[state.selection.length - 1];
+    state.selected = chosen.id;
+    state.selectedKind = chosen.kind;
+    if (state.project) state.project.selected = chosen.id;
+  } else {
+    const found = state.selection.find((entry) => entry.id === state.selected);
+    state.selectedKind = found?.kind || state.selectedKind;
+  }
+}
+
+function setTimelineSelection(node, entries, options = {}) {
+  const state = node?._h3t;
+  if (!state?.project) return;
+  state.selection = Array.isArray(entries) ? entries : [];
+  reconcileSelectionState(state);
+  state.project.selected = state.selected || null;
+  if (options.seek && state.selected) {
+    const shot = projectShotById(state.project, state.selected);
+    if (shot) state.project.playhead = round3(Number(shot.start) || 0);
+  }
+  if (options.write !== false) writeProject(node);
+  if (options.render !== false) renderAll(node);
+}
+
+function clearTimelineSelection(node) {
+  const state = node?._h3t;
+  if (!state?.project) return;
+  state.selection = [];
+  state.selected = null;
+  state.selectedKind = null;
+  state.project.selected = null;
+  renderInspector(node);
+  scheduleDraw(node);
+}
+
+function toggleClipSelection(node, shot, kind) {
+  const state = node?._h3t;
+  if (!state?.project || !shot) return;
+  const entry = clipSelectionEntry(shot, kind);
+  const entries = selectionEntries(state);
+  const index = shotAudioLinked(shot)
+    ? entries.findIndex((item) => item.id === shot.id)
+    : entries.findIndex((item) => item.id === shot.id && item.kind === entry.kind);
+  if (index >= 0) entries.splice(index, 1);
+  else entries.push(entry);
+  // Penultimate bounds when the toggle removed the last item keep the last
+  // remaining clip as the inspector's subject.
+  const primary = entries[entries.length - 1] || null;
+  state.selection = entries;
+  state.selected = primary ? primary.id : null;
+  state.selectedKind = primary ? primary.kind : null;
+  state.project.selected = state.selected;
+  writeProject(node);
+  renderAll(node);
+}
+
+// The rail left of each lane is a full-height button as wide as the lane's
+// left margin. The button starts at the canvas edge and ends at the lane's
+// zero mark, so the clip time axis keeps its own origin.
+const TRACK_RAIL_WIDTH = PAD;
+
+function trackControlAt(node, x, y, limit = TRACK_RAIL_WIDTH) {
+  const project = node?._h3t?.project;
+  if (!project || x < 0 || x >= limit) return null;
+  for (let index = 0; index < videoTrackCount(project); index += 1) {
+    const top = videoLaneTop(project, index);
+    if (y >= top && y <= top + LANE_H) {
+      return { kind: "video", index, hidden: videoTrackHidden(project, index) };
+    }
+  }
+  for (let index = 0; index < audioTrackCount(project); index += 1) {
+    const top = audioLaneTop(project, index);
+    if (y >= top && y <= top + AUDIO_LANE_H) {
+      return { kind: "audio", index, muted: audioTrackMuted(project, index) };
+    }
+  }
+  return null;
+}
+
+function toggleTrackFlag(node, kind, index) {
+  const state = node?._h3t;
+  const project = state?.project;
+  const track = Math.trunc(Number(index));
+  if (!project || !Number.isInteger(track) || track < 0 || track >= MAX_TRACKS) return false;
+  const key = kind === "video" ? "hidden_video_tracks" : "muted_audio_tracks";
+  const limit = kind === "video" ? videoTrackCount(project) : audioTrackCount(project);
+  if (track >= limit) return false;
+  const list = trackIndexList(project[key]);
+  const at = list.indexOf(track);
+  if (at >= 0) list.splice(at, 1);
+  else list.push(track);
+  const normalized = trackIndexList(list);
+  if (normalized.length) project[key] = normalized;
+  else delete project[key];
+  writeProject(node);
+  updateHeader(node);
+  updateMonitor(node);
+  scheduleDraw(node);
+  return true;
+}
+
+function drawTrackToggleIcon(ctx, kind, top, height, off) {
+  const cx = TRACK_RAIL_WIDTH / 2;
+  const cy = top + height / 2;
+  ctx.save();
+  ctx.strokeStyle = off ? "#5c6676" : "#aab8cc";
+  ctx.lineWidth = 1.4;
+  if (kind === "video") {
+    ctx.beginPath();
+    if (off) {
+      ctx.moveTo(cx - 5, cy - 5);
+      ctx.lineTo(cx + 5, cy + 5);
+      ctx.moveTo(cx + 5, cy - 5);
+      ctx.lineTo(cx - 5, cy + 5);
+      ctx.stroke();
+    } else {
+      ctx.moveTo(cx - 6.4, cy);
+      ctx.lineTo(cx - 3.6, cy - 3.6);
+      ctx.lineTo(cx, cy - 4.8);
+      ctx.lineTo(cx + 3.6, cy - 3.6);
+      ctx.lineTo(cx + 6.4, cy);
+      ctx.lineTo(cx + 3.6, cy + 3.6);
+      ctx.lineTo(cx, cy + 4.8);
+      ctx.lineTo(cx - 3.6, cy + 3.6);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 2);
+      ctx.lineTo(cx + 2, cy);
+      ctx.lineTo(cx, cy + 2);
+      ctx.lineTo(cx - 2, cy);
+      ctx.closePath();
+      ctx.fillStyle = "#aab8cc";
+      ctx.fill();
+    }
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(cx - 6, cy - 2);
+    ctx.lineTo(cx - 2.8, cy - 2);
+    ctx.lineTo(cx, cy - 4.8);
+    ctx.lineTo(cx, cy + 4.8);
+    ctx.lineTo(cx - 2.8, cy + 2);
+    ctx.lineTo(cx - 6, cy + 2);
+    ctx.closePath();
+    ctx.stroke();
+    if (off) {
+      ctx.beginPath();
+      ctx.moveTo(cx + 2, cy - 3);
+      ctx.lineTo(cx + 6, cy + 3);
+      ctx.moveTo(cx + 6, cy - 3);
+      ctx.lineTo(cx + 2, cy + 3);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(cx + 2, cy - 2);
+      ctx.lineTo(cx + 4, cy);
+      ctx.lineTo(cx + 2, cy + 2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function drawTrackToggleButton(ctx, kind, top, height, off) {
+  roundRect(ctx, 0, top, TRACK_RAIL_WIDTH, height, 4);
+  ctx.fillStyle = off ? "#141920" : "#1c2430";
+  ctx.fill();
+  ctx.strokeStyle = off ? "#2a323e" : "#36465c";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  drawTrackToggleIcon(ctx, kind, top, height, off);
+}
+
 function shotAt(node, x, y) {
   const project = node._h3t.project;
   const lane = videoLaneAtY(project, y);
@@ -7591,8 +8698,10 @@ function shotAtTime(node, seconds, allowEndFallback = true) {
     const end = Number(shot?.end) || start + (Number(shot?.duration) || 0);
     return seconds >= start && seconds < end;
   };
-  // The highest video track wins where tracks overlap, matching the export.
+  // The highest visible video track wins where tracks overlap, matching the
+  // export. A hidden track takes no part in the monitor.
   for (let index = videoTrackCount(project) - 1; index >= 0; index -= 1) {
+    if (videoTrackHidden(project, index)) continue;
     const shot = shotsOnVideoTrack(shots, index).find(holds);
     if (shot) return shot;
   }
@@ -7602,6 +8711,7 @@ function shotAtTime(node, seconds, allowEndFallback = true) {
     // The timeline previews and picks that overlap on the outgoing clip, so
     // the monitor keeps the same selection there while later cuts move.
     for (let index = videoTrackCount(project) - 1; index >= 0; index -= 1) {
+      if (videoTrackHidden(project, index)) continue;
       const shot = shotsOnVideoTrack(project?.shots || [], index).find(holds);
       if (shot) return shot;
     }
@@ -7651,10 +8761,10 @@ function edgeAt(node, x, y) {
     const distanceLeft = Math.abs(x - left);
     const distanceRight = Math.abs(x - right);
     if (distanceLeft <= 7 && index > 0) {
-      candidates.push({ shot, edge: "left", index, track: lane, distance: distanceLeft });
+      candidates.push({ shot, edge: "left", index, track: lane, distance: distanceLeft, kind: "video" });
     }
     if (distanceRight <= 7) {
-      candidates.push({ shot, edge: "right", index, track: lane, distance: distanceRight });
+      candidates.push({ shot, edge: "right", index, track: lane, distance: distanceRight, kind: "video" });
     }
   }
   if (!candidates.length) return null;
@@ -7665,32 +8775,91 @@ function edgeAt(node, x, y) {
   return candidates[0];
 }
 
-function beginEdgeDrag(node, shot, edge, x) {
+// Only an unlinked audio clip offers its own stretch handles; a linked clip is
+// still trimmed from its video edge.
+function audioEdgeAt(node, x, y) {
+  const project = node?._h3t?.project;
+  const lane = audioLaneAtY(project, y);
+  if (lane < 0) return null;
+  const shots = (project?.shots || [])
+    .filter((shot) => shot && !shot.covered_by && !shotAudioDeleted(shot))
+    .filter((shot) => !shotAudioLinked(shot) && shotAudioTrack(shot, project) === lane)
+    .sort((left, right) => shotAudioSpan(left).start - shotAudioSpan(right).start);
+  const candidates = [];
+  for (let index = 0; index < shots.length; index += 1) {
+    const shot = shots[index];
+    const span = shotAudioSpan(shot);
+    const left = xForTime(node, span.start);
+    const right = xForTime(node, span.end);
+    const distanceLeft = Math.abs(x - left);
+    const distanceRight = Math.abs(x - right);
+    if (distanceLeft <= 7 && (index > 0 || span.start > 0.0005)) {
+      candidates.push({ shot, edge: "left", index, track: lane, distance: distanceLeft, kind: "audio" });
+    }
+    if (distanceRight <= 7) {
+      candidates.push({ shot, edge: "right", index, track: lane, distance: distanceRight, kind: "audio" });
+    }
+  }
+  if (!candidates.length) return null;
+  const entries = selectionEntries(node._h3t);
+  const preferred = candidates.find((item) => entries.some((entry) => (
+    entry.id === item.shot.id && entry.kind === "audio"
+  )));
+  if (preferred) return preferred;
+  candidates.sort((a, b) => a.distance - b.distance);
+  return candidates[0];
+}
+
+function beginEdgeDrag(node, shot, edge, x, kind = "video") {
   const state = node._h3t;
   const shots = state.project?.shots || [];
-  const track = shotVideoTrack(shot, state.project);
-  const laneShots = shotsOnVideoTrack(shots, track)
-    .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
+  if (!shots.some((item) => item?.id === shot?.id)) return false;
+  const audioKind = kind === "audio";
+  if (audioKind && (shotAudioLinked(shot) || shotAudioDeleted(shot))) return false;
+  const track = audioKind ? shotAudioTrack(shot, state.project) : shotVideoTrack(shot, state.project);
+  const laneShots = audioKind
+    ? shots.filter((item) => item && !item.covered_by && !shotAudioDeleted(item)
+      && shotAudioTrack(item, state.project) === track)
+      .sort((left, right) => shotAudioSpan(left).start - shotAudioSpan(right).start)
+    : shotsOnVideoTrack(shots, track)
+      .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
   const index = laneShots.findIndex((item) => item.id === shot.id);
-  if (index < 0 || (edge === "left" && index === 0)) return false;
+  if (index < 0) return false;
+  if (audioKind) {
+    const span = shotAudioSpan(shot);
+    if (edge === "left" && span.start <= 0.0005) return false;
+  } else if (edge === "left" && index === 0) {
+    return false;
+  }
   state.edgeDrag = {
     id: shot.id,
     edge,
+    kind: audioKind ? "audio" : "video",
     track,
     startX: x,
     fps: Number(widget(node, "fps")?.value ?? 24) || 24,
     total: Number(state.project.duration) || 0,
-    shots: laneShots.map((item) => ({
-      id: item.id,
-      start: item.start,
-      end: item.end,
-      duration: item.duration,
-      source_duration: item.source_duration,
-      trim_in: item.trim_in,
-      trim_out: item.trim_out,
-      extend_head: item.extend_head,
-      extend_tail: item.extend_tail,
-    })),
+    shots: laneShots.map((item) => {
+      const audioSpan = shotAudioSpan(item);
+      return {
+        id: item.id,
+        start: item.start,
+        end: item.end,
+        duration: item.duration,
+        source_duration: item.source_duration,
+        trim_in: item.trim_in,
+        trim_out: item.trim_out,
+        extend_head: item.extend_head,
+        extend_tail: item.extend_tail,
+        audio_start: shotAudioLinked(item) ? item.audio_start : audioSpan.start,
+        audio_end: shotAudioLinked(item) ? item.audio_end : audioSpan.end,
+        audio_duration: shotAudioLinked(item) ? item.audio_duration : audioSpan.duration,
+        audio_trim_in: item.audio_trim_in,
+        audio_trim_out: item.audio_trim_out,
+        audio_extend_head: item.audio_extend_head,
+        audio_extend_tail: item.audio_extend_tail,
+      };
+    }),
   };
   state.drag = null;
   return true;
@@ -7701,17 +8870,36 @@ function applyEdgeDrag(node, x) {
   const drag = state.edgeDrag;
   if (!drag) return;
   const shots = state.project?.shots || [];
-  const laneShots = shotsOnVideoTrack(shots, drag.track)
-    .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
+  const audioKind = drag.kind === "audio";
+  const laneShots = audioKind
+    ? shots.filter((item) => item && !item.covered_by && !shotAudioDeleted(item)
+      && shotAudioTrack(item, state.project) === drag.track)
+      .sort((left, right) => shotAudioSpan(left).start - shotAudioSpan(right).start)
+    : shotsOnVideoTrack(shots, drag.track)
+      .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
   const originals = new Map(drag.shots.map((item) => [item.id, item]));
-  for (const shot of shots) {
-    const original = originals.get(shot.id);
-    if (!original) continue;
+  const restore = (shot, original) => {
+    if (audioKind) {
+      shot.audio_start = original.audio_start;
+      shot.audio_end = original.audio_end;
+      shot.audio_duration = original.audio_duration;
+      for (const field of ["audio_trim_in", "audio_trim_out", "audio_extend_head", "audio_extend_tail"]) {
+        if (original[field] == null) delete shot[field];
+        else shot[field] = original[field];
+      }
+      return;
+    }
     shot.start = original.start;
     shot.end = original.end;
     shot.duration = original.duration;
-    if (original.source_duration == null) delete shot.source_duration;
-    else shot.source_duration = original.source_duration;
+    for (const field of ["source_duration", "trim_in", "trim_out", "extend_head", "extend_tail"]) {
+      if (original[field] == null) delete shot[field];
+      else shot[field] = original[field];
+    }
+  };
+  for (const shot of shots) {
+    const original = originals.get(shot.id);
+    if (original) restore(shot, original);
   }
   const index = laneShots.findIndex((item) => item.id === drag.id);
   if (index < 0) return;
@@ -7720,6 +8908,32 @@ function applyEdgeDrag(node, x) {
   const frame = 1 / Math.max(1, drag.fps);
   const rawDelta = (x - drag.startX) / Math.max(1, state.zoom);
   const delta = Math.round(rawDelta / frame) * frame;
+  if (audioKind) {
+    const originalStart = Number(original.audio_start ?? shot.audio_start ?? shot.start) || 0;
+    const originalDuration = Number(original.audio_duration ?? shot.audio_duration ?? shot.duration) || 0;
+    const originalEnd = originalStart + originalDuration;
+    let nextStart = originalStart;
+    let nextDuration = originalDuration;
+    if (drag.edge === "right") {
+      nextDuration = round3(Math.max(MIN_SHOT_DURATION, originalDuration + delta));
+    } else {
+      nextStart = round3(clamp(originalStart + delta, 0, Math.max(0, originalEnd - MIN_SHOT_DURATION)));
+      nextDuration = round3(Math.max(MIN_SHOT_DURATION, originalEnd - nextStart));
+    }
+    const applied = round3(nextDuration - originalDuration);
+    if (Math.abs(applied) < 0.0001 && Math.abs(nextStart - originalStart) < 0.0001) return;
+    shot.audio_start = nextStart;
+    shot.audio_duration = nextDuration;
+    shot.audio_end = round3(nextStart + nextDuration);
+    adjustShotEdge(shot, original, drag.edge, applied, "audio_");
+    // Only the audio clip changes: no video clip and no other audio clip moves.
+    state.project.duration = timelineShotsDuration(shots);
+    state.project.playhead = round3(clamp(Number(state.project.playhead) || 0, 0, state.project.duration));
+    updateHeader(node);
+    updateMonitor(node);
+    drawTimeline(node);
+    return;
+  }
   const growth = drag.edge === "right" ? delta : -delta;
   const duration = round3(Math.max(MIN_SHOT_DURATION, original.duration + growth));
   const applied = round3(duration - original.duration);
@@ -7944,14 +9158,30 @@ function reorderShot(node, id, insertionIndex) {
 // A dragged clip is placed where the pointer puts it. The space it leaves
 // behind stays empty; clips it would sit on slide along until they touch.
 // Only clips on the same video track constrain it, so V2 can overlap V1.
-function moveShotTo(shots, id, start, track = null) {
+function moveShotTo(shots, id, start, track = null, kind = "video") {
   const shot = (Array.isArray(shots) ? shots : []).find((item) => item.id === id);
   if (!shot) return 0;
+  if (kind === "audio") {
+    if (shotAudioLinked(shot)) return layOutTracks(shots);
+    if (track !== null && track !== undefined) {
+      shot.audio_track = clamp(Math.trunc(Number(track) || 0), 0, MAX_TRACKS - 1);
+    }
+    const span = shotAudioSpan(shot);
+    const duration = Math.max(MIN_SHOT_DURATION, Number(span.duration) || 0);
+    const nextStart = round3(Math.max(0, Number(start) || 0));
+    shot.audio_start = nextStart;
+    shot.audio_duration = round3(duration);
+    shot.audio_end = round3(nextStart + duration);
+    return timelineShotsDuration(shots);
+  }
   if (track !== null && track !== undefined) {
     const nextTrack = clamp(Math.trunc(Number(track) || 0), 0, MAX_TRACKS - 1);
     const oldTrack = Math.max(0, Math.trunc(Number(shot.video_track) || 0));
     shot.video_track = nextTrack;
-    if (Math.trunc(Number(shot.audio_track) || 0) === oldTrack) shot.audio_track = nextTrack;
+    if (shotAudioLinked(shot)
+      && Math.trunc(Number(shot.audio_track) || 0) === oldTrack) {
+      shot.audio_track = nextTrack;
+    }
   }
   shot.start = round3(Math.max(0, Number(start) || 0));
   return layOutTracks(shots);
@@ -7983,9 +9213,10 @@ function applyShotDrag(node, x, y = null) {
   if (!drag?.moved) return;
   const shot = shots.find((item) => item.id === drag.id);
   if (!shot) return;
-  let track = shotVideoTrack(shot, state.project);
+  const audioKind = drag.kind === "audio";
+  let track = audioKind ? shotAudioTrack(shot, state.project) : shotVideoTrack(shot, state.project);
   if (y !== null && y !== undefined) {
-    const lane = videoLaneAtY(state.project, y);
+    const lane = audioKind ? audioLaneAtY(state.project, y) : videoLaneAtY(state.project, y);
     if (lane >= 0) track = lane;
   }
   drag.track = track;
@@ -7993,7 +9224,9 @@ function applyShotDrag(node, x, y = null) {
   const frame = 1 / Math.max(1, fps);
   const desired = Math.max(0, timeForX(node, x) - (Number(drag.grabbed) || 0));
   const snapped = Math.round(desired / frame) * frame;
-  state.project.duration = moveShotTo(shots, drag.id, snapped, track);
+  state.project.duration = moveShotTo(
+    shots, drag.id, snapped, track, audioKind ? "audio" : "video",
+  );
   state.project.playhead = round3(
     clamp(Number(state.project.playhead) || 0, 0, state.project.duration),
   );
@@ -8004,19 +9237,59 @@ function applyShotDrag(node, x, y = null) {
 function canvasPointerDown(node, x, y, event) {
   const state = node._h3t;
   if (!state?.project || event?.button !== 0) return;
-  const edge = edgeAt(node, x, y);
+  const control = trackControlAt(node, x, y);
+  if (control) {
+    toggleTrackFlag(node, control.kind, control.index);
+    event.preventDefault?.();
+    return;
+  }
+  const edge = edgeAt(node, x, y) || audioEdgeAt(node, x, y);
   const shot = shotAt(node, x, y);
   const adjustment = adjustmentSpanAt(node, x, y);
-  const audioShot = shot ? null : audioShotAt(node, x, y);
+  const audioShot = shot ? null : (audioLaneAtY(state.project, y) >= 0 ? audioClipAt(node, x, y) : null);
   const gap = laneGapClick(node, x, y);
   const playheadX = xForTime(node, state.project?.playhead || 0);
   const nearPlayhead = Math.abs(x - playheadX) <= 8;
   const onRuler = y <= RULER_H;
+  if (event.shiftKey) {
+    // Shift-click picks multiple clips. On a clip it toggles that side; on empty
+    // space it starts a selection box instead of grabbing the playhead.
+    stopPlayback(node, false);
+    if (shot) {
+      toggleClipSelection(node, shot, "video");
+      event.preventDefault?.();
+      return;
+    }
+    if (audioShot) {
+      toggleClipSelection(node, audioShot, "audio");
+      event.preventDefault?.();
+      return;
+    }
+    if (adjustment) {
+      selectAdjustment(node, adjustment.id);
+      event.preventDefault?.();
+      return;
+    }
+    state.marquee = {
+      startX: x, startY: y, x, y,
+      base: selectionEntries(state),
+      pointerId: event.pointerId,
+    };
+    try {
+      state.canvas.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Pointer capture is best-effort.
+    }
+    event.preventDefault?.();
+    return;
+  }
   stopPlayback(node, false);
   if (onRuler || nearPlayhead) {
     state.scrub = { pointerId: event.pointerId };
     if (!nearPlayhead) {
+      state.selection = [];
       state.selected = null;
+      state.selectedKind = null;
       state.project.selected = null;
       renderInspector(node);
     }
@@ -8043,8 +9316,9 @@ function canvasPointerDown(node, x, y, event) {
     return;
   }
   if (edge) {
-    selectShot(node, edge.shot.id, true);
-    if (beginEdgeDrag(node, edge.shot, edge.edge, x)) {
+    const kind = edge.kind || "video";
+    selectShot(node, edge.shot.id, kind !== "audio", kind);
+    if (beginEdgeDrag(node, edge.shot, edge.edge, x, kind)) {
       try {
         state.canvas.setPointerCapture?.(event.pointerId);
       } catch {
@@ -8055,9 +9329,9 @@ function canvasPointerDown(node, x, y, event) {
     }
   }
   if (shot) {
-    selectShot(node, shot.id, true);
+    selectShot(node, shot.id, true, "video");
     state.drag = {
-      id: shot.id, startX: x, startY: y, x, moved: false,
+      id: shot.id, kind: "video", startX: x, startY: y, x, moved: false,
       // Alt turns the drag into a reorder; a plain drag moves the clip in time.
       reorder: Boolean(event.altKey),
       // Where in the clip the pointer grabbed it, so it moves with the hand.
@@ -8072,13 +9346,27 @@ function canvasPointerDown(node, x, y, event) {
     return;
   }
   if (audioShot) {
-    // A clip's sound block selects that shot, which is what opens the panel.
-    selectShot(node, audioShot.id, false);
+    selectShot(node, audioShot.id, false, "audio");
+    if (!shotAudioLinked(audioShot)) {
+      const span = shotAudioSpan(audioShot);
+      state.drag = {
+        id: audioShot.id, kind: "audio", startX: x, startY: y, x, moved: false,
+        reorder: false,
+        grabbed: Math.max(0, timeForX(node, x) - span.start),
+      };
+      try {
+        state.canvas.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Pointer capture is best-effort.
+      }
+    }
     event.preventDefault?.();
     return;
   }
   state.scrub = { pointerId: event.pointerId };
+  state.selection = [];
   state.selected = null;
+  state.selectedKind = null;
   state.project.selected = null;
   renderInspector(node);
   setPlayhead(node, timeForX(node, x), true);
@@ -8093,6 +9381,14 @@ function canvasPointerDown(node, x, y, event) {
 function canvasPointerMove(node, x, y) {
   const state = node._h3t;
   if (!state) return;
+  if (state.marquee) {
+    state.marquee.x = x;
+    state.marquee.y = y;
+    state.canvas.style.cursor = "crosshair";
+    state.canvas.title = "Drag to select clips";
+    scheduleDraw(node);
+    return;
+  }
   if (state.scrub) {
     state.canvas.style.cursor = "ew-resize";
     state.canvas.title = "Drag to scrub the timeline";
@@ -8108,7 +9404,8 @@ function canvasPointerMove(node, x, y) {
   if (state.drag) {
     state.drag.x = x;
     // Vertical travel counts too, so dragging a clip onto another video track
-    // starts a move even when the pointer never travels sideways.
+    // starts a move even when the pointer never travels sideways. An unlinked
+    // audio clip can also move between audio tracks.
     if (!state.drag.moved
       && (Math.abs(x - state.drag.startX) > 4
         || Math.abs(y - (state.drag.startY ?? y)) > 4)) {
@@ -8122,10 +9419,30 @@ function canvasPointerMove(node, x, y) {
       scheduleDraw(node);
     }
   }
-  const edge = edgeAt(node, x, y);
+  const control = trackControlAt(node, x, y);
+  if (control && !state.drag?.moved && !state.edgeDrag) {
+    state.canvas.style.cursor = "pointer";
+    if (control.kind === "video") {
+      state.canvas.title = control.hidden
+        ? `Show V${control.index + 1} video` : `Hide V${control.index + 1} video`;
+    } else {
+      state.canvas.title = control.muted
+        ? `Unmute A${control.index + 1} audio` : `Mute A${control.index + 1} audio`;
+    }
+    state.hoverGap = null;
+    return;
+  }
+  const edge = edgeAt(node, x, y) || audioEdgeAt(node, x, y);
   const shot = shotAt(node, x, y);
+  const audioShot = shot ? null : audioClipAt(node, x, y);
   if (!state.drag || !state.drag.moved) {
-    state.canvas.style.cursor = edge ? "ew-resize" : shot ? "grab" : "crosshair";
+    state.canvas.style.cursor = edge
+      ? "ew-resize"
+      : shot
+        ? "grab"
+        : audioShot
+          ? (shotAudioLinked(audioShot) ? "pointer" : "grab")
+          : "crosshair";
   }
   const hoverGap = !state.drag?.moved && !state.edgeDrag ? laneGapClick(node, x, y) : null;
   const gapChanged = (state.hoverGap?.start ?? null) !== (hoverGap?.start ?? null);
@@ -8147,20 +9464,29 @@ function canvasPointerMove(node, x, y) {
     ? `Drag ${edge.edge} edge to stretch`
     : shot
       ? `${shot.label} · ${Number(shot.duration).toFixed(2)}s · ${shot.status} · drag to move, alt-drag to reorder`
-      : "";
+      : audioShot
+        ? (shotAudioLinked(audioShot)
+          ? `${audioShot.label} · audio · click to select`
+          : `${audioShot.label} · audio · drag to move, drag an edge to stretch`)
+        : "";
 }
 
 // Split a change at one edge into the media the clip already has (put trimmed
 // material back) and material H3 still has to generate for that side.
-function adjustShotEdge(shot, original, edge, growth) {
+function adjustShotEdge(shot, original, edge, growth, prefix = "") {
+  const field = (name) => `${prefix}${name}`;
+  const read = (name) => {
+    const key = field(name);
+    return key in original ? original[key] : (prefix ? 0 : original[name]);
+  };
   const side = edge === "right" ? "tail" : "head";
   const trims = {
-    head: Math.max(0, Number(original.trim_in) || 0),
-    tail: Math.max(0, Number(original.trim_out) || 0),
+    head: Math.max(0, Number(read("trim_in")) || 0),
+    tail: Math.max(0, Number(read("trim_out")) || 0),
   };
   const pending = {
-    head: Math.max(0, Number(original.extend_head) || 0),
-    tail: Math.max(0, Number(original.extend_tail) || 0),
+    head: Math.max(0, Number(read("extend_head")) || 0),
+    tail: Math.max(0, Number(read("extend_tail")) || 0),
   };
   let amount = Math.abs(round3(growth));
   if (growth > 0) {
@@ -8179,10 +9505,10 @@ function adjustShotEdge(shot, original, edge, growth) {
   const media = Number(original.source_duration) || 0;
   if (!(media > 0)) {
     // Nothing has been rendered, so there is no media to trim or continue.
-    delete shot.trim_in;
-    delete shot.trim_out;
-    delete shot.extend_head;
-    delete shot.extend_tail;
+    delete shot[field("trim_in")];
+    delete shot[field("trim_out")];
+    delete shot[field("extend_head")];
+    delete shot[field("extend_tail")];
     return;
   }
   // A clip always keeps its half second, so the trims can never claim more of
@@ -8200,12 +9526,12 @@ function adjustShotEdge(shot, original, edge, growth) {
     trims[side] = round3(Math.max(0, trims[side] - round3(total - limit)));
   }
   const fields = [
-    ["trim_in", trims.head], ["trim_out", trims.tail],
-    ["extend_head", pending.head], ["extend_tail", pending.tail],
+    [field("trim_in"), trims.head], [field("trim_out"), trims.tail],
+    [field("extend_head"), pending.head], [field("extend_tail"), pending.tail],
   ];
-  for (const [field, value] of fields) {
-    if (value > 0.0005) shot[field] = round3(value);
-    else delete shot[field];
+  for (const [key, value] of fields) {
+    if (value > 0.0005) shot[key] = round3(value);
+    else delete shot[key];
   }
 }
 
@@ -8229,8 +9555,9 @@ function shotAudioPeaks(lane, shot) {
   const peaks = lane.peaks;
   if (!peaks.length) return [];
   const duration = Math.max(0.001, Number(lane.duration) || 0);
-  const from = Number(shot?.start) || 0;
-  const to = Math.max(from, Number(shot?.end) || from);
+  const span = shotAudioSpan(shot);
+  const from = span.start;
+  const to = Math.max(from, span.end);
   const values = [];
   for (let index = 0; index < peaks.length; index++) {
     const at = peaks.length === 1 ? 0 : index / (peaks.length - 1) * duration;
@@ -8279,19 +9606,22 @@ function drawAudioLane(ctx, state, width, total, trackIndex = 0, node = null) {
   const top = audioLaneTop(project, trackIndex);
   const left = PAD;
   const laneWidth = width - PAD * 2;
+  const muted = audioTrackMuted(project, trackIndex);
   roundRect(ctx, left, top, laneWidth, AUDIO_LANE_H, 6);
-  ctx.fillStyle = "#151920";
+  ctx.fillStyle = muted ? "#11141a" : "#151920";
   ctx.fill();
-  ctx.strokeStyle = "#2f2a20";
+  ctx.strokeStyle = muted ? "#262b34" : "#2f2a20";
   ctx.lineWidth = 1;
   ctx.stroke();
-  ctx.fillStyle = "#8c7956";
+      drawTrackToggleButton(ctx, "audio", top, AUDIO_LANE_H, muted);
+  ctx.fillStyle = muted ? "#665d4c" : "#8c7956";
   ctx.font = "10px system-ui, sans-serif";
   ctx.fillText(`A${trackIndex + 1} · audio`, left + 8, top + 12);
   const lane = audioLane(project);
   const audioShots = timelineLayout(project, node).shots
+    .filter((shot) => !shotAudioDeleted(shot))
     .filter((shot) => shotAudioTrack(shot, project) === trackIndex)
-    .sort((a, b) => a.start - b.start);
+    .sort((a, b) => shotAudioSpan(a).start - shotAudioSpan(b).start);
   const mid = top + 27;
   if (audioShots.length) {
     // One block per shot, rendered or not: the lane is the timeline's map of
@@ -8299,25 +9629,31 @@ function drawAudioLane(ctx, state, width, total, trackIndex = 0, node = null) {
     // placeholders of the shots after it away. A shot with saved audio draws
     // its own slice of the mix inside its block.
     for (const shot of audioShots) {
-      const x = PAD + Number(shot.start) * state.zoom;
-      const right = PAD + Number(shot.end) * state.zoom;
+      const span = shotAudioSpan(shot);
+      const x = PAD + Number(span.start) * state.zoom;
+      const right = PAD + Number(span.end) * state.zoom;
       const blockWidth = Math.max(2, right - x - 1);
       const hasAudio = Boolean(shot.audio_file || shot.audio_url);
+      const selected = clipSelected(state, shot, "audio");
       roundRect(ctx, x + 0.5, top + 18, blockWidth, AUDIO_LANE_H - 24, 3);
-      ctx.fillStyle = hasAudio ? "rgba(122,91,53,.65)" : "rgba(122,91,53,.14)";
+      ctx.fillStyle = hasAudio
+        ? (muted ? "rgba(122,91,53,.3)" : "rgba(122,91,53,.65)")
+        : "rgba(122,91,53,.14)";
       ctx.fill();
       ctx.setLineDash(hasAudio ? [] : [4, 3]);
-      ctx.strokeStyle = hasAudio ? "#c9a24a" : "#5c5138";
+      ctx.strokeStyle = selected ? "#7bd88f" : (hasAudio ? "#c9a24a" : "#5c5138");
+      ctx.lineWidth = selected ? 2 : 1;
       ctx.stroke();
+      ctx.lineWidth = 1;
       ctx.setLineDash([]);
-      if (hasAudio && blockWidth > 8) {
+      if (hasAudio && blockWidth > 8 && !muted) {
         drawWaveform(
           ctx, shotAudioPeaks(lane, shot), x + 2, right - 2,
           top + 32, Math.min(7, (AUDIO_LANE_H - 30) / 2),
         );
       }
       if (blockWidth > 58) {
-        ctx.fillStyle = "#e8dcbc";
+        ctx.fillStyle = muted ? "#9c8d72" : "#e8dcbc";
         ctx.font = "9px system-ui, sans-serif";
         ctx.fillText(shot.label || `Shot ${shot.index}`, x + 4, top + 26);
       }
@@ -8406,7 +9742,7 @@ function drawAdjustmentLane(node, ctx, width) {
 // hatched band, so an extended clip never reads as finished material: the band
 // marks the seconds the timeline gained, and Extend generates just those
 // seconds as a continuation of the clip's edge.
-function drawShotExtension(ctx, node, shot, left, top, width, height) {
+function drawShotExtension(ctx, node, shot, left, top, width, height, dimmed = false) {
   const head = Math.max(0, Number(shot?.extend_head) || 0);
   const tail = Math.max(0, Number(shot?.extend_tail) || 0);
   if (!(head > 0.0005 || tail > 0.0005)) return;
@@ -8429,9 +9765,9 @@ function drawShotExtension(ctx, node, shot, left, top, width, height) {
   roundRect(ctx, left + 0.5, top, Math.max(1, width - 1), height, 4);
   ctx.clip();
   for (const band of bands) {
-    ctx.fillStyle = "rgba(201,162,74,.24)";
+    ctx.fillStyle = dimmed ? "rgba(120,128,140,.16)" : "rgba(201,162,74,.24)";
     ctx.fillRect(band.x, top, band.width, height);
-    ctx.strokeStyle = "rgba(240,201,106,.5)";
+    ctx.strokeStyle = dimmed ? "rgba(150,160,175,.35)" : "rgba(240,201,106,.5)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let at = band.x - height; at < band.x + band.width; at += 7) {
@@ -8441,7 +9777,7 @@ function drawShotExtension(ctx, node, shot, left, top, width, height) {
     ctx.stroke();
   }
   // The dashed edge line is where the material the clip already has stops.
-  ctx.strokeStyle = "#f0c96a";
+  ctx.strokeStyle = dimmed ? "#7a8494" : "#f0c96a";
   ctx.lineWidth = 1;
   ctx.setLineDash([3, 2]);
   for (const band of bands) {
@@ -8453,7 +9789,7 @@ function drawShotExtension(ctx, node, shot, left, top, width, height) {
   }
   ctx.setLineDash([]);
   ctx.restore();
-  ctx.fillStyle = "#f0c96a";
+  ctx.fillStyle = dimmed ? "#7a8494" : "#f0c96a";
   ctx.font = "600 9px system-ui, sans-serif";
   for (const band of bands) {
     if (band.width > 44) ctx.fillText("extend", band.x + 5, top + height - 8);
@@ -8471,7 +9807,7 @@ function drawTimeline(node) {
   const shots = project?.shots || [];
   const layout = timelineLayout(project, node);
   const timelineShots = layout.shots;
-  const total = Math.max(0.5, layout.duration);
+  const total = Math.max(0.5, layout.duration, timelineShotsDuration(shots));
   const visible = laneMetrics(node).width;
   const width = Math.max(visible, PAD * 2 + total * state.zoom);
   const height = timelineCanvasHeight(project);
@@ -8519,21 +9855,23 @@ function drawTimeline(node) {
   const videoTracks = videoTrackCount(project);
   for (let lane = 0; lane < videoTracks; lane += 1) {
     const top = videoLaneTop(project, lane);
-    ctx.fillStyle = "#151920";
-    ctx.strokeStyle = "#232a35";
+    const hidden = videoTrackHidden(project, lane);
+    ctx.fillStyle = hidden ? "#11141a" : "#151920";
+    ctx.strokeStyle = hidden ? "#262b34" : "#232a35";
     roundRect(ctx, PAD, top, width - PAD * 2, LANE_H, 6);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = "#66707f";
+    drawTrackToggleButton(ctx, "video", top, LANE_H, hidden);
+    ctx.fillStyle = hidden ? "#4f5968" : "#66707f";
     ctx.font = "10px system-ui, sans-serif";
-    ctx.fillText(`V${lane + 1} · shots`, PAD + 8, top + 12);
+    ctx.fillText(`V${lane + 1} · video`, PAD + 8, top + 12);
     const laneShots = shotsOnVideoTrack(timelineShots, lane)
       .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
     if (!laneShots.length && lane === 0 && !shots.length) {
       ctx.fillStyle = "#66707f";
       ctx.font = "12px system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("Write a prompt to plan shots", width / 2, top + LANE_H / 2 + 12);
+      ctx.fillText("Write a prompt to plan video", width / 2, top + LANE_H / 2 + 12);
       ctx.textAlign = "left";
     }
     for (const [shotIndex, shot] of laneShots.entries()) {
@@ -8542,15 +9880,17 @@ function drawTimeline(node) {
       const blockWidth = Math.max(3, right - left - 1);
       const shotTop = top + 20;
       const shotHeight = LANE_H - 30;
-      const selected = shot.id === state.selected;
+      const selected = clipSelected(state, shot, "video");
       const status = shot.status || "placeholder";
-      const palette = status === "rendered"
-        ? { fill: "#1d3527", stroke: "#4f9d6a", text: "#cfe8d8" }
-        : status === "rendering"
-          ? { fill: "#2d2a1f", stroke: "#c9a24a", text: "#e8dcbc" }
-          : status === "error"
-            ? { fill: "#3a2024", stroke: "#b4555f", text: "#eccfd2" }
-            : { fill: "#232a35", stroke: "#495469", text: "#aab4c5" };
+      const palette = hidden
+        ? { fill: "#1b1f25", stroke: "#3a4350", text: "#737d8c" }
+        : status === "rendered"
+          ? { fill: "#1d3527", stroke: "#4f9d6a", text: "#cfe8d8" }
+          : status === "rendering"
+            ? { fill: "#2d2a1f", stroke: "#c9a24a", text: "#e8dcbc" }
+            : status === "error"
+              ? { fill: "#3a2024", stroke: "#b4555f", text: "#eccfd2" }
+              : { fill: "#232a35", stroke: "#495469", text: "#aab4c5" };
       ctx.fillStyle = palette.fill;
       ctx.strokeStyle = selected ? "#7bd88f" : palette.stroke;
       ctx.lineWidth = selected ? 2 : 1;
@@ -8559,9 +9899,11 @@ function drawTimeline(node) {
       ctx.fill();
       ctx.stroke();
       ctx.setLineDash([]);
-      drawShotExtension(ctx, node, shot, left, shotTop, blockWidth, shotHeight);
+      drawShotExtension(ctx, node, shot, left, shotTop, blockWidth, shotHeight, hidden);
       if (blockWidth >= 9) {
-        ctx.fillStyle = selected ? "rgba(169,224,184,.75)" : "rgba(220,235,255,.22)";
+        ctx.fillStyle = selected
+          ? "rgba(169,224,184,.75)"
+          : (hidden ? "rgba(150,160,175,.12)" : "rgba(220,235,255,.22)");
         if (shotIndex > 0) ctx.fillRect(left + 1, shotTop + 2, 3, shotHeight - 4);
         ctx.fillRect(right - 4, shotTop + 2, 3, shotHeight - 4);
       }
@@ -8570,7 +9912,9 @@ function drawTimeline(node) {
       const sceneCuts = Array.isArray(shot.scene_cuts) ? shot.scene_cuts : [];
       if (sceneCuts.length && blockWidth > 10) {
         ctx.save();
-        ctx.strokeStyle = selected ? "rgba(169,224,184,.85)" : "rgba(220,235,255,.5)";
+        ctx.strokeStyle = selected
+          ? "rgba(169,224,184,.85)"
+          : (hidden ? "rgba(150,160,175,.25)" : "rgba(220,235,255,.5)");
         ctx.fillStyle = ctx.strokeStyle;
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 2]);
@@ -8602,7 +9946,9 @@ function drawTimeline(node) {
           : String(shot.index);
         ctx.fillText(label, left + 7, shotTop + 16);
         if (blockWidth > 90 && shot.prompt) {
-          ctx.fillStyle = status === "placeholder" ? "#78849a" : "#9fb3a8";
+          ctx.fillStyle = hidden
+            ? "#5f6977"
+            : (status === "placeholder" ? "#78849a" : "#9fb3a8");
           ctx.font = "10px system-ui, sans-serif";
           const text = String(shot.prompt).replace(/\s+/g, " ").trim();
           ctx.fillText(text, left + 7, shotTop + 34);
@@ -8615,6 +9961,7 @@ function drawTimeline(node) {
   const transitions = projectTransitions(project);
   if (transitions.length) {
     for (let lane = 0; lane < videoTracks; lane += 1) {
+      const hidden = videoTrackHidden(project, lane);
       const laneShots = shotsOnVideoTrack(shots, lane)
         .sort((left, right) => (Number(left.start) || 0) - (Number(right.start) || 0));
       const top = videoLaneTop(project, lane);
@@ -8622,7 +9969,7 @@ function drawTimeline(node) {
         const transition = transitionForCut(project, cut.left.id, cut.right.id);
         if (!transition) continue;
         const x = Math.round(xForTime(node, layout.cutTime(cut))) + 0.5;
-        ctx.fillStyle = transition.mode === "morph cut" ? "#7aa7e8"
+        ctx.fillStyle = hidden ? "#4a5260" : transition.mode === "morph cut" ? "#7aa7e8"
           : transition.mode === "dip to color"
             ? (/^#[0-9a-fA-F]{6}$/.test(String(project?.dip_color || ""))
               ? String(project.dip_color) : "#b9b9c9")
@@ -8682,6 +10029,20 @@ function drawTimeline(node) {
 
   for (let lane = 0; lane < audioTrackCount(project); lane += 1) {
     drawAudioLane(ctx, state, width, total, lane, node);
+  }
+
+  if (state.marquee) {
+    const left = Math.min(state.marquee.startX, state.marquee.x);
+    const right = Math.max(state.marquee.startX, state.marquee.x);
+    const top = Math.min(state.marquee.startY, state.marquee.y);
+    const bottom = Math.max(state.marquee.startY, state.marquee.y);
+    ctx.fillStyle = "rgba(111,143,216,.18)";
+    ctx.fillRect(left, top, Math.max(1, right - left), Math.max(1, bottom - top));
+    ctx.strokeStyle = "#6f8fd8";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(left + 0.5, top + 0.5, Math.max(1, right - left), Math.max(1, bottom - top));
+    ctx.setLineDash([]);
   }
 
   const playheadX = Math.round(xForTime(node, project?.playhead || 0)) + 0.5;
@@ -9227,10 +10588,28 @@ function shotSourceRate(shot) {
 
 // The WAV holds the whole clip's sound in the same source seconds the picture
 // seeks in, so one playhead position drives both.
-function syncMonitorAudio(node, shot, target, useWav) {
+function detachedAudioSourceTime(shot, seconds) {
+  const span = shotAudioSpan(shot);
+  const media = Number(shot?.source_duration) || 0;
+  const trimIn = Math.max(0, Number(shot?.audio_trim_in) || 0);
+  const trimOut = Math.max(0, Number(shot?.audio_trim_out) || 0);
+  const duration = Math.max(0.001, span.duration);
+  const local = clamp(Number(seconds) - span.start, 0, span.duration);
+  if (!(media > 0)) return round3(trimIn + local);
+  const windowSeconds = Math.max(0, media - trimIn - trimOut);
+  if (windowSeconds >= duration - 0.02) return round3(trimIn + local);
+  return round3(trimIn + Math.min(windowSeconds, (local / duration) * windowSeconds));
+}
+
+function syncMonitorAudio(node, shot, target, useWav, muted = false) {
   const state = node._h3t;
   const element = state?.screenAudio;
   if (!element) return;
+  if (!shot || muted) {
+    if (!element.paused) element.pause();
+    applyMonitorVolume(state, element, 0);
+    return;
+  }
   const url = useWav ? monitorAudioUrl(shot) : "";
   if (!url) {
     if (!element.paused) element.pause();
@@ -9243,7 +10622,7 @@ function syncMonitorAudio(node, shot, target, useWav) {
     element.load();
   }
   applyMonitorVolume(state, element, shotVolume(shot));
-  element.playbackRate = shotSourceRate(shot);
+  element.playbackRate = shotAudioLinked(shot) ? shotSourceRate(shot) : 1;
   const drift = Math.abs((Number(element.currentTime) || 0) - target);
   if (element.readyState >= 1 && drift > (state.playing ? 0.06 : 0.02)) {
     try { element.currentTime = target; } catch (error) { /* seek is best effort */ }
@@ -9789,16 +11168,33 @@ function updateMonitor(node) {
       video.pause();
     }
   }
-  const useWav = monitorAudioSource(video, shot, Boolean(state.playing)) === "wav";
-  syncMonitorAudio(node, shot, target, useWav);
+  // A detached audio clip plays at its own timeline position even when the
+  // picture under the playhead is another clip, a gap, or nothing at all.
+  const audioShot = audioShotAtTime(node, playhead)
+    || (shot && shotAudioLinked(shot) && !shotAudioDeleted(shot) ? shot : null);
+  const detachedAudio = Boolean(audioShot && !shotAudioLinked(audioShot));
+  const otherAudio = Boolean(audioShot && audioShot !== shot && !detachedAudio);
+  const audioTarget = detachedAudio
+    ? detachedAudioSourceTime(audioShot, playhead)
+    : otherAudio
+      ? shotSourceTime(audioShot, playhead)
+      : target;
+  const audioTrack = audioShot ? shotAudioTrack(audioShot, state.project) : -1;
+  const audioMuted = audioTrack >= 0 && audioTrackMuted(state.project, audioTrack);
+  const useWav = detachedAudio || otherAudio
+    ? true
+    : monitorAudioSource(video, audioShot || shot, Boolean(state.playing)) === "wav";
+  syncMonitorAudio(node, audioShot, audioTarget, useWav, Boolean(audioMuted));
   for (const item of state.screenVideos || []) {
     const active = item === video;
     item.dataset.on = active ? "1" : "0";
     // The clip on screen is the only one heard. It starts muted, so the browser
     // lets the element play, and is unmuted once it is the picture; the element
-    // warming the next cut stays silent.
-    item.muted = !(active && state.playing) || useWav;
-    applyMonitorVolume(state, item, active && !useWav ? shotVolume(shot) : 0);
+    // warming the next cut stays silent. Detached audio or a muted track keeps
+    // the picture element silent.
+    const videoAudioMuted = !audioShot || audioShot !== shot || detachedAudio || audioMuted;
+    item.muted = !(active && state.playing) || useWav || videoAudioMuted;
+    applyMonitorVolume(state, item, active && !useWav && !videoAudioMuted ? shotVolume(shot) : 0);
     if (!active && !item.paused) item.pause();
   }
   applyMonitorFx(node, shot);
@@ -9829,6 +11225,7 @@ function renderAll(node) {
   if (!state) return;
   if (!state.project) rebuildProject(node, true);
   state.selected = state.project?.selected || state.selected;
+  reconcileSelectionState(state);
   updateHeader(node);
   updateMonitor(node);
   renderInspector(node);
@@ -9889,21 +11286,54 @@ function selectAdjustment(node, id) {
   if (!state?.project) return;
   if (!projectAdjustments(state.project).some((entry) => entry.id === id)) return;
   state.selected = id;
+  state.selectedKind = "adjustment";
+  state.selection = [{ id, kind: "adjustment" }];
   state.project.selected = id;
   writeProject(node);
   renderAll(node);
 }
 
-function audioShotAt(node, x, y) {
-  const project = node._h3t?.project;
+// An unlinked audio clip uses its own timeline span, so hit-testing and drawing
+// follow the stretched or moved audio instead of the video slot.
+function audioClipAt(node, x, y) {
+  const project = node?._h3t?.project;
   const lane = audioLaneAtY(project, y);
   if (lane < 0) return null;
-  return (project?.shots || []).find((shot) => {
-    if (shotAudioTrack(shot, project) !== lane) return false;
-    const left = xForTime(node, shot.start);
-    const right = xForTime(node, shot.end);
-    return x >= left && x <= Math.max(left + 3, right);
-  }) || null;
+  return (project?.shots || [])
+    .filter((shot) => shot && !shot.covered_by && !shotAudioDeleted(shot))
+    .filter((shot) => shotAudioTrack(shot, project) === lane)
+    .sort((left, right) => shotAudioSpan(left).start - shotAudioSpan(right).start)
+    .find((shot) => {
+      const span = shotAudioSpan(shot);
+      const left = xForTime(node, span.start);
+      const right = xForTime(node, span.end);
+      return x >= left && x <= Math.max(left + 3, right);
+    }) || null;
+}
+
+function audioShotAt(node, x, y) {
+  return audioClipAt(node, x, y);
+}
+
+function audioShotAtTime(node, seconds) {
+  const project = node?._h3t?.project;
+  const plays = (shot) => {
+    if (!shot || shot.covered_by || shotAudioDeleted(shot)) return false;
+    const span = shotAudioSpan(shot);
+    return seconds >= span.start && seconds < span.end;
+  };
+  // Prefer an independent audio clip when it sits at the playhead. A linked
+  // clip's sound is already owned by the video clip under the playhead.
+  const unlinked = (project?.shots || []).filter((shot) => (
+    shot && !shotAudioLinked(shot) && plays(shot)
+  ));
+  if (unlinked.length) return unlinked[unlinked.length - 1];
+  // Linked clips follow their shot, but hiding the video track must not mute
+  // their sound, so linked audio is matched without the hidden-track filter.
+  const linked = (project?.shots || []).filter((shot) => (
+    shot && !shot.covered_by && shotAudioLinked(shot) && plays(shot)
+  ));
+  return linked.length ? linked[linked.length - 1] : null;
 }
 
 function adjustmentSpanAt(node, x, y) {
@@ -10010,14 +11440,17 @@ function removeShot(node, id) {
     ...(Array.isArray(project.deleted_shots) ? project.deleted_shots : []),
     shotId,
   ])];
-  if (state.selected === shotId) state.selected = null;
+  if (Array.isArray(state.selection)) {
+    state.selection = state.selection.filter((entry) => entry.id !== shotId);
+    reconcileSelectionState(state);
+  } else if (state.selected === shotId) {
+    state.selected = null;
+  }
   project.selected = state.selected;
   if (Array.isArray(state.missingSegments)) {
     state.missingSegments = state.missingSegments.filter((entry) => entry !== shotId);
   }
-  project.duration = round3(project.shots.reduce(
-    (end, shot) => Math.max(end, Number(shot.end) || 0), 0,
-  ));
+  project.duration = timelineShotsDuration(project.shots);
   project.playhead = round3(clamp(
     Number(project.playhead) || 0, 0, project.duration,
   ));
@@ -10025,13 +11458,159 @@ function removeShot(node, id) {
   renderAll(node);
 }
 
-function selectShot(node, id, seek) {
+// Unlink keeps the audio clip where it is and gives it its own timing and edge
+// trim fields. The video keeps the original fields, so either side can now be
+// moved, stretched or deleted without changing the other.
+function unlinkShotAudio(node, id, kind = "video") {
+  const state = node?._h3t;
+  const shot = projectShotById(state?.project, id);
+  if (!shot || !shotAudioLinked(shot)) return false;
+  const span = shotAudioSpan(shot);
+  shot.audio_unlinked = true;
+  shot.audio_start = span.start;
+  shot.audio_duration = span.duration;
+  shot.audio_end = span.end;
+  for (const field of ["trim_in", "trim_out", "extend_head", "extend_tail"]) {
+    if (shot[field] != null) shot[`audio_${field}`] = shot[field];
+    else delete shot[`audio_${field}`];
+  }
+  const targetKind = kind === "audio" ? "audio" : "video";
+  const entries = selectionEntries(state).filter((entry) => entry.id !== shot.id);
+  entries.push({ id: shot.id, kind: targetKind });
+  state.selection = entries;
+  state.selected = shot.id;
+  state.selectedKind = targetKind;
+  state.project.selected = shot.id;
+  writeProject(node);
+  renderAll(node);
+  return true;
+}
+
+function linkShotAudioState(shot) {
+  if (!shot || shotAudioLinked(shot)) return false;
+  if (shotVideoDeleted(shot) || shotAudioDeleted(shot)) return false;
+  delete shot.audio_unlinked;
+  for (const field of [
+    "audio_start", "audio_duration", "audio_end",
+    "audio_trim_in", "audio_trim_out", "audio_extend_head", "audio_extend_tail",
+  ]) delete shot[field];
+  return true;
+}
+
+function linkShotAudio(node, id) {
+  const state = node?._h3t;
+  const shot = projectShotById(state?.project, id);
+  if (!shot || !linkShotAudioState(shot)) return false;
+  const entries = selectionEntries(state).filter((entry) => entry.id !== shot.id);
+  entries.push({ id: shot.id, kind: "linked" });
+  state.selection = entries;
+  state.selected = shot.id;
+  state.selectedKind = "linked";
+  state.project.selected = shot.id;
+  writeProject(node);
+  renderAll(node);
+  return true;
+}
+
+function linkSelectedShotPairs(node) {
+  const state = node?._h3t;
+  if (!state?.project) return 0;
+  const entries = selectionEntries(state);
+  const selectedSides = new Set(entries.map((entry) => `${entry.id}:${entry.kind}`));
+  const pairs = (state.project.shots || []).filter((shot) => (
+    shot && !shotAudioLinked(shot)
+    && !shotVideoDeleted(shot) && !shotAudioDeleted(shot)
+    && selectedSides.has(`${shot.id}:video`)
+    && selectedSides.has(`${shot.id}:audio`)
+  ));
+  if (!pairs.length) return 0;
+  const linkedIds = new Set(pairs.map((shot) => shot.id));
+  let changed = 0;
+  for (const shot of pairs) if (linkShotAudioState(shot)) changed += 1;
+  if (!changed) return 0;
+  const kept = entries.filter((entry) => !linkedIds.has(entry.id));
+  for (const shot of pairs) kept.push({ id: shot.id, kind: "linked" });
+  state.selection = kept;
+  reconcileSelectionState(state);
+  writeProject(node);
+  renderAll(node);
+  return changed;
+}
+
+function confirmDeleteClipSide(node, id, kind) {
+  const shot = projectShotById(node?._h3t?.project, id);
+  if (!shot) return;
+  if (shotAudioLinked(shot)) {
+    deleteShot(node, id);
+    return;
+  }
+  const side = kind === "audio" ? "audio" : "video";
+  const other = side === "audio" ? "video" : "audio";
+  const otherDeleted = side === "audio" ? shotVideoDeleted(shot) : shotAudioDeleted(shot);
+  if (otherDeleted) {
+    deleteShot(node, id);
+    return;
+  }
+  const name = shot.label || shot.id;
+  openConfirm(node, {
+    title: `Delete ${side} clip ${name}?`,
+    body: `This removes the ${side} clip from the timeline. Its ${other} clip stays. This cannot be undone.`,
+    confirmLabel: side === "audio" ? "Delete audio" : "Delete video",
+    onConfirm: () => removeClipSide(node, id, side),
+  });
+}
+
+function removeClipSide(node, id, kind) {
+  const state = node?._h3t;
+  const project = state?.project;
+  const shot = projectShotById(project, id);
+  if (!shot) {
+    closeConfirm(node);
+    return;
+  }
+  closeConfirm(node);
+  stopPlayback(node, false);
+  if (kind === "audio") shot.audio_deleted = true;
+  else shot.video_deleted = true;
+  if (shotVideoDeleted(shot) && shotAudioDeleted(shot)) {
+    removeShot(node, id);
+    return;
+  }
+  state.selection = selectionEntries(state).filter((entry) => (
+    !(entry.id === shot.id && entry.kind === kind)
+  ));
+  reconcileSelectionState(state);
+  project.duration = timelineShotsDuration(project.shots || []);
+  project.playhead = round3(clamp(
+    Number(project.playhead) || 0, 0, project.duration || 0,
+  ));
+  writeProject(node);
+  renderAll(node);
+}
+
+function deleteSelectedClip(node, shot) {
+  if (!shot) return;
+  if (shotAudioLinked(shot)) {
+    deleteShot(node, shot.id);
+    return;
+  }
+  const entries = selectionEntries(node._h3t).filter((entry) => entry.id === shot.id);
+  const chosen = entries.find((entry) => entry.kind === node._h3t.selectedKind && (
+    entry.kind === "video" || entry.kind === "audio"
+  )) || entries[0];
+  confirmDeleteClipSide(node, shot.id, chosen?.kind === "audio" ? "audio" : "video");
+}
+
+function selectShot(node, id, seek, kind = "video") {
   const state = node._h3t;
   const shot = (state.project?.shots || []).find((item) => item.id === id);
   if (!shot) return;
+  const entry = clipSelectionEntry(shot, kind);
+  state.selection = [entry];
   state.selected = id;
+  state.selectedKind = entry.kind;
   state.project.selected = id;
-  if (seek) state.project.playhead = shot.start;
+  if (seek) state.project.playhead = round3(Number(shot.start) || 0);
   writeProject(node);
   renderAll(node);
 }
@@ -10711,11 +12290,11 @@ async function retryBlockingShot(node, shot, button) {
 
 // Matches BLOCKING_SCENE_VERSION in nodes_film_auteur_studio.py. The tab asks
 // the node to upgrade older generated scenes once, including the version that
-// adds each place's 360 environment pack behind the cast and turns each
-// same-place cut to a new camera side. The node rebuilds only a scene proven
-// untouched, refreshes the camera of a staging edit whose keys were never
-// touched, and keeps the director's camera edits. Studio scenes are kept.
-const BLOCKING_SCENE_VERSION = 11;
+// rebuilds camera keys from the camera field after staging. The node rebuilds
+// only a scene proven untouched, refreshes the camera of a staging edit whose
+// keys were never touched, and keeps the director's camera edits. Studio
+// scenes are kept.
+const BLOCKING_SCENE_VERSION = 12;
 async function upgradeBlockingScenes(node, shots) {
   const state = node?._h3t;
   if (!state) return false;
@@ -12654,10 +14233,13 @@ function queueActionLabel(action) {
     case "references": return "Assets";
     case "storyboards": return "Storyboards";
     case "blocking":
+    case "blocking_build":
     case "blocking_regenerate": return "Camera setups";
     case "write": return "Screenplay";
     case "inspect":
-    case "render": return "Shots";
+    case "render":
+    case "shots":
+    case "render_shots": return "Shots";
     case "export": return "Export";
     case "reset":
       return target === "storyboards" ? "Storyboards reset" : "Assets reset";
@@ -12731,16 +14313,60 @@ async function markQueuedRunRunning(node, promptId = "") {
   }
 }
 
+function renderQueueNextItems(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  const entries = Array.isArray(state.queueNextEntries) ? state.queueNextEntries : [];
+  if (state.queueNext?.dataset) {
+    state.queueNext.dataset.items = entries.length ? "1" : "0";
+  }
+  const list = state.queueNextList;
+  if (!list) return;
+  list.textContent = "";
+  for (const entry of entries) {
+    const row = el("span", "h3t-queue-next-item", "");
+    row.appendChild(el("span", "h3t-queue-next-item-label", entry.text));
+    if (entry.task && entry.task.id) {
+      const taskId = String(entry.task.id);
+      const remove = el("button", "h3t-queue-next-cancel", "×");
+      remove.type = "button";
+      remove.dataset.taskId = taskId;
+      remove.title = entry.running
+        ? `Cancel ${entry.label} and continue the rest of the queue`
+        : `Remove ${entry.label} from the queue`;
+      remove.setAttribute?.("aria-label", remove.title);
+      remove.addEventListener("click", (event) => {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        void cancelQueuedTask(node, taskId);
+      });
+      row.appendChild(remove);
+    }
+    list.appendChild(row);
+  }
+}
+
 function setQueueNext(node, labelOrList) {
   const state = node?._h3t;
   if (!state?.queueNext) return;
-  const labels = (Array.isArray(labelOrList) ? labelOrList : [labelOrList])
-    .map((item) => String(item || "").trim())
-    .filter(Boolean);
+  const entries = [];
+  for (const item of (Array.isArray(labelOrList) ? labelOrList : [labelOrList])) {
+    const text = (item && typeof item === "object")
+      ? String(item.text || item.label || "").trim()
+      : String(item || "").trim();
+    if (!text) continue;
+    const task = item && typeof item === "object" ? item.task || null : null;
+    entries.push({
+      label: text.replace(/ \(running\)$/, ""),
+      text,
+      running: /\(running\)$/.test(text),
+      task: task && task.id ? task : null,
+    });
+  }
+  const labels = entries.map((entry) => entry.text);
   state.queueNextItems = labels;
-  state.queueNextLabel = labels.length
-    ? labels[0].replace(/ \(running\)$/, "")
-    : "";
+  state.queueNextEntries = entries;
+  state.queueNextLabel = entries.length ? entries[0].label : "";
   if (state.queueNextText) {
     if (!labels.length) state.queueNextText.textContent = "";
     else if (labels.length === 1 && !/\(running\)$/.test(labels[0])) {
@@ -12749,6 +14375,7 @@ function setQueueNext(node, labelOrList) {
       state.queueNextText.textContent = `Queue: ${labels.join(" → ")}`;
     }
   }
+  renderQueueNextItems(node);
   updateQueueNextView(node);
 }
 
@@ -13682,6 +15309,8 @@ function adoptProject(node, payload, options = {}) {
     project_path: root,
   };
   state.selected = state.project.selected || null;
+  state.selection = undefined;
+  state.selectedKind = null;
   state.zoom = clamp(Number(state.project.zoom) || DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM);
   // The view, its tab and the card folds come back with the opened project.
   restoreViewState(node, state.project);
@@ -13706,6 +15335,8 @@ function adoptProject(node, payload, options = {}) {
       state.project = mergeProject({ ...state.project, prompt: "", story_beats: "" }, [], fps);
       state.project.fresh = true;
       state.selected = null;
+      state.selection = undefined;
+      state.selectedKind = null;
       state.zoom = state.project.zoom;
     } else {
       rebuildProject(node, true);
@@ -14095,6 +15726,149 @@ function useDirectory(node) {
   void loadProject(node, folder);
 }
 
+function clipAtPoint(node, x, y) {
+  const shot = shotAt(node, x, y);
+  if (shot) return { shot, kind: "video" };
+  const audio = audioClipAt(node, x, y);
+  if (audio) return { shot: audio, kind: "audio" };
+  return null;
+}
+
+function closeClipMenu(node) {
+  const state = node?._h3t;
+  if (state?.clipMenu) state.clipMenu.dataset.open = "0";
+  if (state) state.contextClip = null;
+}
+
+function openClipMenu(node, clip, clientX, clientY) {
+  const state = node?._h3t;
+  const shot = clip?.shot || projectShotById(state?.project, clip?.id);
+  if (!state || !shot) return;
+  const kind = clip?.kind === "audio" ? "audio" : "video";
+  const linked = shotAudioLinked(shot);
+  const entries = selectionEntries(state);
+  const bothSelected = !linked
+    && entries.some((entry) => entry.id === shot.id && entry.kind === "video")
+    && entries.some((entry) => entry.id === shot.id && entry.kind === "audio");
+  state.contextClip = { id: shot.id, kind };
+  if (state.clipTitle) {
+    const name = shot.label || shot.id;
+    state.clipTitle.textContent = linked
+      ? `Clip · ${name}`
+      : bothSelected
+        ? `Link video and audio · ${name}`
+        : `Clip · ${name}`;
+  }
+  const unlink = state.clipUnlink || state.clipMenu?.querySelector?.('[data-clip-action="unlink"]');
+  const link = state.clipLink || state.clipMenu?.querySelector?.('[data-clip-action="link"]');
+  if (unlink) {
+    unlink.hidden = !linked;
+    unlink.disabled = !linked;
+    unlink.title = "Separate this video and its audio so each can be moved, stretched or deleted alone";
+  }
+  if (link) {
+    link.hidden = linked;
+    link.disabled = linked || !bothSelected;
+    link.title = bothSelected
+      ? "Reconnect this video and its audio; they will share timing and edits again"
+      : "Select both the video clip and its audio clip to link them";
+  }
+  const menu = state.clipMenu;
+  if (!menu) return;
+  menu.dataset.open = "1";
+  const width = Number(menu.offsetWidth) || 218;
+  const height = Number(menu.offsetHeight) || 88;
+  const viewWidth = Number(globalThis.window?.innerWidth) || 1024;
+  const viewHeight = Number(globalThis.window?.innerHeight) || 768;
+  menu.style.left = `${Math.max(6, Math.min(clientX + 6, viewWidth - width - 8))}px`;
+  menu.style.top = `${Math.max(6, Math.min(clientY + 6, viewHeight - height - 8))}px`;
+}
+
+function applyClipAction(node, action) {
+  const state = node?._h3t;
+  const clip = state?.contextClip;
+  if (!state || !clip) {
+    closeClipMenu(node);
+    return false;
+  }
+  let changed = false;
+  if (action === "unlink") {
+    changed = unlinkShotAudio(node, clip.id, clip.kind);
+  } else if (action === "link") {
+    changed = linkSelectedShotPairs(node) > 0;
+  }
+  closeClipMenu(node);
+  return changed;
+}
+
+function marqueeClipBox(node, shot, kind) {
+  const project = node?._h3t?.project;
+  if (!shot || shot.covered_by) return null;
+  if (kind === "video") {
+    if (shotVideoDeleted(shot)) return null;
+    const track = shotVideoTrack(shot, project);
+    const top = videoLaneTop(project, track) + 20;
+    return {
+      left: xForTime(node, Number(shot.start) || 0),
+      right: xForTime(node, Number(shot.end) || 0),
+      top,
+      bottom: top + LANE_H - 30,
+    };
+  }
+  if (shotAudioDeleted(shot)) return null;
+  const track = shotAudioTrack(shot, project);
+  const top = audioLaneTop(project, track) + 18;
+  const span = shotAudioSpan(shot);
+  return {
+    left: xForTime(node, span.start),
+    right: xForTime(node, span.end),
+    top,
+    bottom: top + AUDIO_LANE_H - 24,
+  };
+}
+
+function marqueeSelection(node, marquee) {
+  const state = node?._h3t;
+  const project = state?.project;
+  if (!project || !marquee) return [];
+  const box = {
+    left: Math.min(marquee.startX, marquee.x),
+    right: Math.max(marquee.startX, marquee.x),
+    top: Math.min(marquee.startY, marquee.y),
+    bottom: Math.max(marquee.startY, marquee.y),
+  };
+  const hits = new Map();
+  for (const shot of project.shots || []) {
+    if (!shot || shot.covered_by) continue;
+    const linked = shotAudioLinked(shot);
+    for (const kind of ["video", "audio"]) {
+      if (!linked && (kind === "video" ? shotVideoDeleted(shot) : shotAudioDeleted(shot))) continue;
+      const clipBox = marqueeClipBox(node, shot, kind);
+      if (!clipBox) continue;
+      const overlaps = box.right >= clipBox.left && box.left <= clipBox.right
+        && box.bottom >= clipBox.top && box.top <= clipBox.bottom;
+      if (!overlaps) continue;
+      hits.set(linked ? `${shot.id}:linked` : `${shot.id}:${kind}`, {
+        id: shot.id, kind: linked ? "linked" : kind,
+      });
+    }
+  }
+  return [...hits.values()];
+}
+
+function finishMarquee(node) {
+  const state = node?._h3t;
+  const marquee = state?.marquee;
+  if (!state || !marquee) return;
+  state.marquee = null;
+  const hits = marqueeSelection(node, marquee);
+  const combined = new Map();
+  for (const entry of [...(marquee.base || []), ...hits]) {
+    combined.set(`${entry.id}:${entry.kind}`, entry);
+  }
+  setTimelineSelection(node, [...combined.values()], { write: true, render: true });
+}
+
 // ---------------------------------------------------------------------------
 // UI construction.
 
@@ -14105,7 +15879,10 @@ function bindCanvasPointerEvents(node) {
 
   state.canvas.addEventListener("pointerdown", (event) => {
     event.stopPropagation();
-    if (event.button === 0) closeTransitionMenu(node);
+    if (event.button === 0) {
+      closeTransitionMenu(node);
+      closeClipMenu(node);
+    }
     const { x, y } = canvasPointer(state.canvas, event);
     canvasPointerDown(node, x, y, event);
   });
@@ -14115,11 +15892,22 @@ function bindCanvasPointerEvents(node) {
     event.stopPropagation();
     const { x, y } = canvasPointer(state.canvas, event);
     const cut = timelineCutAt(node, x, y);
-    if (!cut) {
-      closeTransitionMenu(node);
+    if (cut) {
+      closeClipMenu(node);
+      openTransitionMenu(node, cut, event.clientX, event.clientY);
       return;
     }
-    openTransitionMenu(node, cut, event.clientX, event.clientY);
+    const clip = clipAtPoint(node, x, y);
+    if (!clip) {
+      closeTransitionMenu(node);
+      closeClipMenu(node);
+      return;
+    }
+    closeTransitionMenu(node);
+    if (!clipSelected(state, clip.shot, clip.kind)) {
+      selectShot(node, clip.shot.id, false, clip.kind);
+    }
+    openClipMenu(node, clip, event.clientX, event.clientY);
   });
 
   state.canvas.addEventListener("wheel", (event) => {
@@ -14134,7 +15922,20 @@ function bindCanvasPointerEvents(node) {
   });
 
   state.canvas.addEventListener("pointerup", (event) => {
-    const { x } = canvasPointer(state.canvas, event);
+    const { x, y } = canvasPointer(state.canvas, event);
+    if (state.marquee) {
+      state.marquee.x = x;
+      state.marquee.y = y;
+      finishMarquee(node);
+      try {
+        state.canvas.releasePointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore an uncaptured synthetic pointer.
+      }
+      state.canvas.style.cursor = "crosshair";
+      state.canvas.title = "";
+      return;
+    }
     if (state.scrub) {
       state.scrub = null;
       try {
@@ -14184,6 +15985,7 @@ function bindCanvasPointerEvents(node) {
     state.drag = null;
     state.edgeDrag = null;
     state.scrub = null;
+    state.marquee = null;
     state.canvas.style.cursor = "crosshair";
     state.canvas.title = "";
     scheduleDraw(node);
@@ -14305,6 +16107,9 @@ function buildUI(node) {
   const state = node._h3t = {
     project: null,
     selected: null,
+    selectedKind: null,
+    selection: undefined,
+    marquee: null,
     zoom: DEFAULT_ZOOM,
     tab: "models",
     cardOpen: {},
@@ -14357,11 +16162,14 @@ function buildUI(node) {
     progressHandlers: null,
     queueNext: null,
     queueNextText: null,
+    queueNextList: null,
     queueNextLabel: "",
     queueNextItems: [],
+    queueNextEntries: [],
     queueNextToken: 0,
     queueNextTimer: 0,
     actionQueue: [],
+    nextActionTaskId: 0,
     activeActionTask: null,
     actionQueueRunning: false,
     assetProgress: null,
@@ -14549,7 +16357,7 @@ function buildUI(node) {
         <span class="h3t-time">00:00.000</span>
         <span class="h3t-duration"></span>
         <span class="h3t-zoom"></span>
-        <span class="h3t-hint">Right-click a cut to add a transition · drag the playhead or ruler to scrub · click a video clip to select it and seek · click an audio clip to select it · drag a clip to slide it (the space stays and exports as black) · Alt-drag to reorder · drag an edge to trim or extend (later clips shift) · click a gap to close it · click empty space to clear the selection · wheel to zoom</span>
+        <span class="h3t-hint">Right-click a clip to link or unlink its audio · right-click a cut to add a transition · click the eye or speaker to hide a video track or mute an audio track · click a video clip to select it and seek · click an audio clip to select it · Shift-click clips or drag a box on empty space to select several · drag a clip to slide it (the space stays and exports as black) · Alt-drag to reorder · drag an edge to trim or extend (later clips shift) · click a gap to close it · click empty space to clear the selection · wheel to zoom</span>
       </div>
     </div>
     </div>
@@ -14564,6 +16372,11 @@ function buildUI(node) {
       <button data-transition="morph cut" type="button" role="menuitem">Morph cut</button>
       <button data-transition="remove" type="button" role="menuitem">Remove transition</button>
       <button data-role="transition-continue" data-act="transition-close" type="button" role="menuitem">Close</button>
+    </div>
+    <div class="h3t-clip-menu" data-open="0" role="menu" aria-label="Clip actions">
+      <div class="h3t-clip-title" data-role="clip-title">Clip</div>
+      <button data-clip-action="unlink" type="button" role="menuitem">🔗 Unlink video and audio</button>
+      <button data-clip-action="link" type="button" role="menuitem">🔗 Link video and audio</button>
     </div>
     <div class="h3t-manager" data-open="0" data-locked="0">
       <div class="h3t-manager-card">
@@ -14702,6 +16515,7 @@ function buildUI(node) {
     </div>
     <div class="h3t-queue-next" data-visible="0" role="status" aria-live="polite">
       <span class="h3t-queue-next-text"></span>
+      <div class="h3t-queue-next-list"></div>
     </div>
   `;
   state.root = root;
@@ -14713,6 +16527,7 @@ function buildUI(node) {
   state.progressValue = root.querySelector(".h3t-progress-value");
   state.queueNext = root.querySelector(".h3t-queue-next");
   state.queueNextText = root.querySelector(".h3t-queue-next-text");
+  state.queueNextList = root.querySelector(".h3t-queue-next-list");
   state.canvas = root.querySelector(".h3t-canvas");
   state.meta = root.querySelector(".h3t-meta");
   state.fileState = root.querySelector(".h3t-file-state");
@@ -14830,8 +16645,22 @@ function buildUI(node) {
       event.stopPropagation();
       closeTransitionMenu(node);
     });
+  state.clipMenu = root.querySelector(".h3t-clip-menu");
+  state.clipTitle = state.clipMenu?.querySelector('[data-role="clip-title"]');
+  state.clipUnlink = state.clipMenu?.querySelector('[data-clip-action="unlink"]');
+  state.clipLink = state.clipMenu?.querySelector('[data-clip-action="link"]');
+  state.contextClip = null;
+  state.clipMenu?.addEventListener("pointerdown", (event) => event.stopPropagation());
+  for (const button of state.clipMenu?.querySelectorAll?.("[data-clip-action]") || []) {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      applyClipAction(node, button.dataset.clipAction);
+    });
+  }
   root.addEventListener("pointerdown", (event) => {
     if (!event.target?.closest?.(".h3t-transition-menu")) closeTransitionMenu(node);
+    if (!event.target?.closest?.(".h3t-clip-menu")) closeClipMenu(node);
   });
 
   for (const tab of TABS) {
@@ -15607,6 +17436,37 @@ export {
   queuedPromptIdsForNode,
   historySignature,
   audioLane,
+  audioClipAt,
+  audioShotAtTime,
+  audioEdgeAt,
+  clipAtPoint,
+  clipSelected,
+  confirmDeleteClipSide,
+  deleteSelectedClip,
+  finishMarquee,
+  linkSelectedShotPairs,
+  linkShotAudio,
+  marqueeSelection,
+  openClipMenu,
+  applyClipAction,
+  closeClipMenu,
+  removeClipSide,
+  selectAdjustment,
+  selectShot,
+  selectionEntries,
+  setTimelineSelection,
+  clearTimelineSelection,
+  toggleClipSelection,
+  toggleTrackFlag,
+  trackControlAt,
+  unlinkShotAudio,
+  videoTrackHidden,
+  audioTrackMuted,
+  shotAudioLinked,
+  shotAudioSpan,
+  shotAudioDeleted,
+  shotVideoDeleted,
+  timelineShotsDuration,
   canvasPointerDown,
   canvasPointerMove,
   applyEdgeDrag,
@@ -15614,6 +17474,9 @@ export {
   bindCanvasPointerEvents,
   bindProjectFileStateEvents,
   CSS,
+  aspectMegapixelSize,
+  scaleToMegapixelTarget,
+  controlLabelText,
   timelineShortcutsAllowed,
   createProjectFromForm,
   closeGapInShots,
@@ -15745,6 +17608,10 @@ export {
   nextQueueLabel,
   markQueuedRunRunning,
   queueBlockingRegenerate,
+  queueAllStages,
+  queueAllStagesForProject,
+  cancelQueuedTask,
+  actionQueueEntries,
   actionQueueLabels,
   bindStudioProgress,
   unbindStudioProgress,

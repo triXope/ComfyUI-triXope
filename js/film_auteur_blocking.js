@@ -72,7 +72,7 @@ const MIN_KEY_GAP = 0.02;
 // A key's pose switches the stand-in's silhouette. The Python builder writes
 // the same names on its path keys, so the editor and the depth pass agree.
 const POSE_CHOICES = [
-  "stand", "sit", "kneel", "crouch", "lie", "jump", "climb", "dance",
+  "stand", "idle", "sit", "kneel", "crouch", "lie", "jump", "climb", "dance",
   "run", "walk",
 ];
 const poseName = (value) => {
@@ -463,6 +463,584 @@ function objectAt(object, t) {
   };
 }
 
+// Articulated Blocking rigs. The clip numbers here mirror nodes_previz.py so
+// the Three.js preview and the Python depth pass draw the same body at a time.
+const RIG_BLEND_WINDOW = 0.12;
+const RIG_MOVE_START = 0.10;
+const RIG_MOVE_FULL = 0.45;
+const RIG_LOCO_CLIPS = ["walk", "run", "climb"];
+const RIG_CHARACTER_THIGH = 0.26;
+const RIG_CHARACTER_SHIN = 0.22;
+const RIG_CHARACTER_TORSO = 0.28;
+const RIG_CHARACTER_NECK = 0.165;
+const RIG_CHARACTER_UP_ARM = 0.16;
+const RIG_CHARACTER_FORE_ARM = 0.16;
+const RIG_QUAD_UPPER = 0.20;
+const RIG_QUAD_LOWER = 0.20;
+const RIG_QUAD_NECK = 0.24;
+const RIG_QUAD_BODY_HALF = 0.27;
+const RIG_CHARACTER_DEFAULT = {
+  bodyX: 0, hipY: 0.48, torso: 0, head: 0,
+  hipL: 0, hipR: 0, kneeL: 0, kneeR: 0,
+  armL: 0, armR: 0, elbowL: 0.08, elbowR: 0.08,
+  rootTilt: 0,
+};
+const RIG_QUADRUPED_DEFAULT = {
+  bodyX: 0, bodyY: 0.56, bodyTilt: 0, neck: 0.70,
+  tail: 0.35, frontHipL: 0, frontHipR: 0,
+  hindHipL: 0, hindHipR: 0, frontKneeL: 0.04,
+  frontKneeR: 0.04, hindKneeL: 0.04, hindKneeR: 0.04,
+  rootTilt: 0,
+};
+const rigSmoothstep = (value) => {
+  const u = clamp(Number(value) || 0, 0, 1);
+  return u * u * (3 - 2 * u);
+};
+function rigBlendStates(first, second, amount) {
+  const u = clamp(Number(amount) || 0, 0, 1);
+  const out = {};
+  for (const key of Object.keys(first)) {
+    const left = Number(first[key]) || 0;
+    const right = second[key] == null ? left : Number(second[key]) || 0;
+    out[key] = left + (right - left) * u;
+  }
+  return out;
+}
+const rigCharacterDrop = (hip, knee) => (
+  RIG_CHARACTER_THIGH * Math.cos(hip)
+  + RIG_CHARACTER_SHIN * Math.cos(hip - knee)
+);
+const rigQuadDrop = (hip, knee) => (
+  RIG_QUAD_UPPER * Math.cos(hip) + RIG_QUAD_LOWER * Math.cos(hip - knee)
+);
+function rigQuadBodyY(state) {
+  const tilt = Number(state.bodyTilt) || 0;
+  const rise = Math.sin(tilt) * 0.20;
+  return Math.max(
+    rigQuadDrop(state.frontHipL, state.frontKneeL) + 0.16 - rise,
+    rigQuadDrop(state.frontHipR, state.frontKneeR) + 0.16 - rise,
+    rigQuadDrop(state.hindHipL, state.hindKneeL) + 0.16 + rise,
+    rigQuadDrop(state.hindHipR, state.hindKneeR) + 0.16 + rise,
+  );
+}
+
+function characterRigClip(clipValue, t, phase, index, externalPitch) {
+  const clip = poseName(clipValue) || "stand";
+  const state = { ...RIG_CHARACTER_DEFAULT };
+  const breath = Math.sin(2 * Math.PI * 2 * t + index * 0.9);
+  const sway = Math.sin(2 * Math.PI * 1.5 * t + index * 0.7);
+  if (clip === "stand") {
+    Object.assign(state, {
+      torso: 0.008 * breath, head: -0.006 * breath,
+      armL: 0.025 * breath, armR: 0.025 * breath,
+      elbowL: 0.07, elbowR: 0.07, bodyX: 0.003 * sway,
+    });
+  } else if (clip === "idle") {
+    Object.assign(state, {
+      torso: 0.02 + 0.025 * breath, head: -0.02 * breath,
+      armL: 0.08 + 0.055 * breath, armR: 0.06 - 0.045 * breath,
+      elbowL: 0.22 + 0.04 * sway, elbowR: 0.22 - 0.04 * sway,
+      bodyX: 0.014 * sway,
+    });
+  } else if (clip === "sit") {
+    Object.assign(state, {
+      hipY: 0.24, torso: 0.06 + 0.01 * breath, head: -0.04 - 0.01 * breath,
+      hipL: 1.50, hipR: 1.50, kneeL: 1.50, kneeR: 1.50,
+      armL: 0.15 + 0.02 * breath, armR: 0.15 - 0.02 * breath,
+      elbowL: 0.35, elbowR: 0.35,
+    });
+  } else if (clip === "crouch") {
+    Object.assign(state, {
+      hipY: 0.243, torso: 0.28, head: -0.04,
+      hipL: 1.20, hipR: 1.20, kneeL: 2.05, kneeR: 2.05,
+      armL: 0.35, armR: 0.35, elbowL: 0.65, elbowR: 0.65,
+    });
+  } else if (clip === "kneel") {
+    Object.assign(state, {
+      hipY: 0.15, torso: 0.12, head: 0,
+      hipL: 1.55, hipR: 1.55, kneeL: 2.45, kneeR: 2.45,
+      armL: 0.30, armR: 0.30, elbowL: 0.50, elbowR: 0.50,
+    });
+  } else if (clip === "lie") {
+    Object.assign(state, {
+      torso: 0, head: -0.03 + 0.01 * breath,
+      hipL: 0.04, hipR: -0.03, kneeL: 0.16, kneeR: 0.10,
+      armL: 0.08, armR: 0.05, elbowL: 0.18, elbowR: 0.14,
+      rootTilt: 1.25 - (Number(externalPitch) || 0),
+    });
+  } else if (RIG_LOCO_CLIPS.includes(clip)) {
+    if (clip === "climb") {
+      Object.assign(state, {
+        torso: 0.12, head: -0.06,
+        hipL: 0.80 + 0.30 * Math.sin(phase),
+        hipR: 0.80 - 0.30 * Math.sin(phase),
+        kneeL: 0.90 + 0.35 * Math.max(0, Math.cos(phase)),
+        kneeR: 0.90 + 0.35 * Math.max(0, -Math.cos(phase)),
+        armL: 1.25 + 0.12 * Math.sin(phase),
+        armR: 1.25 - 0.12 * Math.sin(phase),
+        elbowL: 0.55, elbowR: 0.55,
+      });
+    } else {
+      const run = clip === "run";
+      const swing = run ? 0.70 : 0.45;
+      const kneeBase = run ? 0.20 : 0.10;
+      const kneeSwing = run ? 0.75 : 0.55;
+      const armSwing = run ? 0.65 : 0.38;
+      Object.assign(state, {
+        torso: run ? 0.18 : 0.08, head: run ? -0.10 : -0.04,
+        hipL: swing * Math.sin(phase), hipR: -swing * Math.sin(phase),
+        kneeL: kneeBase + kneeSwing * Math.max(0, Math.cos(phase)),
+        kneeR: kneeBase + kneeSwing * Math.max(0, -Math.cos(phase)),
+        armL: -armSwing * Math.sin(phase), armR: armSwing * Math.sin(phase),
+        elbowL: run ? 0.55 : 0.20, elbowR: run ? 0.55 : 0.20,
+      });
+    }
+    state.hipY = Math.max(
+      rigCharacterDrop(state.hipL, state.kneeL),
+      rigCharacterDrop(state.hipR, state.kneeR),
+    );
+  } else if (clip === "jump") {
+    Object.assign(state, {
+      hipY: 0.48, torso: 0.08, head: -0.04,
+      hipL: 0.55, hipR: 0.55, kneeL: 1.10, kneeR: 1.10,
+      armL: 1.25, armR: 1.25, elbowL: 0.40, elbowR: 0.40,
+    });
+  } else if (clip === "dance") {
+    const beat = 2 * Math.PI * 4 * t + index * 0.7;
+    Object.assign(state, {
+      torso: 0.06 * Math.sin(beat), head: 0.05 * Math.sin(beat + 0.4),
+      hipL: 0.18 + 0.14 * Math.sin(beat), hipR: 0.18 - 0.14 * Math.sin(beat),
+      kneeL: 0.35 + 0.12 * Math.max(0, Math.sin(beat)),
+      kneeR: 0.35 + 0.12 * Math.max(0, -Math.sin(beat)),
+      armL: 1.20 + 0.45 * Math.sin(beat), armR: 1.20 - 0.45 * Math.sin(beat),
+      elbowL: 0.75, elbowR: 0.75, bodyX: 0.025 * Math.sin(beat),
+    });
+    state.hipY = Math.max(
+      rigCharacterDrop(state.hipL, state.kneeL),
+      rigCharacterDrop(state.hipR, state.kneeR),
+    );
+  }
+  return state;
+}
+
+function quadrupedRigClip(clipValue, t, phase, index, externalPitch) {
+  const clip = poseName(clipValue) || "stand";
+  const state = { ...RIG_QUADRUPED_DEFAULT };
+  const breath = Math.sin(2 * Math.PI * 2 * t + index * 0.9);
+  const wag = Math.sin(2 * Math.PI * 1.8 * t + index * 1.1);
+  if (clip === "stand") {
+    Object.assign(state, {
+      neck: 0.70 + 0.02 * breath, tail: 0.35 + 0.10 * wag,
+      bodyTilt: 0.008 * breath, bodyX: 0.003 * wag,
+    });
+    state.bodyY = rigQuadBodyY(state);
+  } else if (clip === "idle") {
+    Object.assign(state, {
+      neck: 0.58 + 0.03 * breath, tail: 0.25 + 0.28 * wag,
+      bodyTilt: 0.01 * breath, bodyX: 0.010 * wag,
+    });
+    state.bodyY = rigQuadBodyY(state);
+  } else if (clip === "sit") {
+    Object.assign(state, {
+      bodyY: 0.45, bodyTilt: 0.62,
+      neck: 0.38 + 0.02 * breath, tail: 0.12 + 0.10 * wag,
+      frontHipL: 0.06, frontHipR: 0.06, frontKneeL: 0.10, frontKneeR: 0.10,
+      hindHipL: 1.22, hindHipR: 1.22, hindKneeL: 2.30, hindKneeR: 2.30,
+    });
+  } else if (clip === "crouch") {
+    Object.assign(state, {
+      bodyTilt: 0.15, neck: 0.45 + 0.02 * breath,
+      frontHipL: 0.35, frontHipR: 0.35, frontKneeL: 0.85, frontKneeR: 0.85,
+      hindHipL: 0.45, hindHipR: 0.45, hindKneeL: 1.00, hindKneeR: 1.00,
+    });
+    state.bodyY = rigQuadBodyY(state);
+  } else if (clip === "kneel") {
+    Object.assign(state, {
+      bodyTilt: 0.10, neck: 0.40 + 0.02 * breath,
+      frontHipL: 0.45, frontHipR: 0.45, frontKneeL: 1.05, frontKneeR: 1.05,
+      hindHipL: 0.75, hindHipR: 0.75, hindKneeL: 1.50, hindKneeR: 1.50,
+    });
+    state.bodyY = rigQuadBodyY(state);
+  } else if (clip === "lie") {
+    Object.assign(state, {
+      bodyY: 0.23, bodyTilt: -0.02,
+      neck: -0.05 + 0.01 * breath, tail: -0.12 + 0.05 * wag,
+      frontHipL: 1.50, frontHipR: 1.50, frontKneeL: 2.85, frontKneeR: 2.85,
+      hindHipL: 1.50, hindHipR: 1.50, hindKneeL: 2.85, hindKneeR: 2.85,
+      rootTilt: -(Number(externalPitch) || 0),
+    });
+  } else if (RIG_LOCO_CLIPS.includes(clip)) {
+    let swing;
+    let kneeBase;
+    let kneeSwing;
+    if (clip === "climb") {
+      swing = 0.28; kneeBase = 0.35; kneeSwing = 0.55;
+      state.bodyTilt = 0.15;
+      state.neck = 0.85 + 0.03 * Math.sin(phase * 2);
+    } else {
+      const run = clip === "run";
+      swing = run ? 0.66 : 0.42;
+      kneeBase = run ? 0.14 : 0.06;
+      kneeSwing = run ? 0.78 : 0.55;
+      state.bodyTilt = 0.02 * Math.sin(phase * 2);
+      state.neck = 0.68 + 0.03 * Math.sin(phase * 2);
+    }
+    state.tail = 0.35 + 0.16 * Math.sin(phase);
+    const p = phase;
+    const q = phase + Math.PI;
+    Object.assign(state, {
+      frontHipL: swing * Math.sin(p), hindHipR: swing * Math.sin(p),
+      frontHipR: swing * Math.sin(q), hindHipL: swing * Math.sin(q),
+      frontKneeL: kneeBase + kneeSwing * Math.max(0, Math.cos(p)),
+      hindKneeR: kneeBase + kneeSwing * Math.max(0, Math.cos(p)),
+      frontKneeR: kneeBase + kneeSwing * Math.max(0, Math.cos(q)),
+      hindKneeL: kneeBase + kneeSwing * Math.max(0, Math.cos(q)),
+    });
+    state.bodyY = rigQuadBodyY(state);
+  } else if (clip === "jump") {
+    Object.assign(state, {
+      bodyY: 0.60, bodyTilt: 0.10, neck: 0.55, tail: 0.20,
+      frontHipL: 0.55, frontHipR: 0.55, hindHipL: 0.55, hindHipR: 0.55,
+      frontKneeL: 1.05, frontKneeR: 1.05, hindKneeL: 1.05, hindKneeR: 1.05,
+    });
+  } else if (clip === "dance") {
+    const beat = 2 * Math.PI * 4 * t + index * 0.7;
+    Object.assign(state, {
+      bodyX: 0.02 * Math.sin(beat), bodyTilt: 0.05 * Math.sin(beat),
+      neck: 0.55 + 0.10 * Math.sin(beat + 0.5),
+      tail: 0.35 + 0.25 * Math.sin(beat),
+      frontHipL: 0.18 + 0.12 * Math.sin(beat),
+      frontHipR: 0.18 - 0.12 * Math.sin(beat),
+      hindHipL: 0.18 - 0.12 * Math.sin(beat),
+      hindHipR: 0.18 + 0.12 * Math.sin(beat),
+      frontKneeL: 0.35, frontKneeR: 0.35, hindKneeL: 0.35, hindKneeR: 0.35,
+    });
+    state.bodyY = rigQuadBodyY(state);
+  }
+  return state;
+}
+
+function rigClipInfo(object, t) {
+  const path = Array.isArray(object.path)
+    ? object.path.filter((key) => key && Array.isArray(key.pos)) : [];
+  const keys = sortKeys(path);
+  const fallback = poseName(object.pose) || "stand";
+  if (keys.length < 2) {
+    const clip = poseName(keys[0]?.pose) || fallback;
+    return { clip, previousClip: clip, blend: 1 };
+  }
+  let current = 0;
+  keys.forEach((key, position) => {
+    if (Number(key.time) <= t + 1e-9) current = position;
+  });
+  let clip = poseName(keys[current].pose) || fallback;
+  let previousClip = clip;
+  let blend = 1;
+  if (current + 1 < keys.length) {
+    const nextKey = keys[current + 1];
+    const end = Number(nextKey.time ?? 1);
+    const start = Number(keys[current].time ?? 0);
+    const window = Math.min(RIG_BLEND_WINDOW, Math.max(1e-6, end - start));
+    const windowStart = end - window;
+    if (t > windowStart + 1e-9) {
+      blend = rigSmoothstep((t - windowStart) / window);
+      previousClip = clip;
+      clip = poseName(nextKey.pose) || clip;
+    }
+  }
+  return { clip, previousClip, blend };
+}
+
+function rigPathDistance(keys, t) {
+  if (keys.length < 2 || t <= 0) return 0;
+  const steps = 12;
+  let distance = 0;
+  let previous = evalSpline(keys, 0, "pos");
+  for (let step = 1; step <= steps; step += 1) {
+    const point = evalSpline(keys, t * step / steps, "pos");
+    distance += Math.hypot(
+      point[0] - previous[0], point[1] - previous[1], point[2] - previous[2],
+    );
+    previous = point;
+  }
+  return distance;
+}
+
+function rigPhaseAndMix(object, t, kind) {
+  const path = Array.isArray(object.path)
+    ? object.path.filter((key) => key && Array.isArray(key.pos)) : [];
+  const keys = sortKeys(path);
+  if (keys.length < 2) return { phase: 0, mix: 1, hasPath: false };
+  const scale = Array.isArray(object.scale) ? object.scale : KIND_DEFAULT_SCALE[kind];
+  const stride = kind === "character"
+    ? Math.max(0.45, (Number(scale[1]) || 1) * 0.85)
+    : Math.max(0.40, (Number(scale[2]) || 1) * 0.65);
+  const phase = 2 * Math.PI * rigPathDistance(keys, t) / stride;
+  const delta = 0.02;
+  const low = Math.max(0, t - delta);
+  const high = Math.min(1, t + delta);
+  let speed = 0;
+  if (high > low + 1e-9) {
+    const before = evalSpline(keys, low, "pos");
+    const after = evalSpline(keys, high, "pos");
+    speed = Math.hypot(
+      after[0] - before[0], after[1] - before[1], after[2] - before[2],
+    ) / (high - low);
+  }
+  const mix = rigSmoothstep((speed - RIG_MOVE_START) / (RIG_MOVE_FULL - RIG_MOVE_START));
+  return { phase, mix, hasPath: true };
+}
+
+function rigClipState(kind, clip, t, phase, mix, index, externalPitch, hasPath) {
+  if (kind === "character") {
+    if (RIG_LOCO_CLIPS.includes(clip)) {
+      const gait = characterRigClip(clip, t, phase, index, externalPitch);
+      const amount = hasPath ? mix : 1;
+      if (amount >= 1 - 1e-9) return gait;
+      const idle = characterRigClip("idle", t, phase, index, externalPitch);
+      return rigBlendStates(idle, gait, amount);
+    }
+    return characterRigClip(clip, t, phase, index, externalPitch);
+  }
+  if (RIG_LOCO_CLIPS.includes(clip)) {
+    const gait = quadrupedRigClip(clip, t, phase, index, externalPitch);
+    const amount = hasPath ? mix : 1;
+    if (amount >= 1 - 1e-9) return gait;
+    const idle = quadrupedRigClip("idle", t, phase, index, externalPitch);
+    return rigBlendStates(idle, gait, amount);
+  }
+  return quadrupedRigClip(clip, t, phase, index, externalPitch);
+}
+
+function rigGroundState(kind, state) {
+  const rootTilt = Number(state.rootTilt) || 0;
+  if (Math.abs(rootTilt) > 0.35) return state;
+  const out = { ...state };
+  if (kind === "character") {
+    const hipY = Number(out.hipY) || 0;
+    let low = null;
+    for (const label of ["L", "R"]) {
+      const hip = Number(out["hip" + label]) || 0;
+      const bend = Number(out["knee" + label]) || 0;
+      const ankleY = hipY - RIG_CHARACTER_THIGH * Math.cos(hip)
+        - RIG_CHARACTER_SHIN * Math.cos(hip - bend);
+      const ankleZ = RIG_CHARACTER_THIGH * Math.sin(hip)
+        + RIG_CHARACTER_SHIN * Math.sin(hip - bend);
+      const y = Math.cos(rootTilt) * ankleY - Math.sin(rootTilt) * ankleZ;
+      low = low == null ? y : Math.min(low, y);
+    }
+    if (low != null && low < 0) {
+      out.hipY = hipY + (-low) / Math.max(0.25, Math.cos(rootTilt));
+    }
+    return out;
+  }
+  const bodyY = Number(out.bodyY) || 0;
+  const rise = Math.sin(Number(out.bodyTilt) || 0) * 0.20;
+  let low = null;
+  for (const [prefix, socketOffset] of [["front", rise - 0.16], ["hind", -rise - 0.16]]) {
+    for (const suffix of ["L", "R"]) {
+      const hip = Number(out[prefix + "Hip" + suffix]) || 0;
+      const bend = Number(out[prefix + "Knee" + suffix]) || 0;
+      const ankleY = bodyY + socketOffset - rigQuadDrop(hip, bend);
+      low = low == null ? ankleY : Math.min(low, ankleY);
+    }
+  }
+  if (low != null && low < 0) out.bodyY = bodyY - low;
+  return out;
+}
+
+export function blockingRigState(object, t = 0, index = 0) {
+  const kind = String(object?.kind || "").toLowerCase();
+  if (kind !== "character" && kind !== "quadruped") return null;
+  const pose = objectAt(object, t);
+  const externalPitch = Number(pose.pitch) || 0;
+  const info = rigClipInfo(object, t);
+  const { phase, mix, hasPath } = rigPhaseAndMix(object, t, kind);
+  let state;
+  if (info.blend < 1 - 1e-9 && info.previousClip !== info.clip) {
+    const first = rigClipState(
+      kind, info.previousClip, t, phase, mix, index, externalPitch, hasPath,
+    );
+    const second = rigClipState(
+      kind, info.clip, t, phase, mix, index, externalPitch, hasPath,
+    );
+    state = rigBlendStates(first, second, info.blend);
+  } else {
+    state = rigClipState(
+      kind, info.clip, t, phase, mix, index, externalPitch, hasPath,
+    );
+  }
+  return {
+    pose, state: rigGroundState(kind, state), clip: info.clip,
+    previousClip: info.previousClip, blend: info.blend, phase,
+    moveMix: mix, hasPath,
+  };
+}
+
+function rigRotateX(point, angle) {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  return [
+    point[0],
+    c * point[1] - s * point[2],
+    s * point[1] + c * point[2],
+  ];
+}
+
+const rigDown = (point, angle, length) => [
+  point[0],
+  point[1] - Math.cos(angle) * length,
+  point[2] + Math.sin(angle) * length,
+];
+
+function rigPartTransforms(kind, state) {
+  const parts = [];
+  const addBox = (name, pos, rot, size, color) => {
+    parts.push({
+      name, shape: "box", pos: [...pos], rot: Number(rot) || 0,
+      size: [...size], color,
+    });
+  };
+  const addSegment = (name, start, end, width, depth, color) => {
+    const dx = end[1] - start[1];
+    const dz = end[2] - start[2];
+    const length = Math.max(1e-4, Math.hypot(dx, dz));
+    addBox(name, [
+      (start[0] + end[0]) * 0.5,
+      (start[1] + end[1]) * 0.5,
+      (start[2] + end[2]) * 0.5,
+    ], Math.atan2(dz, dx), [width, length, depth], color);
+  };
+  const addSphere = (name, pos, color) => {
+    parts.push({ name, shape: "sphere", pos: [...pos], color });
+  };
+
+  if (kind === "quadruped") {
+    const bodyX = Number(state.bodyX) || 0;
+    const bodyY = state.bodyY == null ? 0.56 : Number(state.bodyY) || 0;
+    const tilt = Number(state.bodyTilt) || 0;
+    const sinT = Math.sin(tilt);
+    const cosT = Math.cos(tilt);
+    const front = [
+      bodyX, bodyY + sinT * RIG_QUAD_BODY_HALF, cosT * RIG_QUAD_BODY_HALF,
+    ];
+    const rear = [
+      bodyX, bodyY - sinT * RIG_QUAD_BODY_HALF, -cosT * RIG_QUAD_BODY_HALF,
+    ];
+    addSegment("body", rear, front, 0.76, 0.30, "main");
+    const neckAngle = Number(state.neck) || 0;
+    const neckBase = [bodyX, front[1] + 0.055, front[2] - 0.01];
+    const neckDir = [0, Math.sin(neckAngle), Math.cos(neckAngle)];
+    const headCenter = [
+      neckBase[0], neckBase[1] + neckDir[1] * RIG_QUAD_NECK,
+      neckBase[2] + neckDir[2] * RIG_QUAD_NECK,
+    ];
+    const neckTop = [
+      neckBase[0], neckBase[1] + neckDir[1] * (RIG_QUAD_NECK - 0.10),
+      neckBase[2] + neckDir[2] * (RIG_QUAD_NECK - 0.10),
+    ];
+    addSegment("neck", neckBase, neckTop, 0.20, 0.20, "light");
+    const headRot = -neckAngle;
+    const headPos = [
+      headCenter[0], headCenter[1] + neckDir[1] * 0.06,
+      headCenter[2] + neckDir[2] * 0.06,
+    ];
+    addBox("head", headPos, headRot, [0.30, 0.21, 0.22], "light");
+    const snoutPos = [
+      headPos[0], headPos[1] + neckDir[1] * 0.14 - 0.02,
+      headPos[2] + neckDir[2] * 0.14,
+    ];
+    addBox("snout", snoutPos, headRot, [0.22, 0.13, 0.14], "main");
+    const tailAngle = Number(state.tail) || 0;
+    const tailBase = [bodyX, rear[1] + 0.06, rear[2] - 0.01];
+    const tailEnd = [
+      tailBase[0], tailBase[1] + Math.sin(tailAngle) * 0.20,
+      tailBase[2] - Math.cos(tailAngle) * 0.20,
+    ];
+    addSegment("tail", tailBase, tailEnd, 0.07, 0.07, "dark");
+    const frontSocketY = bodyY + sinT * 0.20 - 0.16;
+    const hindSocketY = bodyY - sinT * 0.20 - 0.16;
+    for (const [side, label] of [[-1, "L"], [1, "R"]]) {
+      const frontX = bodyX + side * 0.27;
+      let hip = Number(state["frontHip" + label]) || 0;
+      let kneeBend = Number(state["frontKnee" + label]) || 0;
+      let socket = [frontX, frontSocketY, cosT * 0.20];
+      let knee = rigDown(socket, hip, RIG_QUAD_UPPER);
+      let ankle = rigDown(knee, hip - kneeBend, RIG_QUAD_LOWER);
+      addSegment("frontUpper" + label, socket, knee, 0.15, 0.17, "dark");
+      addSegment("frontLower" + label, knee, ankle, 0.12, 0.14, "dark");
+      addBox("frontFoot" + label, [ankle[0], ankle[1] + 0.025, ankle[2] + 0.035],
+        0, [0.14, 0.05, 0.17], "dark");
+      const hindX = bodyX + side * 0.24;
+      hip = Number(state["hindHip" + label]) || 0;
+      kneeBend = Number(state["hindKnee" + label]) || 0;
+      socket = [hindX, hindSocketY, -cosT * 0.20];
+      knee = rigDown(socket, hip, RIG_QUAD_UPPER);
+      ankle = rigDown(knee, hip - kneeBend, RIG_QUAD_LOWER);
+      addSegment("hindUpper" + label, socket, knee, 0.16, 0.18, "dark");
+      addSegment("hindLower" + label, knee, ankle, 0.12, 0.15, "dark");
+      addBox("hindFoot" + label, [ankle[0], ankle[1] + 0.025, ankle[2] + 0.035],
+        0, [0.14, 0.05, 0.17], "dark");
+    }
+  } else {
+    const bodyX = Number(state.bodyX) || 0;
+    const hipY = state.hipY == null ? 0.48 : Number(state.hipY) || 0;
+    const torso = Number(state.torso) || 0;
+    const headAngle = Number(state.head) || 0;
+    const pelvis = [bodyX, hipY, 0];
+    const chest = [
+      bodyX,
+      hipY + RIG_CHARACTER_TORSO * Math.cos(torso),
+      RIG_CHARACTER_TORSO * Math.sin(torso),
+    ];
+    const totalHead = torso + headAngle;
+    const headCenter = [
+      bodyX,
+      chest[1] + RIG_CHARACTER_NECK * Math.cos(totalHead),
+      chest[2] + RIG_CHARACTER_NECK * Math.sin(totalHead),
+    ];
+    addSegment("torso", pelvis, chest, 0.46, 0.38, "main");
+    addSegment("neck", chest, headCenter, 0.14, 0.14, "accent");
+    addSphere("head", headCenter, "main");
+    const front = [0, -Math.sin(totalHead), Math.cos(totalHead)];
+    const visorPos = [
+      headCenter[0], headCenter[1] + front[1] * 0.22 + 0.005,
+      headCenter[2] + front[2] * 0.22,
+    ];
+    addBox("visor", visorPos, totalHead, [0.15, 0.045, 0.10], "lamp");
+    for (const [side, label] of [[-1, "L"], [1, "R"]]) {
+      const shoulder = [
+        bodyX + side * 0.35,
+        chest[1] - 0.02 * Math.cos(torso),
+        chest[2] - 0.02 * Math.sin(torso),
+      ];
+      const armAngle = Number(state["arm" + label]) || 0;
+      const elbowBend = Number(state["elbow" + label]) || 0;
+      const elbow = rigDown(shoulder, armAngle, RIG_CHARACTER_UP_ARM);
+      const hand = rigDown(elbow, armAngle + elbowBend, RIG_CHARACTER_FORE_ARM);
+      addSegment("arm" + label + "_upper", shoulder, elbow, 0.12, 0.18, "accent");
+      addSegment("arm" + label + "_fore", elbow, hand, 0.11, 0.16, "accent");
+      const hip = [bodyX + side * 0.15, hipY, 0];
+      const hipAngle = Number(state["hip" + label]) || 0;
+      const kneeBend = Number(state["knee" + label]) || 0;
+      const knee = rigDown(hip, hipAngle, RIG_CHARACTER_THIGH);
+      const ankle = rigDown(knee, hipAngle - kneeBend, RIG_CHARACTER_SHIN);
+      addSegment("thigh" + label, hip, knee, 0.18, 0.23, "accent");
+      addSegment("shin" + label, knee, ankle, 0.16, 0.20, "dark");
+      addBox("foot" + label, [ankle[0], ankle[1] + 0.035, ankle[2] + 0.055],
+        0, [0.17, 0.07, 0.23], "dark");
+    }
+  }
+  const rootTilt = Number(state.rootTilt) || 0;
+  if (Math.abs(rootTilt) > 1e-12) {
+    for (const part of parts) {
+      part.pos = rigRotateX(part.pos, rootTilt);
+      if (part.shape === "box") part.rot = (Number(part.rot) || 0) + rootTilt;
+    }
+  }
+  return parts;
+}
+
 function objectLabel(object) {
   const label = String(object.label || "").trim();
   if (label) return label;
@@ -838,75 +1416,45 @@ function buildObjectMesh(THREE, object, index) {
     add(new THREE.ConeGeometry(0.5, 1, 14), material,
       position, [radius * 2, height, radius * 2]);
 
+  const rigPart = (name, shape, material) => {
+    const geometry = shape === "sphere"
+      ? new THREE.SphereGeometry(0.5, 14, 10)
+      : new THREE.BoxGeometry(1, 1, 1);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.userData.index = index;
+    mesh.userData.rigPart = name;
+    mesh.userData.rigShape = shape;
+    group.add(mesh);
+  };
   if (object.kind === "character") {
-    const robot = label === "Robot";
-    // The seated body folds the thighs forward and stacks the torso above the
-    // hips. Crouch and kneel shorten the legs instead of scaling the whole
-    // body, so the head keeps its size. The parts mirror nodes_previz.py.
-    const buildCharacterPose = (pose) => {
-      if (pose === "sit") {
-        for (const side of [-1, 1]) {
-          box([side * 0.18, 0.14, 0.30], [0.18, 0.28, 0.30], dark);
-          box([side * 0.18, 0.31, 0.02], [0.18, 0.10, 0.55], accent);
-        }
-        box([0, 0.45, 0], [0.52, 0.28, 0.50], main);
-        box([0, 0.61, 0], [0.14, 0.05, 0.14], accent);
-        for (const side of [-1, 1]) {
-          box([side * 0.36, 0.44, 0], [0.14, 0.24, 0.24], accent);
-        }
-        sphere([0, 0.68, 0], 0.15 * sy, robot ? light : main);
-        box([0, 0.69, 0.30], [0.18, 0.045, 0.14], lamp);
-        return;
-      }
-      if (pose === "crouch" || pose === "kneel") {
-        const squat = pose === "crouch";
-        const leg = squat ? 0.22 : 0.18;
-        const torso = leg + (squat ? 0.14 : 0.13);
-        for (const side of [-1, 1]) {
-          box([side * 0.18, leg / 2, squat ? 0 : -0.39],
-            [0.20, leg, 0.30], accent);
-        }
-        box([0, torso, 0], [0.52, 0.28, 0.50], main);
-        box([0, torso + 0.16, 0], [0.14, 0.05, 0.14], accent);
-        for (const side of [-1, 1]) {
-          box([side * 0.36, torso - 0.02, 0], [0.14, 0.24, 0.24], accent);
-        }
-        sphere([0, torso + 0.23, 0], 0.15 * sy, robot ? light : main);
-        box([0, torso + 0.24, 0.30], [0.18, 0.045, 0.14], lamp);
-        return;
-      }
-      for (const side of [-1, 1]) {
-        box([side * 0.16, 0.22, 0], [0.20, 0.44, 0.30], accent);
-      }
-      box([0, 0.63, 0], [0.52, 0.34, 0.50], main);
-      box([0, 0.83, 0], [0.14, 0.06, 0.14], accent);
-      for (const side of [-1, 1]) {
-        box([side * 0.36, 0.60, 0], [0.14, 0.32, 0.24], accent);
-      }
-      sphere([0, 0.925, 0], 0.15 * sy, robot ? light : main);
-      box([0, 0.935, 0.30], [0.18, 0.045, 0.14], lamp);
-    };
-    // Keep every pose's parts flat in the actor group, tagged with the pose
-    // they draw. The visible set changes with the key; no part is cloned and
-    // every part stays pickable by the same index as the actor.
-    for (const pose of ["stand", "sit", "crouch", "kneel"]) {
-      const before = group.children.length;
-      buildCharacterPose(pose);
-      for (const part of group.children.slice(before)) {
-        part.userData.pose = pose;
-        part.visible = pose === "stand";
-      }
+    // Jointed stand-in: torso, head and visor plus two-part arms and legs.
+    // poseBlockingMesh places every part from the shared rig solver.
+    rigPart("torso", "box", main);
+    rigPart("neck", "box", accent);
+    rigPart("head", "sphere", label === "Robot" ? light : main);
+    rigPart("visor", "box", lamp);
+    for (const labelSide of ["L", "R"]) {
+      rigPart("arm" + labelSide + "_upper", "box", accent);
+      rigPart("arm" + labelSide + "_fore", "box", accent);
+      rigPart("thigh" + labelSide, "box", accent);
+      rigPart("shin" + labelSide, "box", dark);
+      rigPart("foot" + labelSide, "box", dark);
     }
   } else if (object.kind === "quadruped") {
-    for (const dx of [-0.32, 0.32]) {
-      for (const dz of [-0.30, 0.30]) {
-        box([dx, 0.20, dz], [0.16, 0.40, 0.12], dark);
-      }
+    // Jointed four-leg stand-in with neck, head, snout and tail.
+    rigPart("body", "box", main);
+    rigPart("neck", "box", light);
+    rigPart("head", "box", light);
+    rigPart("snout", "box", main);
+    rigPart("tail", "box", dark);
+    for (const labelSide of ["L", "R"]) {
+      rigPart("frontUpper" + labelSide, "box", dark);
+      rigPart("frontLower" + labelSide, "box", dark);
+      rigPart("frontFoot" + labelSide, "box", dark);
+      rigPart("hindUpper" + labelSide, "box", dark);
+      rigPart("hindLower" + labelSide, "box", dark);
+      rigPart("hindFoot" + labelSide, "box", dark);
     }
-    box([0, 0.62, 0], [1, 0.42, 0.70], main);
-    box([0, 0.79, 0.34], [0.34, 0.34, 0.18], light);
-    box([0, 0.88, 0.44], [0.40, 0.24, 0.20], main);
-    box([0, 0.70, -0.40], [0.10, 0.10, 0.16], dark);
   } else if (object.kind === "tree") {
     cylinder([0, 0.17, 0], 0.12, 0.34, bark);
     cone([0, 0.48, 0], 0.50, 0.52, main);
@@ -1081,11 +1629,36 @@ function blockingCameraPose(keys, t) {
 
 function poseBlockingMesh(mesh, object, t) {
   const pose = objectAt(object, t);
-  const shown = ["sit", "crouch", "kneel"].includes(pose.pose) ? pose.pose : "stand";
-  for (const part of mesh.children) {
-    if (part.userData?.pose) part.visible = part.userData.pose === shown;
+  const [sx, sy, sz] = (Array.isArray(object.scale) && object.scale.length >= 3
+    ? object.scale : [1, 1, 1]).map((value) => Math.max(0.05, Number(value) || 1));
+  if (object.kind === "character" || object.kind === "quadruped") {
+    const rig = blockingRigState(object, t, mesh.userData.index || 0);
+    const transforms = new Map(
+      rigPartTransforms(object.kind, rig.state).map((part) => [part.name, part]),
+    );
+    for (const part of mesh.children) {
+      const name = part.userData?.rigPart;
+      if (!name) continue;
+      const transform = transforms.get(name);
+      if (!transform) continue;
+      part.visible = true;
+      if (transform.shape === "sphere") {
+        part.position.set(...transform.pos);
+        part.rotation.set(0, 0, 0);
+        const diameter = 0.15 * sy;
+        part.scale.set(diameter / sx, diameter / sy, diameter / sz);
+      } else {
+        part.position.set(...transform.pos);
+        part.rotation.set(Number(transform.rot) || 0, 0, 0);
+        part.scale.set(...transform.size);
+      }
+    }
+  } else {
+    const shown = ["sit", "crouch", "kneel"].includes(pose.pose) ? pose.pose : "stand";
+    for (const part of mesh.children) {
+      if (part.userData?.pose) part.visible = part.userData.pose === shown;
+    }
   }
-  const [sx, sy, sz] = object.scale || [1, 1, 1];
   // Every part is built from y 0 up, so the group's origin is the stand-in's
   // feet: its mark is its floor contact, and a pitch turns the body around the
   // feet exactly as nodes_previz.py's rasterizer does. (The old centred

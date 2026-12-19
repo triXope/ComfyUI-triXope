@@ -1189,8 +1189,8 @@ _FIGHT_VERBS = re.compile(
 #: stand-in's silhouette at that moment: a sit lowers it onto a seat, a crouch
 #: or kneel folds the legs, and a lie turns the body down. Walk, run, dance,
 #: jump and climb keep the standing body and read from their path motion.
-POSE_NAMES = ("stand", "sit", "kneel", "crouch", "lie", "jump", "climb",
-              "dance", "run", "walk")
+POSE_NAMES = ("stand", "idle", "sit", "kneel", "crouch", "lie", "jump",
+              "climb", "dance", "run", "walk")
 _LIE_VERBS = re.compile(
     r"\b(lies?|lying|lays?|laying|laid)\b(?=[^.;]{0,24}"
     r"\b(?:down|flat|on|in|across|beside)\b)"
@@ -4593,8 +4593,8 @@ def repair_saved_blocking_scene(scene, text="", camera="", cast=None,
         _hide_actor_collisions(objects, text, cast)
         if beats and float(duration or 0.0) > 0.0:
             _apply_beat_timing(objects, beats, float(duration))
-    return enforce_shot_framing(
-        repaired, camera, beats=beats, duration=duration,
+    return rebuild_blocking_camera(
+        repaired, camera, text=text, beats=beats, duration=duration,
     )
 
 
@@ -4667,6 +4667,308 @@ def _subject_target(primary, norm_t):
     scale = primary.get("scale") or [0.65, 1.75, 0.45]
     mark[1] = float(mark[1]) + float(scale[1]) * 0.68
     return mark
+
+
+def _blocking_camera_source(camera, text=""):
+    """The words that may describe the camera: the camera field first."""
+    camera_text = str(camera or "").strip()
+    if camera_text:
+        return camera_text
+    return str(text or "").strip()
+
+
+def _blocking_camera_keys(objects, camera="", text="", beats="",
+                          duration=0.0):
+    """Camera keys built from the camera phrase and the finished staging.
+
+    Size, angle and moves come from ``camera`` alone when that field is
+    present. The full shot text is only a fallback for a hand-written prompt
+    with no camera field. Staged marks, heights and paths are read as they
+    are, so a branch fifty feet up keeps the actor at that height and a
+    tracking or eye-level camera stays relative to the actor.
+    """
+    objects = [obj for obj in (objects or []) if isinstance(obj, dict)]
+    source = _blocking_camera_source(camera, text)
+    actors = [
+        obj for obj in objects
+        if str(obj.get("kind") or "").lower() in ("character", "quadruped")
+    ]
+    has_actors = bool(actors)
+    anchor = {
+        "name": "Scene", "kind": "box", "pos": [0.0, 0.0, 0.0],
+        "yaw": 0.0, "pitch": 0.0, "scale": [1.0, 1.8, 1.0],
+        "color": "#f4a261", "label": "",
+    }
+    primary = actors[0] if has_actors else (objects[0] if objects else anchor)
+
+    def _pos(obj):
+        try:
+            pos = obj.get("pos") or [0.0, 0.0, 0.0]
+            return [float(pos[0]), float(pos[1]), float(pos[2])]
+        except (TypeError, ValueError, IndexError):
+            return [0.0, 0.0, 0.0]
+
+    scale = primary.get("scale") or [1.0, 1.8, 1.0]
+    try:
+        primary_height = max(0.5, float(scale[1] or 1.75))
+    except (TypeError, ValueError, IndexError):
+        primary_height = 1.75
+    if has_actors:
+        target_y = _pos(primary)[1] + primary_height * 0.68
+        stage_x, stage_z = _pos(primary)[0], _pos(primary)[2]
+    else:
+        visible = [obj for obj in objects if not obj.get("hidden")] or [primary]
+        target_y = min(3.0, max(1.0, _pos(primary)[1] + primary_height * 0.68))
+        xs, zs = [], []
+        for obj in visible:
+            point = _pos(obj)
+            xs.append(point[0])
+            zs.append(point[2])
+        stage_x = (min(xs) + max(xs)) / 2.0 if xs else _pos(primary)[0]
+        stage_z = (min(zs) + max(zs)) / 2.0 if zs else _pos(primary)[2]
+
+    def frame_target(time):
+        if has_actors:
+            return _subject_target(primary, time)
+        return [stage_x, target_y, stage_z]
+
+    if has_actors:
+        focus_x = _pos(primary)[0]
+        path = primary.get("path")
+        if isinstance(path, list) and len(path) >= 2:
+            try:
+                focus_x = (float(path[0]["pos"][0])
+                           + float(path[-1]["pos"][0])) / 2.0
+            except (KeyError, TypeError, ValueError, IndexError):
+                pass
+        focus_z = _pos(primary)[2]
+    else:
+        focus_x = stage_x
+        focus_z = stage_z
+    base_z = _pos(primary)[2]
+
+    distance, fov = _CAMERA_FRAMES.get(
+        _shot_camera_size(source), (5.4, 45.0),
+    )
+    named_framing = bool(_named_shot_camera_size(source))
+    angle = _shot_camera_angle(source)
+
+    def camera_height(subject):
+        eye = float(subject[1])
+        low = angle == "low angle" or re.search(
+            r"\b(ground level|worm'?s?[\s-]*eye|looking up)\b",
+            source, re.IGNORECASE,
+        )
+        if low:
+            if not has_actors:
+                return max(0.45, eye - max(0.55, eye * 0.62))
+            return max(0.45, eye - max(0.55, primary_height * 0.42))
+        if angle == "high angle" or re.search(
+            r"\b(aerial|drone|overhead|looking down)\b",
+            source, re.IGNORECASE,
+        ):
+            return max(4.6, eye + 3.0)
+        if angle == "over-the-shoulder":
+            return eye + 0.08
+        if angle == "dutch angle":
+            return eye + 0.35
+        return eye
+
+    side = 0.0
+    if angle == "over-the-shoulder":
+        distance *= 0.82
+        side = 1.25
+    elif angle == "dutch angle":
+        side = 0.85
+    elif angle == "reverse angle":
+        side = -1.2
+    if re.search(r"\b(left of center|front[- ]left)\b", source, re.IGNORECASE):
+        side = -1.8
+    elif re.search(r"\b(right of center|front[- ]right)\b", source, re.IGNORECASE):
+        side = 1.8
+    if not named_framing:
+        distance, fov = _fit_camera_to_objects(
+            objects, focus_x, base_z, distance, fov,
+        )
+
+    start_subject = frame_target(0.0)
+    base_height = camera_height(start_subject)
+    camera_start = [focus_x + side, base_height, focus_z + distance]
+    start_yaw, start_pitch = _look_angles(camera_start, start_subject)
+    keyframes = [{
+        "time": 0.0,
+        "pos": [round(value, 3) for value in camera_start],
+        "yaw": round(start_yaw, 3),
+        "pitch": round(max(-1.45, min(1.45, start_pitch)), 3),
+        "fov": fov,
+    }]
+
+    still = bool(re.search(
+        r"\b(static|still|locked[\s-]*off|lock[\s-]*off|fixed[\s-]+(?:camera|frame)"
+        r"|tripod|no\s+(?:camera\s+)?movement|without\s+(?:camera\s+)?movement)\b",
+        source, re.IGNORECASE,
+    ))
+    segments = [] if still else _camera_segments(source, source)
+    if not still and not segments:
+        # A short push keeps a shot with no explicit move alive. Ten percent
+        # read as a still in the editor; this stays visible without fighting
+        # the storyboard frame.
+        segments = [["bump"]]
+    primary_start = _object_mark_at(primary, 0.0)
+    count = len(segments)
+    beat_ends = _camera_beat_times(beats, duration, count)
+    height_offset = 0.0
+    for index, moves in enumerate(segments):
+        if beat_ends:
+            start_time = 0.0 if index == 0 else beat_ends[index - 1]
+            end_time = beat_ends[index]
+        else:
+            start_time = index / float(count)
+            end_time = round((index + 1) / float(count), 4)
+        current = keyframes[-1]
+        pos = list(current["pos"])
+        yaw = float(current["yaw"])
+        pitch = float(current["pitch"])
+        current_fov = float(current["fov"])
+        aim = False
+        if "arc" in moves:
+            subject = _object_mark_at(primary, (start_time + end_time) / 2.0)
+            radius = max(
+                1.2, math.hypot(pos[0] - subject[0], pos[2] - subject[2]),
+            )
+            base_angle = math.atan2(pos[0] - subject[0], pos[2] - subject[2])
+            for fraction, key_time in (
+                (0.5, (start_time + end_time) / 2.0),
+                (1.0, end_time),
+            ):
+                orbital = base_angle + 0.55 * fraction
+                key_pos = [
+                    subject[0] + math.sin(orbital) * radius,
+                    pos[1],
+                    subject[2] + math.cos(orbital) * radius,
+                ]
+                key_yaw, key_pitch = _look_angles(
+                    key_pos, frame_target(key_time),
+                )
+                keyframes.append({
+                    "time": round(key_time, 4),
+                    "pos": [round(value, 3) for value in key_pos],
+                    "yaw": round(key_yaw, 3),
+                    "pitch": round(max(-1.45, min(1.45, key_pitch)), 3),
+                    "fov": round(max(18.0, min(85.0, current_fov)), 1),
+                })
+            continue
+        if "bump" in moves:
+            pos[2] = max(0.35, pos[2] - max(0.55, distance * 0.18))
+            aim = True
+        for move in moves:
+            if move == "push":
+                pos[2] = max(0.35, pos[2] - max(0.45, distance * 0.48))
+                aim = True
+            elif move == "pull":
+                pos[2] = pos[2] + distance * 0.65
+                aim = True
+            elif move == "truck_left":
+                pos[0] = pos[0] - 2.6
+                aim = True
+            elif move == "truck_right":
+                pos[0] = pos[0] + 2.6
+                aim = True
+            elif move == "ped_up":
+                pos[1] = pos[1] + 1.8
+                height_offset += 1.8
+            elif move == "ped_down":
+                pos[1] = max(0.3, pos[1] - 1.3)
+                height_offset -= 1.3
+            elif move == "pan_left":
+                yaw += 0.45
+            elif move == "pan_right":
+                yaw -= 0.45
+            elif move == "tilt_up":
+                pitch += 0.26
+            elif move == "tilt_down":
+                pitch -= 0.26
+            elif move == "zoom_in":
+                current_fov = max(18.0, current_fov - 14.0)
+            elif move == "zoom_out":
+                current_fov = min(85.0, current_fov + 16.0)
+        if "follow" in moves:
+            mark = _object_mark_at(primary, end_time)
+            pos[0] = mark[0] + (camera_start[0] - primary_start[0])
+            pos[2] = mark[2] + (camera_start[2] - primary_start[2])
+            aim = True
+        if aim or "follow" in moves:
+            target = frame_target(end_time)
+            pos[1] = max(0.3, camera_height(target) + height_offset)
+        if aim:
+            yaw, pitch = _look_angles(pos, frame_target(end_time))
+        keyframes.append({
+            "time": end_time,
+            "pos": [round(value, 3) for value in pos],
+            "yaw": round(yaw, 3),
+            "pitch": round(max(-1.45, min(1.45, pitch)), 3),
+            "fov": round(max(18.0, min(85.0, current_fov)), 1),
+        })
+    if segments and keyframes[-1]["time"] < 1.0:
+        hold = dict(keyframes[-1])
+        hold["pos"] = list(hold["pos"])
+        hold["time"] = 1.0
+        keyframes.append(hold)
+    if not segments:
+        keyframes.append({
+            "time": 1.0,
+            "pos": list(keyframes[0]["pos"]),
+            "yaw": keyframes[0]["yaw"],
+            "pitch": keyframes[0]["pitch"],
+            "fov": keyframes[0]["fov"],
+        })
+    if re.search(r"\btrack(?:s|ing)?\b", source, re.IGNORECASE) and len(keyframes) >= 2:
+        first, last = keyframes[0], keyframes[-1]
+        if (abs(float(last["pos"][0]) - float(first["pos"][0])) < 0.05
+                and abs(float(last["pos"][2]) - float(first["pos"][2])) < 0.05):
+            for key in keyframes[1:]:
+                key["pos"][0] = round(float(key["pos"][0]) + 1.2, 3)
+                key_yaw, key_pitch = _look_angles(
+                    key["pos"], frame_target(float(key["time"])),
+                )
+                key["yaw"] = round(key_yaw, 3)
+                key["pitch"] = round(max(-1.45, min(1.45, key_pitch)), 3)
+    elif len(keyframes) == 2 and re.search(
+        r"\b(handheld|hand-held|shaky|verite)\b", source, re.IGNORECASE,
+    ):
+        first, last = keyframes[0], keyframes[1]
+        middle = {
+            "time": 0.5,
+            "pos": [round((first["pos"][axis] + last["pos"][axis]) / 2.0, 3)
+                    for axis in range(3)],
+            "yaw": round((first["yaw"] + last["yaw"]) / 2.0, 3),
+            "pitch": round((first["pitch"] + last["pitch"]) / 2.0, 3),
+            "fov": round((first["fov"] + last["fov"]) / 2.0, 1),
+        }
+        middle["pos"][0] += 0.09
+        middle["pos"][1] += 0.05
+        middle["yaw"] += 0.02
+        keyframes.insert(1, middle)
+    return keyframes
+
+
+def rebuild_blocking_camera(scene, camera="", text="", beats="",
+                            duration=0.0):
+    """Replace a scene's camera keys from the camera field after staging.
+
+    The objects, paths and heights are not changed. Only the camera keys are
+    rebuilt, so description and action words cannot pull the lens to another
+    size, angle or move.
+    """
+    if not isinstance(scene, dict):
+        return scene
+    objects = scene.get("objects")
+    objects = [obj for obj in objects if isinstance(obj, dict)] \
+        if isinstance(objects, list) else []
+    scene["keyframes"] = _blocking_camera_keys(
+        objects, camera=camera, text=text, beats=beats, duration=duration,
+    )
+    return scene
 
 
 def environment_from_prompt(text, cast=None, heading="", plate=""):
@@ -5398,86 +5700,13 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
         })
 
     primary = objects[0] if objects else staging_anchor
-    target_y = float(primary["pos"][1]) + float(primary["scale"][1]) * 0.68
-    stage_x = float(primary["pos"][0])
-    stage_z = float(primary["pos"][2])
-    if not groups:
-        # A prop-only or empty set has no actor height to aim at; keep the
-        # camera at a human eye line. Without a cap, a colossal tree's own
-        # 68% mark lifted the lens thirty metres and the previz framed the
-        # sky above a forest the shot wanted in frame.
-        target_y = min(3.0, max(1.0, target_y))
-        visible = [obj for obj in objects if not obj.get("hidden")] or [primary]
-        xs, zs = [], []
-        for obj in visible:
-            try:
-                pos = obj.get("pos") or [0, 0, 0]
-                xs.append(float(pos[0]))
-                zs.append(float(pos[2]))
-            except (TypeError, ValueError, IndexError):
-                continue
-        if xs:
-            stage_x = (min(xs) + max(xs)) / 2.0
-            stage_z = (min(zs) + max(zs)) / 2.0
-
-    def _aim_point(norm_t):
-        # A prop-only set aims at the middle of the staged set at the human
-        # eye line set above, not at 68% of one tree's own height: the tree
-        # mark is what put the lens thirty metres up and framed the sky.
-        point = _subject_target(primary, norm_t)
-        if not groups:
-            point[0] = stage_x
-            point[1] = target_y
-            point[2] = stage_z
-        return point
-
     # The camera phrase, not the action line, names the framing. The full text
     # is still the fallback for a hand-written prompt that has no camera field.
+    # The opening distance is also used to keep a desk out of a close lens.
     focus = camera_text or text
-    distance, fov = _CAMERA_FRAMES.get(
+    distance = _CAMERA_FRAMES.get(
         _shot_camera_size(focus), (5.4, 45.0),
-    )
-    # A named shot size is the shot list's framing: never widen it to keep a
-    # set piece in frame. A close-up crops the set by design, and moving the
-    # lens breaks the ControlNet's match to the shot. Only the fallback
-    # medium, which no camera phrase asked for, fits the whole set.
-    named_framing = bool(_named_shot_camera_size(focus))
-    angle = _shot_camera_angle(focus)
-    camera_y = target_y
-    side = 0.0
-    if angle == "low angle" or re.search(
-        r"\b(ground level|worm'?s?[\s-]*eye|looking up)\b", focus, re.IGNORECASE,
-    ):
-        camera_y = max(0.45, target_y - max(0.55, target_y * 0.62))
-    elif angle == "high angle" or re.search(
-        r"\b(aerial|drone|overhead|looking down)\b", focus, re.IGNORECASE,
-    ):
-        camera_y = max(4.6, target_y + 3.0)
-    elif angle == "over-the-shoulder":
-        camera_y = target_y + 0.08
-        side = 1.25
-        distance *= 0.82
-    elif angle == "dutch angle":
-        camera_y = target_y + 0.35
-        side = 0.85
-    elif angle == "reverse angle":
-        camera_y = target_y
-        side = -1.2
-    elif re.search(r"\b(seated|sitting)\b", low):
-        camera_y = 1.1
-    if re.search(r"\b(left of center|front[- ]left)\b", focus, re.IGNORECASE):
-        side = -1.8
-    elif re.search(r"\b(right of center|front[- ]right)\b", focus, re.IGNORECASE):
-        side = 1.8
-
-    # A locked-off shot keeps its frame; every other shot gets a small camera
-    # move even when the writer named none. That makes the first previz pass
-    # animated instead of two identical camera keys.
-    still = bool(re.search(
-        r"\b(static|still|locked[\s-]*off|lock[\s-]*off|fixed[\s-]+(?:camera|frame)"
-        r"|tripod|no\s+(?:camera\s+)?movement|without\s+(?:camera\s+)?movement)\b",
-        focus, re.IGNORECASE,
-    ))
+    )[0]
     # A destination prop is a mark, not scenery: an actor whose own clause
     # names it walks to its near face; a look or turn at it only faces it.
     # This keeps "walks toward the red car" approaching the car, and keeps
@@ -5531,26 +5760,8 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                 if isinstance(waypoint, dict):
                     waypoint.pop("_getup", None)
 
-    # Frame the middle of the primary actor's path, not only its first mark,
-    # so a frame-left to frame-right state plays across the composition rather
-    # than walking out of a camera parked on the opening position. The same
-    # focus is used to check the staged set against the lens.
-    focus_x = float(primary["pos"][0])
-    primary_path = primary.get("path")
-    if isinstance(primary_path, list) and len(primary_path) >= 2:
-        try:
-            focus_x = (float(primary_path[0]["pos"][0])
-                       + float(primary_path[-1]["pos"][0])) / 2.0
-        except (KeyError, TypeError, ValueError, IndexError):
-            pass
-    if not groups:
-        focus_x = stage_x
-    if not named_framing:
-        distance, fov = _fit_camera_to_objects(
-            objects, focus_x, float(primary["pos"][2]), distance, fov,
-        )
-
-    # Keep a named desk or table out of the lens on a very close shot.
+    # Keep a named desk or table out of the lens on a very close shot. The
+    # lens comes from the camera field, so this uses that opening distance.
     for obj in placed:
         if obj["label"] in _PROP_BACKGROUND or obj["label"] == "AerialProp":
             continue
@@ -5559,180 +5770,15 @@ def scene_from_prompt(prompt, duration=6.0, camera="", start_state="",
                 and float(obj["pos"][2]) + reach > primary["pos"][2] + distance - 0.9):
             obj["pos"][2] = round(primary["pos"][2] + distance - 0.9 - reach, 2)
 
-    focus_z = stage_z if not groups else float(primary["pos"][2])
-    camera_start = [focus_x + side, camera_y, focus_z + distance]
-    # The opening key already aims at the subject: a side offset, an over-the-
-    # shoulder angle or a subject off centre would otherwise look past them.
-    start_yaw, start_pitch = _look_angles(
-        camera_start, _aim_point(0.0),
-    )
-    keyframes = [{
-        "time": 0.0,
-        "pos": [round(v, 3) for v in camera_start],
-        "yaw": round(start_yaw, 3),
-        "pitch": round(max(-1.45, min(1.45, start_pitch)), 3),
-        "fov": fov,
-    }]
-
-    # The camera phrase owns the move and each beat gets its own key, so
-    # "push in, then truck right" plays as two moves instead of one blended
-    # pose. A locked-off shot keeps a single frame.
-    segments = [] if still else _camera_segments(focus, text)
-    if not still and not segments:
-        # A short push keeps a shot with no explicit move alive. Ten percent
-        # read as a still in the editor; this is visible without changing the
-        # composition enough to fight the storyboard frame.
-        segments = [["bump"]]
-    primary_start = _object_mark_at(primary, 0.0)
-    count = len(segments)
-    # The shot's beat line also times the camera: a move lands on a beat the
-    # actors play instead of on an equal slice of the shot. A shot with no
-    # timed beat keeps the phrase's equal slices.
-    beat_ends = _camera_beat_times(beats, duration, count)
-    for index, moves in enumerate(segments):
-        if beat_ends:
-            start_time = 0.0 if index == 0 else beat_ends[index - 1]
-            end_time = beat_ends[index]
-        else:
-            start_time = index / float(count)
-            end_time = round((index + 1) / float(count), 4)
-        current = keyframes[-1]
-        pos = list(current["pos"])
-        yaw = float(current["yaw"])
-        pitch = float(current["pitch"])
-        current_fov = float(current["fov"])
-        aim = False
-        if "arc" in moves:
-            # An arc is a circle around the subject with a middle key, so the
-            # path bends instead of sliding sideways to one end mark.
-            subject = _object_mark_at(primary, (start_time + end_time) / 2.0)
-            radius = max(
-                1.2, math.hypot(pos[0] - subject[0], pos[2] - subject[2]),
-            )
-            base = math.atan2(pos[0] - subject[0], pos[2] - subject[2])
-            for fraction, key_time in (
-                (0.5, (start_time + end_time) / 2.0),
-                (1.0, end_time),
-            ):
-                angle = base + 0.55 * fraction
-                key_pos = [
-                    subject[0] + math.sin(angle) * radius,
-                    pos[1],
-                    subject[2] + math.cos(angle) * radius,
-                ]
-                key_yaw, key_pitch = _look_angles(
-                    key_pos, _aim_point(key_time),
-                )
-                keyframes.append({
-                    "time": round(key_time, 4),
-                    "pos": [round(v, 3) for v in key_pos],
-                    "yaw": round(key_yaw, 3),
-                    "pitch": round(max(-1.45, min(1.45, key_pitch)), 3),
-                    "fov": round(max(18.0, min(85.0, current_fov)), 1),
-                })
-            continue
-        if "bump" in moves:
-            pos[2] = max(0.35, pos[2] - max(0.55, distance * 0.18))
-            aim = True
-        for move in moves:
-            if move == "push":
-                pos[2] = max(0.35, pos[2] - max(0.45, distance * 0.48))
-                aim = True
-            elif move == "pull":
-                pos[2] = pos[2] + distance * 0.65
-                aim = True
-            elif move == "truck_left":
-                pos[0] = pos[0] - 2.6
-                aim = True
-            elif move == "truck_right":
-                pos[0] = pos[0] + 2.6
-                aim = True
-            elif move == "ped_up":
-                pos[1] = pos[1] + 1.8
-            elif move == "ped_down":
-                pos[1] = max(0.3, pos[1] - 1.3)
-            elif move == "pan_left":
-                yaw += 0.45
-            elif move == "pan_right":
-                yaw -= 0.45
-            elif move == "tilt_up":
-                pitch += 0.26
-            elif move == "tilt_down":
-                pitch -= 0.26
-            elif move == "zoom_in":
-                current_fov = max(18.0, current_fov - 14.0)
-            elif move == "zoom_out":
-                current_fov = min(85.0, current_fov + 16.0)
-        if "follow" in moves:
-            # A tracking shot keeps its distance from the actor: the camera
-            # travels by the actor's own path delta instead of staying on its
-            # opening mark while the actor walks out of frame.
-            mark = _object_mark_at(primary, end_time)
-            pos[0] = mark[0] + (camera_start[0] - primary_start[0])
-            pos[2] = mark[2] + (camera_start[2] - primary_start[2])
-            aim = True
-        if aim:
-            # A push, truck, pull, arc or follow re-aims the lens at the
-            # subject, so a side move does not leave them at the frame edge.
-            yaw, pitch = _look_angles(pos, _aim_point(end_time))
-        keyframes.append({
-            "time": end_time,
-            "pos": [round(v, 3) for v in pos],
-            "yaw": round(yaw, 3),
-            "pitch": round(max(-1.45, min(1.45, pitch)), 3),
-            "fov": round(max(18.0, min(85.0, current_fov)), 1),
-        })
-    if segments and keyframes[-1]["time"] < 1.0:
-        # A move that lands on an early beat holds its frame to the cut. The
-        # normalizer forces the last key to 1.0, so add that hold here.
-        hold = dict(keyframes[-1])
-        hold["pos"] = list(hold["pos"])
-        hold["time"] = 1.0
-        keyframes.append(hold)
-    if not segments:
-        # A locked-off shot: the frame holds for the whole take.
-        keyframes.append({
-            "time": 1.0,
-            "pos": list(keyframes[0]["pos"]),
-            "yaw": keyframes[0]["yaw"],
-            "pitch": keyframes[0]["pitch"],
-            "fov": keyframes[0]["fov"],
-        })
-    # A tracking shot is a moving camera. When the actor's path is still, the
-    # follow move has nothing to follow, so truck the lens a little instead of
-    # leaving a static frame under a camera phrase that names a move.
-    if (re.search(r"\btrack(?:s|ing)?\b", focus, re.IGNORECASE)
-            and len(keyframes) >= 2):
-        first, last = keyframes[0], keyframes[-1]
-        if (abs(float(last["pos"][0]) - float(first["pos"][0])) < 0.05
-                and abs(float(last["pos"][2]) - float(first["pos"][2])) < 0.05):
-            for key in keyframes[1:]:
-                key["pos"][0] = round(float(key["pos"][0]) + 1.2, 3)
-                key_yaw, key_pitch = _look_angles(
-                    key["pos"], _aim_point(float(key["time"])),
-                )
-                key["yaw"] = round(key_yaw, 3)
-                key["pitch"] = round(max(-1.45, min(1.45, key_pitch)), 3)
-    elif len(keyframes) == 2 and re.search(
-        r"\b(handheld|hand-held|shaky|verite)\b", focus, re.IGNORECASE,
-    ):
-        first, last = keyframes[0], keyframes[1]
-        middle = {
-            "time": 0.5,
-            "pos": [round((first["pos"][axis] + last["pos"][axis]) / 2.0, 3)
-                    for axis in range(3)],
-            "yaw": round((first["yaw"] + last["yaw"]) / 2.0, 3),
-            "pitch": round((first["pitch"] + last["pitch"]) / 2.0, 3),
-            "fov": round((first["fov"] + last["fov"]) / 2.0, 1),
-        }
-        middle["pos"][0] += 0.09
-        middle["pos"][1] += 0.05
-        middle["yaw"] += 0.02
-        keyframes.insert(1, middle)
     _prune_duplicate_objects(objects)
     _ensure_actor_supports(objects, staging_text)
     _stage_missing_cast_props(objects, staging_text, resolved_cast)
     _prune_duplicate_staged_props(objects, staging_text)
+    # The staging is final now. Build the camera keys from the camera field
+    # only, so description and action words cannot change the framing.
+    keyframes = _blocking_camera_keys(
+        objects, camera=camera_text, text=text, beats=beats, duration=duration,
+    )
     scene = normalize_scene({"env": env, "objects": objects, "keyframes": keyframes})
     _hide_unmentioned_blockers(scene, staging_text)
     return scene
@@ -5760,14 +5806,15 @@ RULES:
 2. Stage only the shot's own characters, props and places. A place shapes env;
    it is never a person. A prop is never a person.
 3. A grounded object has pos Y 0. A tabletop item sits at the surface height.
-4. Give 2 to 8 camera keyframes. Follow the shot's camera phrase in order: one
-   beat per move, with a middle key for an arc. Aim each key at the subject.
+4. Give 2 to 8 camera keyframes. They are rebuilt from the Camera phrase
+   after staging, so follow that phrase in order: one beat per move, with a
+   middle key for an arc. Aim each key at the subject.
 5. A walking character gets a 2 to 5 point path; a static object has no path.
 6. Scale is metres [width, height, depth]. Keep people near [0.65, 1.75, 0.45].
 7. A timed beat is a place in the shot: put the pose it describes at that
    stamp's time (3 s of a 6 s shot is time 0.5). A beat that names nobody is
    the lead's action. A shot with no timed beat uses the shot text alone.
-8. Give each character key a pose: stand, sit, kneel, crouch, lie, jump,
+8. Give each character key a pose: stand, idle, sit, kneel, crouch, lie, jump,
    climb, dance, walk or run. A seated or lying key stays low. A character
    the shot shows on a screen is small and sits on the screen, not on the
    room floor.
@@ -6294,6 +6341,692 @@ def _mesh_local_tris(path, sx, sy, sz, color, seg_id):
     ]
 
 
+# ---------------------------------------------------------------------------
+# Articulated Blocking rigs
+# ---------------------------------------------------------------------------
+# Characters and quadrupeds are jointed stand-ins. A pose key selects a clip:
+# idle, walk, sit, stand, lie and the older Blocking poses. Changes between
+# keys cross-fade joint angles over the last share of the shot before the key.
+# The same numbers drive the Three.js preview in js/film_auteur_blocking.js.
+RIG_BLEND_WINDOW = 0.12
+RIG_MOVE_START = 0.10
+RIG_MOVE_FULL = 0.45
+RIG_LOCO_CLIPS = ("walk", "run", "climb")
+
+RIG_CHARACTER_THIGH = 0.26
+RIG_CHARACTER_SHIN = 0.22
+RIG_CHARACTER_TORSO = 0.28
+RIG_CHARACTER_NECK = 0.165
+RIG_CHARACTER_UP_ARM = 0.16
+RIG_CHARACTER_FORE_ARM = 0.16
+RIG_QUAD_UPPER = 0.20
+RIG_QUAD_LOWER = 0.20
+RIG_QUAD_NECK = 0.24
+RIG_QUAD_BODY_HALF = 0.27
+
+_RIG_CHARACTER_DEFAULT = {
+    "bodyX": 0.0, "hipY": 0.48, "torso": 0.0, "head": 0.0,
+    "hipL": 0.0, "hipR": 0.0, "kneeL": 0.0, "kneeR": 0.0,
+    "armL": 0.0, "armR": 0.0, "elbowL": 0.08, "elbowR": 0.08,
+    "rootTilt": 0.0,
+}
+_RIG_QUADRUPED_DEFAULT = {
+    "bodyX": 0.0, "bodyY": 0.56, "bodyTilt": 0.0, "neck": 0.70,
+    "tail": 0.35, "frontHipL": 0.0, "frontHipR": 0.0,
+    "hindHipL": 0.0, "hindHipR": 0.0, "frontKneeL": 0.04,
+    "frontKneeR": 0.04, "hindKneeL": 0.04, "hindKneeR": 0.04,
+    "rootTilt": 0.0,
+}
+
+
+def _rig_smoothstep(value):
+    u = max(0.0, min(1.0, float(value or 0.0)))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _rig_blend_states(first, second, amount):
+    """Linear blend of two joint-state dicts; the caller eases the amount."""
+    u = max(0.0, min(1.0, float(amount or 0.0)))
+    out = {}
+    for key, left in first.items():
+        right = float(second.get(key, left))
+        out[key] = float(left) + (right - float(left)) * u
+    return out
+
+
+def _rig_character_drop(hip, knee):
+    return (RIG_CHARACTER_THIGH * math.cos(hip)
+            + RIG_CHARACTER_SHIN * math.cos(hip - knee))
+
+
+def _rig_quad_drop(hip, knee):
+    return RIG_QUAD_UPPER * math.cos(hip) + RIG_QUAD_LOWER * math.cos(hip - knee)
+
+
+def _rig_quad_body_y(state):
+    """Place the quadruped body so the lowest foot rests on the floor."""
+    tilt = float(state.get("bodyTilt") or 0.0)
+    rise = math.sin(tilt) * 0.20
+    drops = (
+        _rig_quad_drop(state["frontHipL"], state["frontKneeL"]) + 0.16 - rise,
+        _rig_quad_drop(state["frontHipR"], state["frontKneeR"]) + 0.16 - rise,
+        _rig_quad_drop(state["hindHipL"], state["hindKneeL"]) + 0.16 + rise,
+        _rig_quad_drop(state["hindHipR"], state["hindKneeR"]) + 0.16 + rise,
+    )
+    return max(drops)
+
+
+def _character_rig_clip(clip, t, phase, index, external_pitch):
+    clip = _pose_name(clip) or "stand"
+    state = dict(_RIG_CHARACTER_DEFAULT)
+    breath = math.sin(2.0 * math.pi * 2.0 * t + float(index) * 0.9)
+    sway = math.sin(2.0 * math.pi * 1.5 * t + float(index) * 0.7)
+    if clip == "stand":
+        state.update({
+            "torso": 0.008 * breath, "head": -0.006 * breath,
+            "armL": 0.025 * breath, "armR": 0.025 * breath,
+            "elbowL": 0.07, "elbowR": 0.07,
+            "bodyX": 0.003 * sway,
+        })
+    elif clip == "idle":
+        state.update({
+            "torso": 0.02 + 0.025 * breath, "head": -0.02 * breath,
+            "armL": 0.08 + 0.055 * breath, "armR": 0.06 - 0.045 * breath,
+            "elbowL": 0.22 + 0.04 * sway, "elbowR": 0.22 - 0.04 * sway,
+            "bodyX": 0.014 * sway,
+        })
+    elif clip == "sit":
+        state.update({
+            "hipY": 0.24, "torso": 0.06 + 0.01 * breath,
+            "head": -0.04 - 0.01 * breath,
+            "hipL": 1.50, "hipR": 1.50, "kneeL": 1.50, "kneeR": 1.50,
+            "armL": 0.15 + 0.02 * breath, "armR": 0.15 - 0.02 * breath,
+            "elbowL": 0.35, "elbowR": 0.35,
+        })
+    elif clip == "crouch":
+        state.update({
+            "hipY": 0.243, "torso": 0.28, "head": -0.04,
+            "hipL": 1.20, "hipR": 1.20, "kneeL": 2.05, "kneeR": 2.05,
+            "armL": 0.35, "armR": 0.35, "elbowL": 0.65, "elbowR": 0.65,
+        })
+    elif clip == "kneel":
+        state.update({
+            "hipY": 0.15, "torso": 0.12, "head": 0.0,
+            "hipL": 1.55, "hipR": 1.55, "kneeL": 2.45, "kneeR": 2.45,
+            "armL": 0.30, "armR": 0.30, "elbowL": 0.50, "elbowR": 0.50,
+        })
+    elif clip == "lie":
+        state.update({
+            "torso": 0.0, "head": -0.03 + 0.01 * breath,
+            "hipL": 0.04, "hipR": -0.03, "kneeL": 0.16, "kneeR": 0.10,
+            "armL": 0.08, "armR": 0.05, "elbowL": 0.18, "elbowR": 0.14,
+            "rootTilt": 1.25 - float(external_pitch or 0.0),
+        })
+    elif clip in RIG_LOCO_CLIPS:
+        if clip == "climb":
+            state.update({
+                "torso": 0.12, "head": -0.06,
+                "hipL": 0.80 + 0.30 * math.sin(phase),
+                "hipR": 0.80 - 0.30 * math.sin(phase),
+                "kneeL": 0.90 + 0.35 * max(0.0, math.cos(phase)),
+                "kneeR": 0.90 + 0.35 * max(0.0, -math.cos(phase)),
+                "armL": 1.25 + 0.12 * math.sin(phase),
+                "armR": 1.25 - 0.12 * math.sin(phase),
+                "elbowL": 0.55, "elbowR": 0.55,
+            })
+        else:
+            run = clip == "run"
+            swing = 0.70 if run else 0.45
+            knee_base = 0.20 if run else 0.10
+            knee_swing = 0.75 if run else 0.55
+            arm_swing = 0.65 if run else 0.38
+            state.update({
+                "torso": 0.18 if run else 0.08,
+                "head": -0.10 if run else -0.04,
+                "hipL": swing * math.sin(phase),
+                "hipR": -swing * math.sin(phase),
+                "kneeL": knee_base + knee_swing * max(0.0, math.cos(phase)),
+                "kneeR": knee_base + knee_swing * max(0.0, -math.cos(phase)),
+                "armL": -arm_swing * math.sin(phase),
+                "armR": arm_swing * math.sin(phase),
+                "elbowL": 0.55 if run else 0.20,
+                "elbowR": 0.55 if run else 0.20,
+            })
+        state["hipY"] = max(
+            _rig_character_drop(state["hipL"], state["kneeL"]),
+            _rig_character_drop(state["hipR"], state["kneeR"]),
+        )
+    elif clip == "jump":
+        state.update({
+            "hipY": 0.48, "torso": 0.08, "head": -0.04,
+            "hipL": 0.55, "hipR": 0.55, "kneeL": 1.10, "kneeR": 1.10,
+            "armL": 1.25, "armR": 1.25, "elbowL": 0.40, "elbowR": 0.40,
+        })
+    elif clip == "dance":
+        beat = 2.0 * math.pi * 4.0 * t + float(index) * 0.7
+        state.update({
+            "torso": 0.06 * math.sin(beat),
+            "head": 0.05 * math.sin(beat + 0.4),
+            "hipL": 0.18 + 0.14 * math.sin(beat),
+            "hipR": 0.18 - 0.14 * math.sin(beat),
+            "kneeL": 0.35 + 0.12 * max(0.0, math.sin(beat)),
+            "kneeR": 0.35 + 0.12 * max(0.0, -math.sin(beat)),
+            "armL": 1.20 + 0.45 * math.sin(beat),
+            "armR": 1.20 - 0.45 * math.sin(beat),
+            "elbowL": 0.75, "elbowR": 0.75,
+            "bodyX": 0.025 * math.sin(beat),
+        })
+        state["hipY"] = max(
+            _rig_character_drop(state["hipL"], state["kneeL"]),
+            _rig_character_drop(state["hipR"], state["kneeR"]),
+        )
+    return state
+
+
+def _quadruped_rig_clip(clip, t, phase, index, external_pitch):
+    clip = _pose_name(clip) or "stand"
+    state = dict(_RIG_QUADRUPED_DEFAULT)
+    breath = math.sin(2.0 * math.pi * 2.0 * t + float(index) * 0.9)
+    wag = math.sin(2.0 * math.pi * 1.8 * t + float(index) * 1.1)
+    if clip == "stand":
+        state.update({
+            "neck": 0.70 + 0.02 * breath, "tail": 0.35 + 0.10 * wag,
+            "bodyTilt": 0.008 * breath, "bodyX": 0.003 * wag,
+        })
+        state["bodyY"] = _rig_quad_body_y(state)
+    elif clip == "idle":
+        state.update({
+            "neck": 0.58 + 0.03 * breath, "tail": 0.25 + 0.28 * wag,
+            "bodyTilt": 0.01 * breath, "bodyX": 0.010 * wag,
+        })
+        state["bodyY"] = _rig_quad_body_y(state)
+    elif clip == "sit":
+        state.update({
+            "bodyY": 0.45, "bodyTilt": 0.62,
+            "neck": 0.38 + 0.02 * breath, "tail": 0.12 + 0.10 * wag,
+            "frontHipL": 0.06, "frontHipR": 0.06,
+            "frontKneeL": 0.10, "frontKneeR": 0.10,
+            "hindHipL": 1.22, "hindHipR": 1.22,
+            "hindKneeL": 2.30, "hindKneeR": 2.30,
+        })
+    elif clip == "crouch":
+        state.update({
+            "bodyTilt": 0.15, "neck": 0.45 + 0.02 * breath,
+            "frontHipL": 0.35, "frontHipR": 0.35,
+            "frontKneeL": 0.85, "frontKneeR": 0.85,
+            "hindHipL": 0.45, "hindHipR": 0.45,
+            "hindKneeL": 1.00, "hindKneeR": 1.00,
+        })
+        state["bodyY"] = _rig_quad_body_y(state)
+    elif clip == "kneel":
+        state.update({
+            "bodyTilt": 0.10, "neck": 0.40 + 0.02 * breath,
+            "frontHipL": 0.45, "frontHipR": 0.45,
+            "frontKneeL": 1.05, "frontKneeR": 1.05,
+            "hindHipL": 0.75, "hindHipR": 0.75,
+            "hindKneeL": 1.50, "hindKneeR": 1.50,
+        })
+        state["bodyY"] = _rig_quad_body_y(state)
+    elif clip == "lie":
+        state.update({
+            "bodyY": 0.23, "bodyTilt": -0.02,
+            "neck": -0.05 + 0.01 * breath, "tail": -0.12 + 0.05 * wag,
+            "frontHipL": 1.50, "frontHipR": 1.50,
+            "frontKneeL": 2.85, "frontKneeR": 2.85,
+            "hindHipL": 1.50, "hindHipR": 1.50,
+            "hindKneeL": 2.85, "hindKneeR": 2.85,
+            "rootTilt": -float(external_pitch or 0.0),
+        })
+    elif clip in RIG_LOCO_CLIPS:
+        if clip == "climb":
+            swing, knee_base, knee_swing = 0.28, 0.35, 0.55
+            state["bodyTilt"] = 0.15
+            state["neck"] = 0.85 + 0.03 * math.sin(phase * 2.0)
+        else:
+            run = clip == "run"
+            swing = 0.66 if run else 0.42
+            knee_base = 0.14 if run else 0.06
+            knee_swing = 0.78 if run else 0.55
+            state["bodyTilt"] = 0.02 * math.sin(phase * 2.0)
+            state["neck"] = 0.68 + 0.03 * math.sin(phase * 2.0)
+        state["tail"] = 0.35 + 0.16 * math.sin(phase)
+        p = phase
+        q = phase + math.pi
+        state.update({
+            "frontHipL": swing * math.sin(p),
+            "hindHipR": swing * math.sin(p),
+            "frontHipR": swing * math.sin(q),
+            "hindHipL": swing * math.sin(q),
+            "frontKneeL": knee_base + knee_swing * max(0.0, math.cos(p)),
+            "hindKneeR": knee_base + knee_swing * max(0.0, math.cos(p)),
+            "frontKneeR": knee_base + knee_swing * max(0.0, math.cos(q)),
+            "hindKneeL": knee_base + knee_swing * max(0.0, math.cos(q)),
+        })
+        state["bodyY"] = _rig_quad_body_y(state)
+    elif clip == "jump":
+        state.update({
+            "bodyY": 0.60, "bodyTilt": 0.10,
+            "neck": 0.55, "tail": 0.20,
+            "frontHipL": 0.55, "frontHipR": 0.55,
+            "hindHipL": 0.55, "hindHipR": 0.55,
+            "frontKneeL": 1.05, "frontKneeR": 1.05,
+            "hindKneeL": 1.05, "hindKneeR": 1.05,
+        })
+    elif clip == "dance":
+        beat = 2.0 * math.pi * 4.0 * t + float(index) * 0.7
+        state.update({
+            "bodyX": 0.02 * math.sin(beat),
+            "bodyTilt": 0.05 * math.sin(beat),
+            "neck": 0.55 + 0.10 * math.sin(beat + 0.5),
+            "tail": 0.35 + 0.25 * math.sin(beat),
+            "frontHipL": 0.18 + 0.12 * math.sin(beat),
+            "frontHipR": 0.18 - 0.12 * math.sin(beat),
+            "hindHipL": 0.18 - 0.12 * math.sin(beat),
+            "hindHipR": 0.18 + 0.12 * math.sin(beat),
+            "frontKneeL": 0.35, "frontKneeR": 0.35,
+            "hindKneeL": 0.35, "hindKneeR": 0.35,
+        })
+        state["bodyY"] = _rig_quad_body_y(state)
+    return state
+
+
+def _rig_clip_info(obj, norm_t):
+    """The clip at ``norm_t`` and the eased blend into the next key's clip."""
+    path = obj.get("path") if isinstance(obj.get("path"), list) else []
+    keys = sorted(
+        (key for key in path
+         if isinstance(key, dict) and isinstance(key.get("pos"), list)),
+        key=lambda key: float(key.get("time") or 0.0),
+    )
+    fallback = _pose_name(obj.get("pose")) or "stand"
+    if len(keys) < 2:
+        clip = _pose_name(keys[0].get("pose")) if keys else ""
+        clip = clip or fallback
+        return {"clip": clip, "previous_clip": clip, "blend": 1.0}
+    current = 0
+    for position, key in enumerate(keys):
+        if float(key.get("time") or 0.0) <= norm_t + 1e-9:
+            current = position
+        else:
+            break
+    clip = _pose_name(keys[current].get("pose")) or fallback
+    previous_clip = clip
+    blend = 1.0
+    if current + 1 < len(keys):
+        next_key = keys[current + 1]
+        t_end = float(next_key.get("time") or 1.0)
+        t_start = float(keys[current].get("time") or 0.0)
+        window = min(RIG_BLEND_WINDOW, max(1e-6, t_end - t_start))
+        window_start = t_end - window
+        if norm_t > window_start + 1e-9:
+            u = max(0.0, min(1.0, (norm_t - window_start) / window))
+            blend = _rig_smoothstep(u)
+            previous_clip = clip
+            clip = _pose_name(next_key.get("pose")) or clip
+    return {"clip": clip, "previous_clip": previous_clip, "blend": blend}
+
+
+def _rig_path_distance(keys, norm_t):
+    if len(keys) < 2 or norm_t <= 0.0:
+        return 0.0
+    steps = 12
+    distance = 0.0
+    previous = _eval_spline_vec3(keys, 0.0, "pos")
+    for step in range(1, steps + 1):
+        at = norm_t * step / float(steps)
+        point = _eval_spline_vec3(keys, at, "pos")
+        distance += float(np.linalg.norm(point - previous))
+        previous = point
+    return distance
+
+
+def _rig_phase_and_mix(obj, norm_t, index, kind):
+    path = obj.get("path") if isinstance(obj.get("path"), list) else []
+    keys = sorted(
+        (key for key in path
+         if isinstance(key, dict) and isinstance(key.get("pos"), list)),
+        key=lambda key: float(key.get("time") or 0.0),
+    )
+    if len(keys) < 2:
+        return 0.0, 1.0, False
+    scale = obj.get("scale") or _default_scale(kind)
+    stride = (max(0.45, float(scale[1] or 1.0) * 0.85)
+              if kind == "character"
+              else max(0.40, float(scale[2] or 1.0) * 0.65))
+    phase = 2.0 * math.pi * _rig_path_distance(keys, norm_t) / stride
+    delta = 0.02
+    low = max(0.0, norm_t - delta)
+    high = min(1.0, norm_t + delta)
+    if high > low + 1e-9:
+        before = _eval_spline_vec3(keys, low, "pos")
+        after = _eval_spline_vec3(keys, high, "pos")
+        speed = float(np.linalg.norm(after - before)) / (high - low)
+    else:
+        speed = 0.0
+    mix = _rig_smoothstep(
+        (speed - RIG_MOVE_START) / (RIG_MOVE_FULL - RIG_MOVE_START),
+    )
+    return phase, mix, True
+
+
+def _rig_clip_state(kind, clip, t, phase, mix, index, external_pitch, has_path):
+    if kind == "character":
+        if clip in RIG_LOCO_CLIPS:
+            gait = _character_rig_clip(clip, t, phase, index, external_pitch)
+            amount = mix if has_path else 1.0
+            if amount >= 1.0 - 1e-9:
+                return gait
+            idle = _character_rig_clip("idle", t, phase, index, external_pitch)
+            return _rig_blend_states(idle, gait, amount)
+        return _character_rig_clip(clip, t, phase, index, external_pitch)
+    if clip in RIG_LOCO_CLIPS:
+        gait = _quadruped_rig_clip(clip, t, phase, index, external_pitch)
+        amount = mix if has_path else 1.0
+        if amount >= 1.0 - 1e-9:
+            return gait
+        idle = _quadruped_rig_clip("idle", t, phase, index, external_pitch)
+        return _rig_blend_states(idle, gait, amount)
+    return _quadruped_rig_clip(clip, t, phase, index, external_pitch)
+
+
+def _rig_ground_state(kind, state):
+    """Lift a blended pose enough that its feet stay on the floor."""
+    root_tilt = float(state.get("rootTilt") or 0.0)
+    if abs(root_tilt) > 0.35:
+        return state
+    out = dict(state)
+    if kind == "character":
+        hip_y = float(out.get("hipY") or 0.0)
+        low = None
+        for label in ("L", "R"):
+            hip = float(out.get("hip" + label) or 0.0)
+            bend = float(out.get("knee" + label) or 0.0)
+            ankle_y = (hip_y - RIG_CHARACTER_THIGH * math.cos(hip)
+                       - RIG_CHARACTER_SHIN * math.cos(hip - bend))
+            ankle_z = (RIG_CHARACTER_THIGH * math.sin(hip)
+                       + RIG_CHARACTER_SHIN * math.sin(hip - bend))
+            y = math.cos(root_tilt) * ankle_y - math.sin(root_tilt) * ankle_z
+            low = y if low is None else min(low, y)
+        if low is not None and low < 0.0:
+            out["hipY"] = hip_y + (-low) / max(0.25, math.cos(root_tilt))
+        return out
+    body_y = float(out.get("bodyY") or 0.0)
+    rise = math.sin(float(out.get("bodyTilt") or 0.0)) * 0.20
+    low = None
+    for prefix, socket_offset in (
+            ("front", rise - 0.16), ("hind", -rise - 0.16)):
+        for suffix in ("L", "R"):
+            hip = float(out.get(prefix + "Hip" + suffix) or 0.0)
+            bend = float(out.get(prefix + "Knee" + suffix) or 0.0)
+            ankle_y = body_y + socket_offset - _rig_quad_drop(hip, bend)
+            low = ankle_y if low is None else min(low, ankle_y)
+    if low is not None and low < 0.0:
+        out["bodyY"] = body_y - low
+    return out
+
+
+def _object_rig_state(obj, norm_t, index=0):
+    """The full joint state of one Blocking character or quadruped at a time."""
+    kind = str(obj.get("kind") or "").lower()
+    if kind not in ("character", "quadruped"):
+        return None
+    _pos, _yaw, pitch = _eval_object_transform(obj, norm_t)
+    external_pitch = float(pitch or 0.0)
+    info = _rig_clip_info(obj, norm_t)
+    phase, mix, has_path = _rig_phase_and_mix(obj, norm_t, index, kind)
+    if (info["blend"] < 1.0 - 1e-9
+            and info["previous_clip"] != info["clip"]):
+        first = _rig_clip_state(
+            kind, info["previous_clip"], norm_t, phase, mix, index,
+            external_pitch, has_path,
+        )
+        second = _rig_clip_state(
+            kind, info["clip"], norm_t, phase, mix, index,
+            external_pitch, has_path,
+        )
+        return _rig_ground_state(
+            kind, _rig_blend_states(first, second, info["blend"]),
+        )
+    return _rig_ground_state(kind, _rig_clip_state(
+        kind, info["clip"], norm_t, phase, mix, index,
+        external_pitch, has_path,
+    ))
+
+
+def _static_rig_state(kind, pose, external_pitch=0.0):
+    clip = _pose_name(pose) or "stand"
+    return _rig_clip_state(
+        kind, clip, 0.0, 0.0, 1.0, 0, float(external_pitch), False,
+    )
+
+
+def _rig_rotate_x(point, angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return [
+        float(point[0]),
+        c * float(point[1]) - s * float(point[2]),
+        s * float(point[1]) + c * float(point[2]),
+    ]
+
+
+def _rig_down(point, angle, length):
+    return [
+        float(point[0]),
+        float(point[1]) - math.cos(angle) * length,
+        float(point[2]) + math.sin(angle) * length,
+    ]
+
+
+def _rig_part_transforms(kind, state):
+    """Normalized part boxes for one posed rig, matching the Three.js editor."""
+    parts = []
+
+    def add_box(name, pos, rot, size, color):
+        parts.append({
+            "name": name, "shape": "box", "pos": [float(v) for v in pos],
+            "rot": float(rot or 0.0), "size": [float(v) for v in size],
+            "color": color,
+        })
+
+    def add_segment(name, start, end, width, depth, color):
+        dx = float(end[1]) - float(start[1])
+        dz = float(end[2]) - float(start[2])
+        length = max(1e-4, math.hypot(dx, dz))
+        mid = [
+            (float(start[0]) + float(end[0])) * 0.5,
+            (float(start[1]) + float(end[1])) * 0.5,
+            (float(start[2]) + float(end[2])) * 0.5,
+        ]
+        add_box(name, mid, math.atan2(dz, dx), [width, length, depth], color)
+
+    def add_sphere(name, pos, color):
+        parts.append({
+            "name": name, "shape": "sphere",
+            "pos": [float(v) for v in pos], "color": color,
+        })
+
+    if kind == "quadruped":
+        body_x = float(state.get("bodyX") or 0.0)
+        body_y = float(state.get("bodyY") or 0.56)
+        tilt = float(state.get("bodyTilt") or 0.0)
+        sin_t, cos_t = math.sin(tilt), math.cos(tilt)
+        front = [body_x, body_y + sin_t * RIG_QUAD_BODY_HALF,
+                 cos_t * RIG_QUAD_BODY_HALF]
+        rear = [body_x, body_y - sin_t * RIG_QUAD_BODY_HALF,
+                -cos_t * RIG_QUAD_BODY_HALF]
+        add_segment("body", rear, front, 0.76, 0.30, "main")
+        neck_angle = float(state.get("neck") or 0.0)
+        neck_base = [body_x, front[1] + 0.055, front[2] - 0.01]
+        neck_dir = [0.0, math.sin(neck_angle), math.cos(neck_angle)]
+        head_center = [
+            neck_base[0], neck_base[1] + neck_dir[1] * RIG_QUAD_NECK,
+            neck_base[2] + neck_dir[2] * RIG_QUAD_NECK,
+        ]
+        neck_top = [
+            neck_base[0], neck_base[1] + neck_dir[1] * (RIG_QUAD_NECK - 0.10),
+            neck_base[2] + neck_dir[2] * (RIG_QUAD_NECK - 0.10),
+        ]
+        add_segment("neck", neck_base, neck_top, 0.20, 0.20, "light")
+        head_rot = -neck_angle
+        head_pos = [
+            head_center[0], head_center[1] + neck_dir[1] * 0.06,
+            head_center[2] + neck_dir[2] * 0.06,
+        ]
+        add_box("head", head_pos, head_rot, [0.30, 0.21, 0.22], "light")
+        snout_pos = [
+            head_pos[0], head_pos[1] + neck_dir[1] * 0.14 - 0.02,
+            head_pos[2] + neck_dir[2] * 0.14,
+        ]
+        add_box("snout", snout_pos, head_rot, [0.22, 0.13, 0.14], "main")
+        tail_angle = float(state.get("tail") or 0.0)
+        tail_base = [body_x, rear[1] + 0.06, rear[2] - 0.01]
+        tail_end = [
+            tail_base[0], tail_base[1] + math.sin(tail_angle) * 0.20,
+            tail_base[2] - math.cos(tail_angle) * 0.20,
+        ]
+        add_segment("tail", tail_base, tail_end, 0.07, 0.07, "dark")
+        front_socket_y = body_y + sin_t * 0.20 - 0.16
+        hind_socket_y = body_y - sin_t * 0.20 - 0.16
+        for side, label in ((-1.0, "L"), (1.0, "R")):
+            front_x = body_x + side * 0.27
+            hip = float(state.get("frontHip" + label) or 0.0)
+            knee_bend = float(state.get("frontKnee" + label) or 0.0)
+            socket = [front_x, front_socket_y, cos_t * 0.20]
+            knee = _rig_down(socket, hip, RIG_QUAD_UPPER)
+            ankle = _rig_down(knee, hip - knee_bend, RIG_QUAD_LOWER)
+            add_segment("frontUpper" + label, socket, knee, 0.15, 0.17, "dark")
+            add_segment("frontLower" + label, knee, ankle, 0.12, 0.14, "dark")
+            add_box(
+                "frontFoot" + label,
+                [ankle[0], ankle[1] + 0.025, ankle[2] + 0.035], 0.0,
+                [0.14, 0.05, 0.17], "dark",
+            )
+            hind_x = body_x + side * 0.24
+            hip = float(state.get("hindHip" + label) or 0.0)
+            knee_bend = float(state.get("hindKnee" + label) or 0.0)
+            socket = [hind_x, hind_socket_y, -cos_t * 0.20]
+            knee = _rig_down(socket, hip, RIG_QUAD_UPPER)
+            ankle = _rig_down(knee, hip - knee_bend, RIG_QUAD_LOWER)
+            add_segment("hindUpper" + label, socket, knee, 0.16, 0.18, "dark")
+            add_segment("hindLower" + label, knee, ankle, 0.12, 0.15, "dark")
+            add_box(
+                "hindFoot" + label,
+                [ankle[0], ankle[1] + 0.025, ankle[2] + 0.035], 0.0,
+                [0.14, 0.05, 0.17], "dark",
+            )
+    else:
+        body_x = float(state.get("bodyX") or 0.0)
+        hip_y = float(state.get("hipY") or 0.48)
+        torso = float(state.get("torso") or 0.0)
+        head_angle = float(state.get("head") or 0.0)
+        pelvis = [body_x, hip_y, 0.0]
+        chest = [
+            body_x,
+            hip_y + RIG_CHARACTER_TORSO * math.cos(torso),
+            RIG_CHARACTER_TORSO * math.sin(torso),
+        ]
+        total_head = torso + head_angle
+        head_center = [
+            body_x,
+            chest[1] + RIG_CHARACTER_NECK * math.cos(total_head),
+            chest[2] + RIG_CHARACTER_NECK * math.sin(total_head),
+        ]
+        add_segment("torso", pelvis, chest, 0.46, 0.38, "main")
+        add_segment("neck", chest, head_center, 0.14, 0.14, "accent")
+        add_sphere("head", head_center, "main")
+        front = [0.0, -math.sin(total_head), math.cos(total_head)]
+        visor_pos = [
+            head_center[0], head_center[1] + front[1] * 0.22 + 0.005,
+            head_center[2] + front[2] * 0.22,
+        ]
+        add_box("visor", visor_pos, total_head, [0.15, 0.045, 0.10], "lamp")
+        for side, label in ((-1.0, "L"), (1.0, "R")):
+            shoulder = [
+                body_x + side * 0.35,
+                chest[1] - 0.02 * math.cos(torso),
+                chest[2] - 0.02 * math.sin(torso),
+            ]
+            arm_angle = float(state.get("arm" + label) or 0.0)
+            elbow_bend = float(state.get("elbow" + label) or 0.0)
+            elbow = _rig_down(shoulder, arm_angle, RIG_CHARACTER_UP_ARM)
+            hand = _rig_down(elbow, arm_angle + elbow_bend, RIG_CHARACTER_FORE_ARM)
+            add_segment("arm" + label + "_upper", shoulder, elbow,
+                        0.12, 0.18, "accent")
+            add_segment("arm" + label + "_fore", elbow, hand,
+                        0.11, 0.16, "accent")
+            hip = [body_x + side * 0.15, hip_y, 0.0]
+            hip_angle = float(state.get("hip" + label) or 0.0)
+            knee_bend = float(state.get("knee" + label) or 0.0)
+            knee = _rig_down(hip, hip_angle, RIG_CHARACTER_THIGH)
+            ankle = _rig_down(knee, hip_angle - knee_bend, RIG_CHARACTER_SHIN)
+            add_segment("thigh" + label, hip, knee, 0.18, 0.23, "accent")
+            add_segment("shin" + label, knee, ankle, 0.16, 0.20, "dark")
+            add_box(
+                "foot" + label,
+                [ankle[0], ankle[1] + 0.035, ankle[2] + 0.055], 0.0,
+                [0.17, 0.07, 0.23], "dark",
+            )
+    root_tilt = float(state.get("rootTilt") or 0.0)
+    if abs(root_tilt) > 1e-12:
+        for part in parts:
+            part["pos"] = _rig_rotate_x(part["pos"], root_tilt)
+            if part["shape"] == "box":
+                part["rot"] = float(part.get("rot") or 0.0) + root_tilt
+    return parts
+
+
+def _rig_box_part_tris(part, sx, sy, sz, color, seg_id):
+    pos = part["pos"]
+    size = part["size"]
+    rot = float(part.get("rot") or 0.0)
+    hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
+    c, s = math.cos(rot), math.sin(rot)
+    corners = (
+        (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz),
+        (-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
+    )
+    verts = []
+    for lx, ly, lz in corners:
+        verts.append(np.array([
+            (pos[0] + lx) * sx,
+            (pos[1] + c * ly - s * lz) * sy,
+            (pos[2] + s * ly + c * lz) * sz,
+        ], dtype=np.float64))
+    quads = ((0, 1, 2, 3), (5, 4, 7, 6), (1, 5, 6, 2),
+             (4, 0, 3, 7), (3, 2, 6, 7), (4, 5, 1, 0))
+    tris = []
+    for a, b, d, e in quads:
+        tris.append((verts[a], verts[b], verts[d], color, seg_id))
+        tris.append((verts[a], verts[d], verts[e], color, seg_id))
+    return tris
+
+
+def _rig_object_tris(kind, sx, sy, sz, color, seg_id, state):
+    base = np.asarray(color, dtype=np.float32)
+    roles = {
+        "main": base,
+        "dark": _shade(base, 0.72),
+        "light": _shade(base, 1.12),
+        "accent": _shade(base, 0.86),
+        "lamp": np.array([0.98, 0.94, 0.54], dtype=np.float32),
+    }
+    tris = []
+    for part in _rig_part_transforms(kind, state):
+        part_color = roles.get(part.get("color"), base)
+        if part.get("shape") == "sphere":
+            center = [
+                part["pos"][0] * sx, part["pos"][1] * sy, part["pos"][2] * sz,
+            ]
+            tris.extend(_make_sphere_tris(
+                center, max(0.01, 0.075 * sy), 5, 10, part_color, seg_id,
+            ))
+        else:
+            tris.extend(_rig_box_part_tris(
+                part, sx, sy, sz, part_color, seg_id,
+            ))
+    return tris
+
+
 def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand",
                       mesh=""):
     """One object's local triangles: a unit stand-in detailed by its label.
@@ -6302,9 +7035,13 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand",
     mark, height from the floor), so ``scale`` keeps meaning the object's real
     size. The editor's Three.js mesh builds the same parts, so the stage the
     director edits and the ControlNet depth pass agree on the silhouette.
-    ``pose`` folds or lowers a character's legs for sit, crouch and kneel; the
-    standing body is the default and the other poses keep its proportions.
+    Characters and quadrupeds come from the articulated rig; ``pose`` is the
+    neutral clip they are drawn in when no path time is given.
     """
+    if kind in ("character", "quadruped"):
+        return _rig_object_tris(
+            kind, sx, sy, sz, color, seg_id, _static_rig_state(kind, pose),
+        )
     origin = [0.0, 0.0, 0.0]
     pose = _pose_name(pose) or "stand"
     # A hero mesh is never drawn from its label: the file is the silhouette.
@@ -6333,79 +7070,7 @@ def _object_triangles(kind, label, sx, sy, sz, color, seg_id, pose="stand",
             color if shade is None else shade, seg_id,
         ))
 
-    if kind == "character":
-        # Two legs, a torso, two arms and a head read as a person at previz
-        # size; the visor gives the head a front so a turn is legible. The
-        # seated body folds the thighs forward and stacks the torso above the
-        # hips; crouch and kneel shorten the same parts instead of scaling a
-        # standing body down, so the head stays the same size.
-        if pose == "sit":
-            for side in (-1.0, 1.0):
-                # The seated parts stay inside the object's own box: the leg
-                # shapes read from the side without pushing the marker off
-                # its depth or breaking the editor's picking bounds.
-                box([side * sx * 0.18, sy * 0.14, sz * 0.30],
-                    [sx * 0.18, sy * 0.28, sz * 0.30], dark)
-                box([side * sx * 0.18, sy * 0.31, sz * 0.02],
-                    [sx * 0.18, sy * 0.10, sz * 0.55], _shade(color, 0.82))
-            box([0.0, sy * 0.45, 0.0], [sx * 0.52, sy * 0.28, sz * 0.50])
-            box([0.0, sy * 0.61, 0.0], [sx * 0.14, sy * 0.05, sz * 0.14],
-                _shade(color, 0.90))
-            for side in (-1.0, 1.0):
-                box([side * sx * 0.36, sy * 0.44, 0.0],
-                    [sx * 0.14, sy * 0.24, sz * 0.24], _shade(color, 0.86))
-            sphere([0.0, sy * 0.68, 0.0], sy * 0.075, 5, 10,
-                   _shade(color, 1.06))
-            box([0.0, sy * 0.69, sy * 0.075],
-                [sx * 0.18, sy * 0.045, sy * 0.055],
-                np.array([0.98, 0.94, 0.54], dtype=np.float32))
-        elif pose in ("crouch", "kneel"):
-            squat = pose == "crouch"
-            leg_height = sy * (0.22 if squat else 0.18)
-            for side in (-1.0, 1.0):
-                box([side * sx * 0.18, leg_height * 0.5, -sy * (0.0 if squat else 0.10)],
-                    [sx * 0.20, leg_height, sz * 0.30], dark)
-            torso_y = leg_height + sy * (0.14 if squat else 0.13)
-            box([0.0, torso_y, 0.0], [sx * 0.52, sy * 0.28, sz * 0.50])
-            box([0.0, torso_y + sy * 0.16, 0.0],
-                [sx * 0.14, sy * 0.05, sz * 0.14], _shade(color, 0.90))
-            for side in (-1.0, 1.0):
-                box([side * sx * 0.36, torso_y - sy * 0.02, 0.0],
-                    [sx * 0.14, sy * 0.24, sz * 0.24], _shade(color, 0.86))
-            sphere([0.0, torso_y + sy * 0.23, 0.0], sy * 0.075, 5, 10,
-                   _shade(color, 1.06))
-            box([0.0, torso_y + sy * 0.24, sy * 0.075],
-                [sx * 0.18, sy * 0.045, sy * 0.055],
-                np.array([0.98, 0.94, 0.54], dtype=np.float32))
-        else:
-            leg_height = sy * 0.44
-            for side in (-1.0, 1.0):
-                box([side * sx * 0.16, leg_height * 0.5, 0.0],
-                    [sx * 0.20, leg_height, sz * 0.30], dark)
-            box([0.0, sy * 0.63, 0.0], [sx * 0.52, sy * 0.34, sz * 0.50])
-            box([0.0, sy * 0.83, 0.0], [sx * 0.14, sy * 0.06, sz * 0.14],
-                _shade(color, 0.90))
-            for side in (-1.0, 1.0):
-                box([side * sx * 0.36, sy * 0.60, 0.0],
-                    [sx * 0.14, sy * 0.32, sz * 0.24], _shade(color, 0.86))
-            # A head at a realistic ~.15 of body height, with a visor on its +Z
-            # face so a turn reads in previz.
-            sphere([0.0, sy * 0.925, 0.0], sy * 0.075, 5, 10,
-                   _shade(color, 1.06))
-            box([0.0, sy * 0.935, sy * 0.075],
-                [sx * 0.18, sy * 0.045, sy * 0.055],
-                np.array([0.98, 0.94, 0.54], dtype=np.float32))
-    elif kind == "quadruped":
-        leg_height = sy * 0.40
-        for dx in (-0.32, 0.32):
-            for dz in (-0.30, 0.30):
-                box([dx * sx, leg_height * 0.5, dz * sz],
-                    [sx * 0.16, leg_height, sz * 0.12], dark)
-        box([0.0, sy * 0.62, 0.0], [sx, sy * 0.42, sz * 0.70])
-        box([0.0, sy * 0.79, sz * 0.34], [sx * 0.34, sy * 0.34, sz * 0.18], light)
-        box([0.0, sy * 0.88, sz * 0.44], [sx * 0.40, sy * 0.24, sz * 0.20])
-        box([0.0, sy * 0.70, -sz * 0.40], [sx * 0.10, sy * 0.10, sz * 0.16], dark)
-    elif kind == "tree":
+    if kind == "tree":
         # A tree keeps bark and leaf colours whatever colour the scene gave
         # its object row: a grey or neon stand-in would draw grey poles and a
         # yellow canopy instead of a tree in the Blocking and depth guides.
@@ -7092,15 +7757,22 @@ def _build_scene_triangles(scene, norm_t, pose_translation_scale=1.0,
         sx, sy, sz = obj.get("scale", [1.0, 1.0, 1.0])
         color = _hex_to_rgb01(obj.get("color", "#4ea8de"))
         label = obj.get("label") or re.sub(r"_\d+$", "", str(obj.get("name") or ""))
-        pose = _pose_at(
-            obj.get("path") if isinstance(obj.get("path"), list) else [],
-            norm_t, obj.get("pose") or "stand",
-        )
-        local = _object_triangles(
-            obj.get("kind", "box"), label,
-            float(sx), float(sy), float(sz), color, seg_id, pose,
-            mesh=obj.get("mesh") or "",
-        )
+        kind = str(obj.get("kind") or "box").lower()
+        if kind in ("character", "quadruped"):
+            state = _object_rig_state(obj, norm_t, index)
+            local = _rig_object_tris(
+                kind, float(sx), float(sy), float(sz), color, seg_id, state,
+            )
+        else:
+            pose = _pose_at(
+                obj.get("path") if isinstance(obj.get("path"), list) else [],
+                norm_t, obj.get("pose") or "stand",
+            )
+            local = _object_triangles(
+                obj.get("kind", "box"), label,
+                float(sx), float(sy), float(sz), color, seg_id, pose,
+                mesh=obj.get("mesh") or "",
+            )
         tris += _transform_local_tris(local, pos, yaw, pitch, seg_id=seg_id)
     return tris
 

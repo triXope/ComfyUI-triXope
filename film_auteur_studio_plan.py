@@ -219,7 +219,10 @@ def _clause_heads_camera(clause):
 # not forget which shots are already rendered, how they are graded, or the text
 # the user rewrote for them.
 _KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "latent_file", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "blocking", "opacity", "color_fx", "effects",
-                    "volume", "preview_prompt", "scene_prompt", "scene_beats")
+                    "volume", "preview_prompt", "scene_prompt", "scene_beats",
+                    "audio_unlinked", "audio_start", "audio_end", "audio_duration",
+                    "audio_trim_in", "audio_trim_out", "audio_extend_head", "audio_extend_tail",
+                    "video_deleted", "audio_deleted")
 
 #: Fields that describe media, not the plan. One row per shot and one row per
 #: scene render different things, so switching the plan's shape drops the old
@@ -1782,6 +1785,36 @@ def merge_project(state, shots, fps, name=""):
         entry["start"] = round(
             max(0.0, _timeline_number(entry.get("start"), 0.0)), 3,
         )
+        # An unlinked audio clip keeps its own start and length so moving or
+        # stretching the video never drags its sound along. Linked clips have
+        # no audio timing fields and follow the video as before.
+        if entry.get("audio_unlinked"):
+            audio_start = max(0.0, _timeline_number(entry.get("audio_start"), entry["start"]))
+            audio_duration = _timeline_number(entry.get("audio_duration"), 0.0)
+            audio_end = _timeline_number(entry.get("audio_end"), 0.0)
+            if audio_duration <= 0 and audio_end > audio_start:
+                audio_duration = audio_end - audio_start
+            if audio_duration <= 0:
+                audio_duration = entry["duration"]
+            audio_duration = max(0.01, audio_duration)
+            entry["audio_unlinked"] = True
+            entry["audio_start"] = round(audio_start, 3)
+            entry["audio_duration"] = round(audio_duration, 3)
+            entry["audio_end"] = round(audio_start + audio_duration, 3)
+            for field in ("trim_in", "trim_out", "extend_head", "extend_tail"):
+                key = "audio_" + field
+                if key in entry and entry.get(key) is not None:
+                    entry[key] = round(max(0.0, _timeline_number(entry[key], 0.0)), 3)
+        else:
+            entry.pop("audio_unlinked", None)
+            for key in ("audio_start", "audio_end", "audio_duration", "audio_trim_in",
+                        "audio_trim_out", "audio_extend_head", "audio_extend_tail"):
+                entry.pop(key, None)
+        for key in ("video_deleted", "audio_deleted"):
+            if entry.get(key):
+                entry[key] = True
+            else:
+                entry.pop(key, None)
         # A trimmed clip keeps the full-source latent it was saved with:
         # the Timeline's Upscale slices it to the clip's trim window, so a
         # merged project does not lose the latent the clip still uses.
@@ -1792,6 +1825,9 @@ def merge_project(state, shots, fps, name=""):
     # track a clip keeps its place and touching clips never overlap.
     by_track = {}
     for entry in merged:
+        if entry.get("video_deleted"):
+            entry["end"] = round(entry["start"] + entry["duration"], 3)
+            continue
         by_track.setdefault(entry["video_track"], []).append(entry)
     total = 0.0
     for track in by_track.values():
@@ -1803,6 +1839,15 @@ def merge_project(state, shots, fps, name=""):
             cursor = start + entry["duration"]
             entry["end"] = round(cursor, 3)
             total = max(total, cursor)
+    for entry in merged:
+        if entry.get("audio_deleted"):
+            if entry.get("video_deleted"):
+                continue
+            total = max(total, entry["end"])
+        elif entry.get("audio_unlinked"):
+            total = max(total, entry["audio_end"])
+        elif entry.get("video_deleted"):
+            total = max(total, entry["end"])
     total = round(total, 3)
     playhead = state.get("playhead")
     try:
@@ -1866,6 +1911,25 @@ def merge_project(state, shots, fps, name=""):
     }
     if deleted:
         project["deleted_shots"] = sorted(deleted)
+    # Lane eye and speaker switches are editor state, like transitions: keep
+    # the sparse indices that fall inside the current track count.
+    for key, limit in (("hidden_video_tracks", video_tracks),
+                       ("muted_audio_tracks", audio_tracks)):
+        raw = state.get(key)
+        if not isinstance(raw, (list, tuple)):
+            continue
+        kept = set()
+        for value in raw:
+            if isinstance(value, bool):
+                continue
+            try:
+                index = int(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if 0 <= index < limit:
+                kept.add(index)
+        if kept:
+            project[key] = sorted(kept)
     # A writer record is project state, not a plan input: a merge from the
     # editor must not drop the shot list whose scope decides the next plan.
     if isinstance(state.get("write"), dict):

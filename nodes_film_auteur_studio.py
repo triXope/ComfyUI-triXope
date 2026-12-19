@@ -1541,11 +1541,13 @@ class FilmAuteurStudio(io.ComfyNode):
                 raise
             if label and not _interrupted():
                 project = _job_alert_project(node_id, project_json)
-                if (action in ("inspect", "render", "export", "join", "shot",
+                if (action in ("inspect", "render", "shots", "render_shots",
+                               "export", "join", "shot",
                                "render_shot", "regenerate", "upscale", "dlss", "face")
                         and not (project.get("shots") or [])):
                     return result
-                if action in ("inspect", "render") and not _ACTIVE_RENDERS.get(node_id):
+                if (action in ("inspect", "render", "shots", "render_shots")
+                        and not _ACTIVE_RENDERS.get(node_id)):
                     # No model was connected, so the branch skipped the pass.
                     return result
                 failure = (
@@ -1628,7 +1630,7 @@ class FilmAuteurStudio(io.ComfyNode):
         stored_lists = stored_write.get("lists") if isinstance(stored_write.get("lists"), dict) else {}
         needs_media = action not in (
             "export", "join", "write", "write_script", "reset", "preview",
-            "split", "find_cuts",
+            "split", "find_cuts", "blocking", "blocking_build",
             # A revert only changes saved asset fields; it samples nothing.
             "asset_revert", "revert_asset",
         )
@@ -1677,7 +1679,8 @@ class FilmAuteurStudio(io.ComfyNode):
         # script yet (a newly created project) unless the Script tab already has
         # a prompt to plan from.
         wants_write = action in ("write", "write_script") or (
-            action in ("inspect", "render", "shot", "regenerate", "references", "storyboards")
+            action in ("inspect", "render", "shots", "render_shots", "shot",
+                      "regenerate", "references", "storyboards")
             and not state.get("shots")
             and not str(state.get("prompt") or "").strip()
             and not prompt_text.strip()
@@ -1984,8 +1987,8 @@ class FilmAuteurStudio(io.ComfyNode):
         # Nothing to render yet. Asset actions still run below, so a new project
         # can generate references and storyboards before its first plan.
         if fresh and action in (
-            "inspect", "render", "export", "shot", "render_shot", "regenerate",
-            "upscale", "dlss", "face",
+            "inspect", "render", "shots", "render_shots", "export", "shot",
+            "render_shot", "regenerate", "upscale", "dlss", "face",
         ):
             print("[FilmAuteurStudio] %s has no shots yet; press Re-plan (or write "
                   "the film's prompt) to plan it" % (project.get("name") or "this project"))
@@ -2088,6 +2091,44 @@ class FilmAuteurStudio(io.ComfyNode):
                 print("[FilmAuteurStudio] %s generation cancelled; finished assets kept" % action)
                 return io.NodeOutput(json.dumps([]), None)
             print("[FilmAuteurStudio] %s generation finished; shot render skipped" % action)
+            return io.NodeOutput(json.dumps([]), None)
+        if node_id and action in ("blocking", "blocking_build"):
+            # Queue all stages its missing camera setups before the shots.
+            # This action builds only the setups that are missing or outdated
+            # and returns; it does not render.
+            blocking_targets = _queue_blocking_targets(
+                action, kwargs, project.get("shots") or [], stored_labels,
+                assets=assets,
+            )
+            if blocking_targets:
+                values["prop_stand_ins"] = (
+                    dict(project.get("prop_stand_ins"))
+                    if isinstance(project.get("prop_stand_ins"), dict) else {}
+                )
+                def queue_blocking_shot(shot, blocking, position=0, total=0):
+                    _publish_blocking_shot(
+                        node_id, shot, blocking, position, total,
+                    )
+
+                _ensure_shot_blocking(
+                    blocking_targets, values, stored_labels,
+                    _blocking_llm_settings(kwargs),
+                    story_beats=values.get("story_beats"),
+                    cancelled=_interrupted,
+                    on_shot=queue_blocking_shot if node_id else None,
+                )
+            project["assets"] = assets
+            _publish_project(node_id, project)
+            _publish_references(
+                node_id, values, assets=assets,
+                keyframes=assets.get("storyboards") or [],
+                project_root=project.get("project_path") or "",
+                prompt_links=True,
+            )
+            print(
+                "[FilmAuteurStudio] blocking build finished: %d shot(s) staged"
+                % len(blocking_targets)
+            )
             return io.NodeOutput(json.dumps([]), None)
         if node_id and action == "reset":
             # The editor's Reset button: wipe one asset set and every file
@@ -2265,6 +2306,11 @@ class FilmAuteurStudio(io.ComfyNode):
                            ", ".join("%.2f s" % value for value in cuts) or "none")
                     )
             finally:
+                assets = project.get("assets")
+                if isinstance(assets, dict):
+                    _refresh_audio_waveform(
+                        assets, project.get("shots") or [], fps=fps, project=project,
+                    )
                 _publish_project(node_id, project)
             return io.NodeOutput(json.dumps([]), None)
         if node_id and action in ("upscale", "dlss", "face"):
@@ -2289,7 +2335,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 )
             print("[FilmAuteurStudio] %s finished: %s" % (action, shot_target))
             return io.NodeOutput(
-                json.dumps([]), _project_audio(project.get("shots") or [], fps),
+                json.dumps([]), _project_audio(project.get("shots") or [], fps, project),
             )
         if node_id and action in ("shot", "render_shot", "regenerate"):
             render_settings = dict(kwargs)
@@ -2316,7 +2362,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 )
             print("[FilmAuteurStudio] single-shot render finished: %s" % shot_target)
             return io.NodeOutput(
-                json.dumps([]), _project_audio(project.get("shots") or [], fps),
+                json.dumps([]), _project_audio(project.get("shots") or [], fps, project),
             )
         if node_id and action in ("export", "join"):
             export_settings = dict(kwargs)
@@ -2338,23 +2384,23 @@ class FilmAuteurStudio(io.ComfyNode):
             _publish_export(node_id, export_asset)
             print("[FilmAuteurStudio] export finished: %s" % export_asset["file"])
             return io.NodeOutput(
-                json.dumps([]), _project_audio(project.get("shots") or [], fps),
+                json.dumps([]), _project_audio(project.get("shots") or [], fps, project),
             )
-        if action not in ("inspect", "render"):
+        if action not in ("inspect", "render", "shots", "render_shots"):
             # Everything else this node can do has its own branch above.
             # Falling through here would spend a whole-film render on a command
             # this version does not know, so name the action that arrived.
             raise ValueError(
                 "[FilmAuteurStudio] unknown action: %r" % raw_action
             )
-        # Queue all is the only render run that stages a shot. With Enable
-        # ControlNet on it fills the shots that have no setup yet, so every
-        # shot has a scene for its ControlNet pass; a shot that already has a
-        # setup keeps it. A write never plans blocking: the Blocking tab and
-        # this queue build it.
-        blocking_targets = _queue_blocking_targets(
-            action, kwargs, project.get("shots") or [], stored_labels,
-            assets=assets,
+        # The shots stage renders only what is already prepared; Queue all
+        # queues missing assets, storyboards and blocking as their own items
+        # before this one. A plain inspect/render still fills those in first.
+        blocking_targets = [] if action in ("shots", "render_shots") else (
+            _queue_blocking_targets(
+                action, kwargs, project.get("shots") or [], stored_labels,
+                assets=assets,
+            )
         )
         if blocking_targets:
             # The props the writer kept carry their picked stand-in into the
@@ -2394,7 +2440,7 @@ class FilmAuteurStudio(io.ComfyNode):
         else:
             print("[FilmAuteurStudio] shot render skipped: connect model, clip, video_vae and audio_vae")
         return io.NodeOutput(
-            segments, _project_audio(project.get("shots") or [], fps),
+            segments, _project_audio(project.get("shots") or [], fps, project),
         )
 
 
@@ -2495,6 +2541,9 @@ _JOB_ALERT_LABELS = {
     "write": "Screenplay",
     "write_script": "Screenplay",
     "blocking": "Blocking",
+    "blocking_build": "Blocking",
+    "shots": "Render",
+    "render_shots": "Render",
 }
 
 
@@ -2615,7 +2664,7 @@ def _queue_ntfy_alert(project, settings, shot_id="", error="", action="render"):
             message = _job_failure_message(project, label, error, shot_id)
     else:
         title = "%s finished" % label
-        if action in ("inspect", "render"):
+        if action in ("inspect", "render", "shots", "render_shots"):
             message = _render_alert_message(project, shot_id)
         else:
             message = _job_success_message(project, label, shot_id)
@@ -5142,6 +5191,95 @@ def _fade_hard_join(output, chunk, sample_rate):
     return output, chunk
 
 
+def _track_index_set(project, key, count):
+    """Sparse lane indices saved by the editor's eye and speaker switches."""
+    raw = (project or {}).get(key)
+    if not isinstance(raw, (list, tuple)):
+        return set()
+    result = set()
+    for value in raw:
+        if isinstance(value, bool):
+            continue
+        try:
+            index = int(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if 0 <= index < count:
+            result.add(index)
+    return result
+
+
+def _plain_number(value, default=0.0):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if number == number else default
+
+
+def _audio_timing_shot(shot):
+    """A view of a shot that places and trims its audio independently.
+
+    A linked shot keeps the original fields. An unlinked shot uses its saved
+    audio_* timing, so moving or stretching audio never moves the video, and a
+    deleted audio side returns None so the mixer skips it.
+    """
+    if not isinstance(shot, dict):
+        return None
+    if shot.get("audio_deleted"):
+        return None
+    if not shot.get("audio_unlinked"):
+        return shot
+    entry = dict(shot)
+    start = max(0.0, _plain_number(shot.get("audio_start"), _plain_number(shot.get("start"), 0.0)))
+    end = _plain_number(shot.get("audio_end"), 0.0)
+    duration = _plain_number(shot.get("audio_duration"), 0.0)
+    if duration <= 0.0 and end > start:
+        duration = end - start
+    if duration <= 0.0:
+        duration = _plain_number(shot.get("duration"), 0.0)
+    entry["start"] = max(0.0, start)
+    entry["duration"] = max(0.0, duration)
+    for field in ("trim_in", "trim_out", "extend_head", "extend_tail"):
+        # Unlinked audio owns its trims: a missing audio trim is zero, never
+        # the video side's trim copied onto the sound.
+        entry[field] = _edge_seconds(shot, "audio_" + field)
+    return entry
+
+
+def _audio_timeline_end(shot):
+    """Seconds where a shot's audio finishes on the timeline."""
+    if not isinstance(shot, dict) or shot.get("audio_deleted"):
+        return 0.0
+    timing = _audio_timing_shot(shot)
+    if timing is None:
+        return 0.0
+    if shot.get("audio_unlinked"):
+        return max(0.0, _plain_number(timing.get("start"), 0.0)
+                   + _plain_number(timing.get("duration"), 0.0))
+    try:
+        return max(0.0, float(shot.get("end") or 0.0))
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _project_has_timeline_edits(project):
+    """True when lane switches, unlinked audio or deleted sides need the mix path."""
+    if not isinstance(project, dict):
+        return False
+    video_tracks, audio_tracks = _project_track_counts(project)
+    if _track_index_set(project, "hidden_video_tracks", video_tracks):
+        return True
+    if _track_index_set(project, "muted_audio_tracks", audio_tracks):
+        return True
+    for shot in project.get("shots") or []:
+        if not isinstance(shot, dict):
+            continue
+        if shot.get("audio_unlinked") or shot.get("audio_deleted") or shot.get("video_deleted"):
+            return True
+    return False
+
+
 def _shot_audio_arrays(shots):
     """Load the saved audio of rendered shots in timeline order.
 
@@ -5154,6 +5292,10 @@ def _shot_audio_arrays(shots):
     sample_rate = 0
     for shot in shots:
         if not isinstance(shot, dict):
+            chunks.append(None)
+            continue
+        shot = _audio_timing_shot(shot)
+        if shot is None:
             chunks.append(None)
             continue
         path = _asset_path({"file": shot.get("audio_file")})
@@ -5321,7 +5463,28 @@ def _concat_shot_audio(shots, overlap_frames=0, fps=24, overlaps=None):
     return output, sample_rate
 
 
-def _project_audio(shots, fps=24):
+def _project_audio_mix(project, shots, fps=24, overlap_frames=0, overlaps=None):
+    """The project-aware timeline audio mix, including muted and unlinked lanes.
+
+    A project with track edits is mixed on its actual audio tracks so muted
+    tracks drop out and unlinked audio keeps its own timing. A plain project
+    keeps the original single-track join, including any transition overlaps.
+    """
+    shots = list(shots or [])
+    if isinstance(project, dict) and _project_has_timeline_edits(project):
+        _video_tracks, audio_tracks = _project_track_counts(project)
+        total_seconds = max(
+            [_plain_number(shot.get("end"), 0.0) for shot in shots if isinstance(shot, dict)]
+            + [_audio_timeline_end(shot) for shot in shots if isinstance(shot, dict)]
+            + [0.0]
+        )
+        return _mixed_track_audio(project, shots, audio_tracks, total_seconds)
+    return _concat_shot_audio(
+        shots, overlap_frames=overlap_frames, fps=fps, overlaps=overlaps,
+    )
+
+
+def _project_audio(shots, fps=24, project=None):
     """The film's timeline audio as a ComfyUI AUDIO value, or None when it has none.
 
     The node's ``audio`` output carries the mix the export muxes: every
@@ -5329,7 +5492,7 @@ def _project_audio(shots, fps=24):
     as the export reads it. The socket used to be handed None on every run, so
     the film had no audio outside the browser.
     """
-    waveform, sample_rate = _concat_shot_audio(shots, fps=fps)
+    waveform, sample_rate = _project_audio_mix(project, shots, fps=fps)
     if waveform is None or not sample_rate:
         return None
     import numpy as np
@@ -5344,17 +5507,19 @@ def _project_audio(shots, fps=24):
 
 
 def _refresh_audio_waveform(assets, shots, buckets=480, overlap_frames=0, fps=24,
-                            prepared=None):
+                            prepared=None, project=None):
     """Store a compact waveform for the timeline's audio lane.
 
-    ``prepared`` lets a caller that already joined the audio hand its
+    Every refresh goes through ``_project_audio_mix`` so the lane shows the
+    same muted tracks and unlinked audio timing as the export. ``prepared``
+    lets a caller that already mixed the project hand its
     ``(waveform, sample_rate)`` over instead of decoding the shots twice.
     """
     import numpy as np
 
     if prepared is None:
-        waveform, sample_rate = _concat_shot_audio(
-            shots, overlap_frames=overlap_frames, fps=fps,
+        waveform, sample_rate = _project_audio_mix(
+            project, shots, fps=fps, overlap_frames=overlap_frames,
         )
     else:
         waveform, sample_rate = prepared
@@ -13183,6 +13348,70 @@ def _shot_index(shot):
     return int(number)
 
 
+def _split_unlinked_audio(shot, left, right, cut_time):
+    """Split one unlinked shot's audio timing and trims at the video cut.
+
+    The video cut happens at an absolute timeline time. An unlinked audio span
+    is cut at that same time: the left half keeps the sound before the cut and
+    the right half keeps the sound after it. If the audio sits wholly on one
+    side of the cut, the other half gets no audio instead of a duplicate copy.
+    """
+    if not isinstance(shot, dict) or not shot.get("audio_unlinked"):
+        return
+    if shot.get("audio_deleted"):
+        return
+    timing = _audio_timing_shot(shot)
+    if timing is None:
+        return
+    audio_start = max(0.0, _plain_number(timing.get("start"), 0.0))
+    audio_duration = max(0.0, _plain_number(timing.get("duration"), 0.0))
+    if audio_duration <= 0.0:
+        left["audio_deleted"] = True
+        right["audio_deleted"] = True
+        return
+    audio_end = round(audio_start + audio_duration, 3)
+    cut = round(float(cut_time or 0.0), 3)
+    if cut <= audio_start + 0.0005:
+        left["audio_deleted"] = True
+        right["audio_start"] = round(audio_start, 3)
+        right["audio_duration"] = round(audio_duration, 3)
+        right["audio_end"] = audio_end
+        return
+    if cut >= audio_end - 0.0005:
+        right["audio_deleted"] = True
+        left["audio_start"] = round(audio_start, 3)
+        left["audio_duration"] = round(audio_duration, 3)
+        left["audio_end"] = audio_end
+        return
+    left_duration = round(cut - audio_start, 3)
+    right_duration = round(audio_end - cut, 3)
+    left["audio_start"] = round(audio_start, 3)
+    left["audio_duration"] = left_duration
+    left["audio_end"] = cut
+    right["audio_start"] = cut
+    right["audio_duration"] = right_duration
+    right["audio_end"] = audio_end
+    left.pop("audio_deleted", None)
+    right.pop("audio_deleted", None)
+    plan = _shot_edge_plan(timing)
+    media = plan["media"]
+    if media > 0:
+        trim_in = plan["trim_in"]
+        trim_out = plan["trim_out"]
+        visible = max(0.0, media - trim_in - trim_out)
+        fraction = (cut - audio_start) / max(audio_duration, 1e-9)
+        source_at = min(visible, max(0.0, fraction * visible))
+        cut_source = round(trim_in + source_at, 3)
+        left["audio_trim_in"] = round(trim_in, 3)
+        left["audio_trim_out"] = round(max(0.0, media - cut_source), 3)
+        right["audio_trim_in"] = cut_source
+        right["audio_trim_out"] = round(trim_out, 3)
+    # A generated head stays with the left half and a generated tail with the
+    # right half, the same rule the video's split uses.
+    left.pop("audio_extend_tail", None)
+    right.pop("audio_extend_head", None)
+
+
 def _split_shot_in_project(project, shot_id, at_seconds):
     """Cut one clip in two at a point on its timeline slot.
 
@@ -13260,6 +13489,9 @@ def _split_shot_in_project(project, shot_id, at_seconds):
     # right one: neither half may claim material beyond the cut.
     left.pop("extend_tail", None)
     right.pop("extend_head", None)
+    # Unlinked audio is not trimmed by the video's source cut, so split its
+    # own timing and trims at the same timeline point.
+    _split_unlinked_audio(shot, left, right, start + at)
     # Both halves keep the same whole-source base latent: each one shows a
     # window of that source, and the finishing pass slices the latent to
     # that window before it upscales the frames.
@@ -14939,7 +15171,7 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
         assets = project.get("assets")
         if isinstance(assets, dict):
             _refresh_audio_waveform(
-                assets, project.get("shots") or [], fps=fps,
+                assets, project.get("shots") or [], fps=fps, project=project,
             )
     assets = project.get("assets")
     if isinstance(assets, dict):
@@ -14964,8 +15196,8 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
 #: ``_render_shots`` or a finishing pass over an existing clip. The shared
 #: planned-prompt pass must not run for them as well.
 _SHOT_RENDER_ACTIONS = (
-    "inspect", "render", "shot", "render_shot", "regenerate", "upscale",
-    "dlss", "face",
+    "inspect", "render", "shots", "render_shots", "shot", "render_shot",
+    "regenerate", "upscale", "dlss", "face",
 )
 
 #: The UI actions that edit the timeline itself. They publish the edited
@@ -14978,7 +15210,7 @@ _TIMELINE_EDIT_ACTIONS = ("split", "find_cuts")
 #: the shared pass must not build the same text before it starts.
 _ASSET_GENERATION_ACTIONS = (
     "references", "generate_references", "storyboards", "generate_storyboards",
-    "asset_edit", "asset_revert",
+    "blocking", "blocking_build", "asset_edit", "asset_revert",
 )
 
 
@@ -15867,7 +16099,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # clip keeps the material it has and records the exact text it
             # would be fed, so More has the real prompt without a re-render.
             shot["conditioning_prompt"] = digest_prompt
-            _refresh_audio_waveform(assets, shots)
+            _refresh_audio_waveform(assets, shots, project=project)
             segments.append({
                 "shot_id": shot.get("id"), "file": shot.get("segment"),
                 "url": shot.get("segment_url") or shot.get("thumb"),
@@ -16035,7 +16267,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 )
             else:
                 segments.append(entry)
-                _refresh_audio_waveform(assets, shots)
+                _refresh_audio_waveform(assets, shots, project=project)
             finally:
                 refs = ref_videos = ref_audios = None
                 _release_generation_memory()
@@ -16215,7 +16447,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 # This clip has now had its one attempt: remember the hash it was
                 # tried on so the next run does not spend another full pass.
                 shot["audio_attempt"] = _shot_audio_attempt_key(full_digest)
-            _refresh_audio_waveform(assets, shots)
+            _refresh_audio_waveform(assets, shots, project=project)
             segments.append({
                 "shot_id": shot.get("id"), "file": asset["file"],
                 "url": asset["video_url"], "duration": shot_seconds,
@@ -16252,7 +16484,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         assets, shots, project_path=project_path, node_id=node_id,
         project=project,
     )
-    _refresh_audio_waveform(assets, shots)
+    _refresh_audio_waveform(assets, shots, project=project)
     assets["segments"] = segments
     project["assets"] = assets
     _publish_project(node_id, project)
@@ -17635,7 +17867,8 @@ def _track_picture_stream(track_shots, total_frames, fps, width, height):
 
     rendered = [
         shot for shot in sorted(track_shots, key=lambda item: float(item.get("start") or 0.0))
-        if shot.get("status") == "rendered" and _asset_exists({"file": shot.get("segment")})
+        if not shot.get("video_deleted")
+        and shot.get("status") == "rendered" and _asset_exists({"file": shot.get("segment")})
     ]
     blank = np.zeros((height, width, 3), dtype=np.uint8)
 
@@ -17680,10 +17913,16 @@ def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
 
     per_track = []
     rate = 0
+    muted_tracks = _track_index_set(project, "muted_audio_tracks", audio_tracks)
     for track_index in range(audio_tracks):
+        if track_index in muted_tracks:
+            per_track.append(([], [], 0))
+            continue
         track_shots = [
             shot for shot in shots
-            if _shot_track(shot, "audio_track", audio_tracks) == track_index
+            if isinstance(shot, dict)
+            and _shot_track(shot, "audio_track", audio_tracks) == track_index
+            and _audio_timing_shot(shot) is not None
         ]
         chunks, sample_rate = _shot_audio_arrays(track_shots)
         if sample_rate:
@@ -17704,6 +17943,9 @@ def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
         for shot, chunk in zip(track_shots, chunks):
             if chunk is None or chunk.shape[1] < 1:
                 continue
+            timing = _audio_timing_shot(shot)
+            if timing is None:
+                continue
             if sample_rate != rate:
                 length = max(1, int(round(chunk.shape[1] * rate / sample_rate)))
                 positions = np.linspace(0, chunk.shape[1] - 1, length)
@@ -17715,7 +17957,7 @@ def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
                 chunk = np.concatenate(
                     (chunk, np.repeat(chunk[-1:], channels - chunk.shape[0], axis=0)), axis=0,
                 )
-            start = max(0, int(round(float(shot.get("start") or 0.0) * rate)))
+            start = max(0, int(round(float(timing.get("start") or 0.0) * rate)))
             end = min(total_samples, start + chunk.shape[1])
             if end > start:
                 master[:, start:end] += chunk[:channels, :end - start]
@@ -17742,7 +17984,9 @@ def _export_multitrack(node_id, project, assets, settings, shots):
     width, height = width + (width % 2), height + (height % 2)
     fps = int(settings.get("fps") or project.get("fps") or 24)
     total_seconds = max(
-        [float(shot.get("end") or 0.0) for shot in shots] or [0.0]
+        [float(shot.get("end") or 0.0) for shot in shots]
+        + [_audio_timeline_end(shot) for shot in shots]
+        + [0.0]
     )
     total_frames = max(1, int(round(total_seconds * fps)))
     directory, subfolder = _output_paths(node_id, "exports", project.get("project_path") or "")
@@ -17751,7 +17995,9 @@ def _export_multitrack(node_id, project, assets, settings, shots):
     audio_waveform, audio_rate = _mixed_track_audio(
         project, shots, audio_tracks, total_seconds,
     )
-    _refresh_audio_waveform(assets, shots, prepared=(audio_waveform, audio_rate))
+    _refresh_audio_waveform(
+        assets, shots, prepared=(audio_waveform, audio_rate), project=project,
+    )
     container = av.open(output_path, mode="w")
     frame_count = 0
     audio_stream = None
@@ -17774,11 +18020,15 @@ def _export_multitrack(node_id, project, assets, settings, shots):
             for packet in video_stream.encode(frame):
                 container.mux(packet)
 
+        hidden_video = _track_index_set(project, "hidden_video_tracks", video_tracks)
         streams = []
         for track_index in range(video_tracks):
+            if track_index in hidden_video:
+                continue
             track_shots = [
                 shot for shot in shots
-                if _shot_track(shot, "video_track", video_tracks) == track_index
+                if isinstance(shot, dict) and not shot.get("video_deleted")
+                and _shot_track(shot, "video_track", video_tracks) == track_index
             ]
             streams.append(_track_picture_stream(track_shots, total_frames, fps, width, height))
         blank = np.zeros((height, width, 3), dtype=np.uint8)
@@ -17874,7 +18124,8 @@ def _export_project(node_id, project, assets, settings):
     ]
     if not shots:
         raise RuntimeError("render at least one shot before exporting")
-    if _multitrack_export(project) and _used_multitrack_export(project):
+    if (_multitrack_export(project) and _used_multitrack_export(project)) \
+            or _project_has_timeline_edits(project):
         return _export_multitrack(node_id, project, assets, settings, shots)
     first_path = _asset_path({"file": shots[0].get("segment")})
     with av.open(first_path) as probe:
@@ -17909,8 +18160,8 @@ def _export_project(node_id, project, assets, settings):
     )
     # The lane follows the timeline, so its waveform keeps the empty space and
     # leaves out the export's dissolves; only the muxed audio is crossfaded.
-    lane_audio = _concat_shot_audio(shots, fps=fps)
-    _refresh_audio_waveform(assets, shots, prepared=lane_audio)
+    lane_audio = _project_audio_mix(project, shots, fps=fps)
+    _refresh_audio_waveform(assets, shots, prepared=lane_audio, project=project)
     audio_stream = None
     try:
         video_stream = container.add_stream("libx264", rate=Fraction(fps, 1))
@@ -24131,8 +24382,8 @@ def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.
         _apply_beat_timing, _apply_end_state_continuity,
         _apply_screen_continuity, _hide_unmentioned_blockers,
         _same_location, _separate_marks,
-        blocking_llm_prompt, enforce_shot_framing, environment_from_prompt,
-        repair_generated_scene, scene_from_llm,
+        blocking_llm_prompt, environment_from_prompt,
+        rebuild_blocking_camera, repair_generated_scene, scene_from_llm,
     )
 
     writer = ScreenplayFormatterNode()
@@ -24188,12 +24439,11 @@ def _blocking_scene_from_text_model(text, cast, settings, camera="", duration=6.
         scene, text, cast=cast, previous=previous,
         heading=heading, previous_heading=previous_heading,
     )
-    # A text model picks its own lens: an "extreme wide" came back at 40
-    # degrees on a 20 metre mark while the shot list asked for 55 at 14. The
-    # named size is the shot list's framing, so it is written over the reply's
-    # camera while the reply's staging and move stay as staged.
-    scene = enforce_shot_framing(
-        scene, camera, beats=beats, duration=duration,
+    # A text model never chooses the lens or the move. Once staging is final,
+    # rebuild the camera keys from the shot's camera field alone, so words in
+    # the description or action cannot change the framing.
+    scene = rebuild_blocking_camera(
+        scene, camera, text=text, beats=beats, duration=duration,
     )
     _hide_unmentioned_blockers(scene, text)
     return scene
@@ -24642,7 +24892,7 @@ def _merge_action_paths(scene, generated):
 #: characterless set at a human eye-line aim, uses natural tree colors, and
 #: gives every location pack backdrop a fresh attach. Version 10 repairs
 #: saved camera moves and turns each same-place cut to a new camera side.
-BLOCKING_SCENE_VERSION = 11
+BLOCKING_SCENE_VERSION = 12
 
 
 def _blocking_scene_edits(scene, fingerprints=None):
@@ -25388,7 +25638,9 @@ def _queue_blocking_targets(action, settings, shots, stored=None, assets=None):
     saved setup, generated or edited, is never restaged. Write, Re-plan and
     every other action return no shots.
     """
-    if str(action or "").strip().lower() not in ("inspect", "render"):
+    if str(action or "").strip().lower() not in (
+        "inspect", "render", "blocking", "blocking_build",
+    ):
         return []
     if not _controlnet_settings(settings).get("enable_controlnet"):
         return []
