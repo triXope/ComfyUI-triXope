@@ -3267,6 +3267,65 @@ const MERGED_ASSET_LISTS = [
   ["latents", (asset) => asset?.shot_id || asset?.name],
 ];
 
+// The character voice fields the editor owns: only its voice selector changes
+// audio_ref, so a published copy that still carries the old choice is stale.
+const CHARACTER_VOICE_FIELDS = [
+  "audio_ref", "voice_file", "voice_url", "voice_hash", "voice_asset",
+  "voice_attempt", "voice_error",
+];
+
+function characterVoiceSelection(asset) {
+  if (!asset || typeof asset !== "object" || !("audio_ref" in asset)) return null;
+  const choice = asset.audio_ref;
+  if (choice === undefined || choice === null) return null;
+  return String(choice || "none");
+}
+
+function mergeCharacterVoice(freshAsset, editorAsset) {
+  const editorChoice = characterVoiceSelection(editorAsset);
+  if (editorChoice === null) return freshAsset;
+  const freshChoice = String(freshAsset?.audio_ref || "none");
+  // The same choice takes the publish's copy, whose voice fields come from the
+  // run that just generated them. A newer editor choice keeps its voice fields.
+  if (editorChoice === freshChoice) return freshAsset;
+  const merged = { ...freshAsset };
+  for (const field of CHARACTER_VOICE_FIELDS) {
+    if (field in editorAsset) merged[field] = editorAsset[field];
+    else delete merged[field];
+  }
+  return merged;
+}
+
+function mergePublishedCharacterAssets(kept, listed, identity) {
+  const known = new Set(listed.map(identity).filter(Boolean));
+  const matched = new Set();
+  const merged = listed.map((asset) => {
+    const id = identity(asset);
+    let editorAsset = id
+      ? kept.find((entry) => identity(entry) === id)
+      : null;
+    if (!editorAsset) {
+      // A publish that renamed an asset to its entry name is the same file:
+      // pairing it by file keeps the editor's voice choice and one card.
+      const file = String(asset?.file || "");
+      const url = String(asset?.url || "");
+      editorAsset = kept.find((entry) => entry && (
+        (file && entry.file === file) || (url && entry.url === url)
+      )) || null;
+    }
+    if (editorAsset) matched.add(editorAsset);
+    return mergeCharacterVoice(asset, editorAsset);
+  });
+  return [
+    ...merged,
+    ...kept.filter((asset) => {
+      if (matched.has(asset)) return false;
+      const id = identity(asset);
+      return !id || !known.has(id);
+    }),
+  ];
+}
+
 function mergePublishedAssets(editor, published) {
   const base = editor && typeof editor === "object" ? editor : {};
   const fresh = published && typeof published === "object" ? published : {};
@@ -3275,6 +3334,10 @@ function mergePublishedAssets(editor, published) {
     const kept = Array.isArray(base[key]) ? base[key] : [];
     const listed = Array.isArray(fresh[key]) ? fresh[key] : [];
     if (!kept.length) continue;
+    if (key === "character_list") {
+      next[key] = mergePublishedCharacterAssets(kept, listed, identity);
+      continue;
+    }
     const known = new Set(listed.map(identity).filter(Boolean));
     next[key] = [
       ...listed,
@@ -13283,16 +13346,37 @@ function buildCharacterVoice(node, published, voiceContext) {
     choice = value;
     select.value = value;
     asset.audio_ref = value;
-    let target = pool.get(asset.name);
-    if (!target && state.project) {
-      state.project.assets = state.project.assets || {};
-      if (!Array.isArray(state.project.assets.character_list)) state.project.assets.character_list = [];
-      target = { name: asset.name };
-      state.project.assets.character_list.push(target);
-      pool.set(asset.name, target);
+    // Read the live project list, not only the copy the card was built with: a
+    // publish can replace that copy while this card stays on screen. Matching
+    // by name, file and url also reaches a renamed entry and never adds a bare
+    // duplicate the server would pick before the real one.
+    const project = state.project;
+    if (project) {
+      project.assets = project.assets || {};
+      if (!Array.isArray(project.assets.character_list)) {
+        project.assets.character_list = [];
+      }
+      const list = project.assets.character_list;
+      const file = String(asset.file || published.file || "");
+      const url = String(asset.url || published.url || "");
+      const sameCharacter = (entry) => entry && typeof entry === "object" && (
+        entry === asset || entry === published
+        || (asset.name && entry.name === asset.name)
+        || (file && entry.file === file)
+        || (url && entry.url === url)
+      );
+      let targets = list.filter(sameCharacter);
+      if (!targets.length) {
+        const copy = { ...published, ...asset, name: asset.name || published.name };
+        list.push(copy);
+        targets = [copy];
+      }
+      for (const target of targets) {
+        target.audio_ref = value;
+        if (value !== "ai") dropVoice(target, value);
+      }
+      pool.set(asset.name, targets[0]);
     }
-    if (target) target.audio_ref = value;
-    if (value !== "ai") dropVoice(target, value);
     updateHint();
     writeProject(node);
   };

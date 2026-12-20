@@ -20888,17 +20888,28 @@ def _regenerate_character_voice(*, node_id, project, values, assets, target,
     if not isinstance(characters, list):
         raise ValueError("no generated character references to regenerate a voice from")
     names = [target, entry["name"], *_entry_legacy_names(entry)]
-    index = next(
-        (position for position, asset in enumerate(characters, 1)
-         if isinstance(asset, dict) and asset.get("name") in names),
-        None,
-    )
-    if index is None:
+    matches = [
+        (position, candidate)
+        for position, candidate in enumerate(characters, 1)
+        if isinstance(candidate, dict) and candidate.get("name") in names
+    ]
+    if not matches:
         raise ValueError("reference image is missing for character: %s" % target)
-    asset = characters[index - 1]
-    asset["name"] = entry["name"]
-    if str(asset.get("audio_ref") or "none") != CHARACTER_AUDIO_AI:
+    # An older duplicate under the same name can carry no voice choice. Pick
+    # the matching card that has the AI voice selected, and prefer the one
+    # whose picture is still on disk.
+    selected = [
+        (position, candidate) for position, candidate in matches
+        if str(candidate.get("audio_ref") or "none") == CHARACTER_AUDIO_AI
+    ]
+    if not selected:
         raise ValueError("select the AI voice for %s before regenerating it" % target)
+    index, asset = next(
+        ((position, candidate) for position, candidate in selected
+         if _asset_exists(candidate)),
+        selected[0],
+    )
+    asset["name"] = entry["name"]
     refs = _load_asset_tensor(asset)
     old_attempt = int(asset.get("voice_attempt", 0) or 0)
     asset.pop("voice_error", None)
