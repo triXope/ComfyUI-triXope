@@ -330,6 +330,7 @@ _COLOR_FX_LIMITS = {
     "temperature": (-1.0, 1.0),
     "tint": (-1.0, 1.0),
 }
+DEFAULT_LEAVE_COLOR_HEX = "#ff0000"
 
 
 def _fx_value(value, low, high):
@@ -342,14 +343,38 @@ def _fx_value(value, low, high):
     return round(max(low, min(high, number)), 3)
 
 
+def _fx_flag(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _fx_color_hex(value):
+    text = str(value or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", text):
+        return text.lower()
+    if re.fullmatch(r"[0-9a-fA-F]{6}", text):
+        return "#" + text.lower()
+    return DEFAULT_LEAVE_COLOR_HEX
+
+
 def normalize_color_fx(value):
     """One clip's grade, every control inside its range and neutral by default."""
     value = value if isinstance(value, dict) else {}
-    return {key: _fx_value(value.get(key), *_COLOR_FX_LIMITS[key]) for key in COLOR_FX_KEYS}
+    grade = {
+        key: _fx_value(value.get(key), *_COLOR_FX_LIMITS[key])
+        for key in COLOR_FX_KEYS
+    }
+    grade["leave_color"] = _fx_flag(value.get("leave_color"))
+    grade["leave_color_hex"] = _fx_color_hex(value.get("leave_color_hex"))
+    return grade
 
 
 def has_color_fx(value):
-    return any(abs(amount) > 1e-6 for amount in normalize_color_fx(value).values())
+    grade = normalize_color_fx(value)
+    return any(abs(grade[key]) > 1e-6 for key in COLOR_FX_KEYS)
 
 
 #: Optical effects a clip carries on top of its grade: black-and-white film

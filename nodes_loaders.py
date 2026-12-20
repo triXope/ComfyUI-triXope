@@ -7,6 +7,7 @@ The module also holds the private helpers those nodes need.
 
 # Imports the moved code relied on from its original module headers.
 import hashlib
+import inspect
 
 from PIL import ImageOps
 
@@ -62,12 +63,34 @@ def _load_diffusion_model(unet_name, device, weight_dtype):
     return comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
 
 
+def _accepts_keyword(function, keyword):
+    """Return True when ``function`` takes ``keyword`` or ``**kwargs``."""
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        parameter.name == keyword or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
 def _load_vae(vae_name):
     """Load one VAE file, or return None for the 'none' placeholder."""
     if not vae_name or vae_name == "none":
         return None
     vae_path = folder_paths.get_full_path("vae", vae_name)
-    return comfy.sd.VAE(sd=comfy.utils.load_torch_file(vae_path))
+    metadata = None
+    if _accepts_keyword(comfy.utils.load_torch_file, "return_metadata"):
+        loaded = comfy.utils.load_torch_file(vae_path, return_metadata=True)
+        if isinstance(loaded, tuple) and len(loaded) == 2:
+            sd, metadata = loaded
+        else:
+            sd = loaded
+    else:
+        sd = comfy.utils.load_torch_file(vae_path)
+    if _accepts_keyword(comfy.sd.VAE.__init__, "metadata"):
+        return comfy.sd.VAE(sd=sd, metadata=metadata)
+    return comfy.sd.VAE(sd=sd)
 
 
 def _apply_attention_backend(model, backend):

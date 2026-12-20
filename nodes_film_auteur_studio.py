@@ -17730,11 +17730,15 @@ def _save_project_with_prompts(body):
     if not isinstance(project, dict):
         raise ValueError("project is required")
     settings = body.get("settings") if isinstance(body, dict) else None
+    # Working settings include the settings tabs kept in the global file; they
+    # describe the open editor but are not written into the project file.
+    working = body.get("working_settings") if isinstance(body, dict) else None
     planned = []
     if _shots_need_planned_prompts(project):
         try:
             planned = _planned_prompt_payload({
-                "project": project, "settings": settings,
+                "project": project,
+                "settings": working if isinstance(working, dict) else settings,
             })["shots"]
         except Exception as error:
             # A prompt that cannot be built must never cost the user the save.
@@ -18749,6 +18753,21 @@ def _soft_light_blend(base, top):
 
 
 _COLOR_FX_OWN_WASH = object()
+#: Average squared RGB distance at which Leave Color fully removes colour.
+#: The preview's SVG filter and the export use this same falloff.
+_LEAVE_COLOR_FALLOFF = 0.36
+
+
+def _leave_color_target(hex_color):
+    """The selected Leave Color swatch as three normalized RGB values."""
+    text = str(hex_color or "").strip().lstrip("#")
+    if len(text) != 6:
+        text = "ff0000"
+    try:
+        rgb = [int(text[index:index + 2], 16) / 255.0 for index in (0, 2, 4)]
+    except ValueError:
+        rgb = [1.0, 0.0, 0.0]
+    return rgb
 
 
 def _tint_wash_layers(layers):
@@ -18847,6 +18866,11 @@ def _color_fx_saturated_frame(array, values, color, opacity):
     contrast = values["contrast"]
     saturation = values["saturation"]
     gain = np.float32(1.0 + saturation)
+    leave_color = bool(values.get("leave_color")) and saturation < -1e-6
+    leave_target = (
+        np.asarray(_leave_color_target(values.get("leave_color_hex")), dtype=np.float32)
+        if leave_color else None
+    )
     luma_weights = _COLOR_FX_LUMA
     strip_rows = max(1, min(height, _FRAME_STRIP_PIXELS // max(1, width)))
     for y0 in range(0, height, strip_rows):
@@ -18865,10 +18889,34 @@ def _color_fx_saturated_frame(array, values, color, opacity):
             + work[..., 1] * luma_weights[1]
             + work[..., 2] * luma_weights[2]
         )
-        for channel in range(3):
-            work[..., channel] = (
-                luma + (work[..., channel] - luma) * gain
+        if leave_color:
+            # Lowering Saturation removes colour everywhere except near the
+            # chosen swatch. The mask is measured on the exposed and contrasted
+            # picture, where the monitor's SVG filter sees it too.
+            original = work.copy()
+            for channel in range(3):
+                work[..., channel] = (
+                    luma + (original[..., channel] - luma) * gain
+                )
+            diff = original - leave_target
+            distance = (
+                diff[..., 0] * diff[..., 0]
+                + diff[..., 1] * diff[..., 1]
+                + diff[..., 2] * diff[..., 2]
+            ) * np.float32(1.0 / 3.0)
+            keep = np.clip(
+                np.float32(1.0) - distance / np.float32(_LEAVE_COLOR_FALLOFF),
+                np.float32(0.0), np.float32(1.0),
             )
+            for channel in range(3):
+                work[..., channel] = work[..., channel] + (
+                    original[..., channel] - work[..., channel]
+                ) * keep
+        else:
+            for channel in range(3):
+                work[..., channel] = (
+                    luma + (work[..., channel] - luma) * gain
+                )
         if color is not None:
             np.clip(work, 0.0, 1.0, out=work)
             for channel in range(3):
@@ -18914,8 +18962,9 @@ def _color_fx_frame(array, fx, tint_wash=_COLOR_FX_OWN_WASH):
     import numpy as np
 
     values = normalize_color_fx(fx)
+    numeric_keys = ("exposure", "contrast", "saturation", "temperature", "tint")
     if tint_wash is _COLOR_FX_OWN_WASH:
-        if not any(abs(amount) > 1e-6 for amount in values.values()):
+        if not any(abs(values[key]) > 1e-6 for key in numeric_keys):
             return array
         wash = _tint_wash_layers(((fx, 1.0),))
     else:
@@ -19602,10 +19651,13 @@ def _adjustment_frame(array, adjustment, frame_index=0, fps=24,
     scale = max(0.0, min(1.0, float(strength)))
     if scale <= 0.0:
         return array
+    base_grade = normalize_color_fx(grade)
     scaled_grade = {
-        key: float(amount) * scale
-        for key, amount in normalize_color_fx(grade).items()
+        key: float(base_grade[key]) * scale
+        for key in ("exposure", "contrast", "saturation", "temperature", "tint")
     }
+    scaled_grade["leave_color"] = base_grade["leave_color"]
+    scaled_grade["leave_color_hex"] = base_grade["leave_color_hex"]
     # The monitor skips grade controls at or below its 0.001 threshold.
     if abs(2.0 ** scaled_grade["exposure"] - 1.0) <= 0.001:
         scaled_grade["exposure"] = 0.0
@@ -24047,12 +24099,12 @@ def _project_store_file():
 
 
 def _model_settings_file():
-    """Where the Models tab's choices live: one file for every project."""
+    """Where the settings tabs live: one file for every project."""
     return os.path.join(os.path.dirname(_project_registry_file()), "h3_model_settings.json")
 
 
 def _read_model_settings():
-    """The machine-wide model choices, or an empty record when none are saved."""
+    """The machine-wide settings-tab choices, or an empty record when none are saved."""
     path = _model_settings_file()
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -24064,7 +24116,7 @@ def _read_model_settings():
 
 
 def _write_model_settings(settings):
-    """Merge the Models tab's choices into the machine-wide file."""
+    """Merge the settings-tab choices into the machine-wide file."""
     if not isinstance(settings, dict):
         raise ValueError("settings must be an object")
     path = _model_settings_file()
@@ -24077,7 +24129,7 @@ def _write_model_settings(settings):
             json.dump({"version": 1, "settings": merged}, handle, indent=2)
         os.replace(temporary, path)
     except OSError as error:
-        raise ValueError("cannot write the model settings file: %s" % error) from error
+        raise ValueError("cannot write the global settings file: %s" % error) from error
     return merged
 
 

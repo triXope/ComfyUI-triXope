@@ -290,6 +290,10 @@ function clearCoveredSceneMembers(shots) {
 // control at zero leaves the picture untouched. The export applies the same
 // grade in Python; the monitor previews it live with CSS filters.
 const COLOR_FX_KEYS = ["exposure", "contrast", "saturation", "temperature", "tint"];
+// Average squared RGB distance at which Leave Color fully removes colour.
+// Keep this equal to the export's _LEAVE_COLOR_FALLOFF.
+const LEAVE_COLOR_FALLOFF = 0.36;
+const DEFAULT_LEAVE_COLOR_HEX = "#ff0000";
 const COLOR_FX_LIMITS = {
   exposure: [-2, 2],
   contrast: [-1, 1],
@@ -304,6 +308,19 @@ function clampFx(value, low, high) {
   return round3(clamp(number, low, high));
 }
 
+function leaveColorHex(value) {
+  const text = String(value || "").trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(text)) return text.toLowerCase();
+  if (/^[0-9a-fA-F]{6}$/.test(text)) return `#${text.toLowerCase()}`;
+  return DEFAULT_LEAVE_COLOR_HEX;
+}
+
+function leaveColorFlag(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  return ["1", "true", "yes", "on"].includes(String(value || "").trim().toLowerCase());
+}
+
 // One grade object (never a shot; a shot's grade is shot.color_fx) with every
 // control inside its range and neutral by default.
 function shotColorFx(value) {
@@ -312,6 +329,8 @@ function shotColorFx(value) {
   for (const key of COLOR_FX_KEYS) {
     values[key] = clampFx(source[key], COLOR_FX_LIMITS[key][0], COLOR_FX_LIMITS[key][1]);
   }
+  values.leave_color = leaveColorFlag(source.leave_color);
+  values.leave_color_hex = leaveColorHex(source.leave_color_hex);
   return values;
 }
 
@@ -473,7 +492,41 @@ function adjustmentAt(project, seconds) {
   return found;
 }
 
-function fxFilter(fx, scale = 1) {
+// Leave Color only changes a picture while Saturation is lowered. The mask
+// keeps pixels close to the chosen swatch and fades out over the same RGB
+// distance the export uses.
+function leaveColorPreview(fx, scale = 1) {
+  const values = shotColorFx(fx);
+  const saturation = values.saturation * scale;
+  if (!values.leave_color || saturation >= -0.001) return null;
+  const hex = values.leave_color_hex;
+  return {
+    target: [
+      parseInt(hex.slice(1, 3), 16) / 255,
+      parseInt(hex.slice(3, 5), 16) / 255,
+      parseInt(hex.slice(5, 7), 16) / 255,
+    ],
+    factor: 1 + saturation,
+  };
+}
+
+function leaveColorMatrix(target) {
+  const number = (value) => value.toFixed(6);
+  return [
+    `0.5 0 0 0 ${number(0.5 - 0.5 * target[0])}`,
+    `0 0.5 0 0 ${number(0.5 - 0.5 * target[1])}`,
+    `0 0 0.5 0 ${number(0.5 - 0.5 * target[2])}`,
+    "0 0 0 1 0",
+  ].join("  ");
+}
+
+function updateLeaveColorFilter(refs, data) {
+  if (!refs || !data) return;
+  refs.matrix?.setAttribute("values", leaveColorMatrix(data.target));
+  refs.saturate?.setAttribute("values", data.factor.toFixed(4));
+}
+
+function fxFilter(fx, scale = 1, leaveFilterId = "") {
   const values = shotColorFx(fx);
   const parts = [];
   const exposure = Math.pow(2, values.exposure * scale);
@@ -481,7 +534,9 @@ function fxFilter(fx, scale = 1) {
   if (Math.abs(values.contrast * scale) > 0.001) {
     parts.push(`contrast(${(1 + values.contrast * scale).toFixed(3)})`);
   }
-  if (Math.abs(values.saturation * scale) > 0.001) {
+  if (leaveFilterId && leaveColorPreview(values, scale)) {
+    parts.push(`url(#${leaveFilterId})`);
+  } else if (Math.abs(values.saturation * scale) > 0.001) {
     parts.push(`saturate(${(1 + values.saturation * scale).toFixed(3)})`);
   }
   return parts.join(" ");
@@ -532,7 +587,14 @@ function applyMonitorFx(node, shot) {
   const state = node._h3t;
   if (!state) return;
   const grade = shotColorFx(shot?.color_fx);
-  const gradeFilter = fxFilter(grade);
+  const clipLeave = leaveColorPreview(grade);
+  if (clipLeave) {
+    updateLeaveColorFilter({
+      matrix: state.screenLeaveMatrix,
+      saturate: state.screenLeaveSaturate,
+    }, clipLeave);
+  }
+  const gradeFilter = fxFilter(grade, 1, clipLeave ? "h3t-screen-leave" : "");
   // Colour fringing is the one effect CSS cannot draw as an overlay: the video
   // splits its own channels through the inline SVG filter beside the node.
   const split = shotEffects(shot?.effects).aberration > 0.001;
@@ -544,8 +606,19 @@ function applyMonitorFx(node, shot) {
   const adjustmentFx = shotEffects(adjustment?.effects);
   const adjustmentScale = adjustment ? adjustment.strength : 0;
   if (state.screenStack) {
+    const adjustLeave = adjustment
+      ? leaveColorPreview(adjustment.color_fx, adjustment.strength) : null;
+    if (adjustLeave) {
+      updateLeaveColorFilter({
+        matrix: state.screenLeaveAdjustMatrix,
+        saturate: state.screenLeaveAdjustSaturate,
+      }, adjustLeave);
+    }
     const adjustmentGrade = adjustment
-      ? fxFilter(adjustment.color_fx, adjustment.strength)
+      ? fxFilter(
+        adjustment.color_fx, adjustment.strength,
+        adjustLeave ? "h3t-screen-leave-adjust" : "",
+      )
       : "";
     // The adjustment layer's fringing covers the composite of every video
     // track, so it rides on the stack instead of on one clip's video element.
@@ -883,6 +956,14 @@ assignTab("output", "segment_crf ntfy_topic");
 // models underneath a render.
 function isModelSetting(name) {
   return TAB_OF[name] === "models";
+}
+
+// Every tab in the settings bar belongs to the machine, not to one film: its
+// choices are kept in the one global settings file. Write and References stay
+// with the project.
+function isGlobalSetting(name) {
+  if (HIDDEN_WIDGETS.has(name)) return false;
+  return SETTINGS_TABS.has(widgetTab(name));
 }
 
 // Section headings inside a tab. The heading is inserted before the row.
@@ -1315,6 +1396,11 @@ const CSS = `
 .h3t-fx-row output{color:#b9c6da;font:10px/1 ui-monospace,monospace;text-align:right;font-variant-numeric:tabular-nums}
 .h3t-fx-row input[type="number"]{grid-column:2/-1;width:100%;box-sizing:border-box;background:#161b22;border:1px solid #334052;border-radius:4px;color:#dce4ef;font:10px/1.3 ui-monospace,monospace;padding:3px 5px}
 .h3t-fx-row input[type="number"]:focus{outline:none;border-color:#6f8fd8}
+.h3t-leave-color-controls{grid-column:2/-1;display:flex;align-items:center;gap:7px}
+.h3t-leave-color-toggle{width:14px;height:14px;margin:0;accent-color:#6f8fd8;cursor:pointer}
+.h3t-leave-color-swatch{width:30px;height:16px;padding:0;border:1px solid #465366;border-radius:3px;background:#161b22;cursor:pointer}
+.h3t-leave-color-swatch::-webkit-color-swatch-wrapper{padding:0}
+.h3t-leave-color-swatch::-webkit-color-swatch{border:none;border-radius:2px}
 .h3t-inspector-actions{display:flex;gap:5px;margin-top:2px}
 .h3t-inspector-actions button{flex:1 1 auto;background:#232933;border:1px solid #333c4a;color:#cfd6e2;border-radius:4px;padding:4px 6px;font:500 10.5px/1 inherit;cursor:pointer}
 .h3t-inspector-actions button:hover{background:#2b3340;border-color:#465366}
@@ -4076,7 +4162,7 @@ async function requestPlannedPrompts(node, { force = false, always = false } = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         project: state.project,
-        settings: collectProjectSettings(node),
+        settings: collectWorkingSettings(node),
       }),
     });
     const payload = await readJson(response);
@@ -7738,6 +7824,39 @@ const FX_ROWS = [
   ["Tint", "tint", -1, 1, 0.01, (value) => `${Math.round(value * 100)}`],
 ];
 
+// Leave Color sits directly above Saturation: the checkbox turns it on and the
+// native colour swatch opens the browser's colour picker.
+function leaveColorRow(values, onField, onCommit) {
+  const row = el("div", "h3t-fx-row h3t-leave-color-row");
+  row.appendChild(el("label", "", "Leave Color"));
+  const controls = el("div", "h3t-leave-color-controls");
+  const toggle = el("input", "h3t-leave-color-toggle");
+  toggle.type = "checkbox";
+  toggle.checked = Boolean(values.leave_color);
+  toggle.title = "Leave Color: lower Saturation to remove colour except this swatch";
+  toggle.addEventListener("change", () => {
+    onField("leave_color", toggle.checked);
+    onCommit();
+  });
+  toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
+  const swatch = el("input", "h3t-leave-color-swatch");
+  swatch.type = "color";
+  swatch.value = leaveColorHex(values.leave_color_hex);
+  swatch.title = "Choose the colour Leave Color keeps";
+  swatch.addEventListener("input", () => {
+    onField("leave_color_hex", leaveColorHex(swatch.value));
+  });
+  swatch.addEventListener("change", () => {
+    onField("leave_color_hex", leaveColorHex(swatch.value));
+    onCommit();
+  });
+  swatch.addEventListener("pointerdown", (event) => event.stopPropagation());
+  controls.appendChild(toggle);
+  controls.appendChild(swatch);
+  row.appendChild(controls);
+  return row;
+}
+
 // The optical effects, kept in their own section below the grade. Film
 // Scratches is a count of lines; Scan Lines and the rest are amounts out of 100.
 const EFFECT_ROWS = [
@@ -7752,6 +7871,9 @@ const EFFECT_ROWS = [
 
 function appendFxControls(section, values, onField, onCommit) {
   for (const [label, key, min, max, step, format] of FX_ROWS) {
+    if (key === "saturation") {
+      section.appendChild(leaveColorRow(values, onField, onCommit));
+    }
     section.appendChild(fxRow(
       label, key, Number(values[key]) || 0, min, max, step, format,
       (value) => onField(key, value), onCommit,
@@ -14987,15 +15109,15 @@ function projectHasWork(project) {
   return shots.some((shot) => shot && shot.status && shot.status !== "placeholder");
 }
 
-// Every node setting that JSON can carry, so the project file is the whole
-// project rather than only its timeline.
+// The node settings that belong to the project: the Write and References tabs
+// and the source files chosen there. Settings tabs are saved globally instead.
 function collectProjectSettings(node) {
   const settings = {};
   for (const item of node.widgets || []) {
     if (!item || !item.name) continue;
     if (HIDDEN_WIDGETS.has(item.name) && !PROJECT_CARRIED_HIDDEN.has(item.name)) continue;
-    // The Models tab is saved globally, not with the film.
-    if (isModelSetting(item.name)) continue;
+    // The settings tabs are saved globally, not with the film.
+    if (isGlobalSetting(item.name)) continue;
     if (item.serialize === false || item.type === "button") continue;
     const value = item.value;
     if (value === undefined || typeof value === "function") continue;
@@ -15012,9 +15134,9 @@ function applyProjectSettings(node, settings) {
   if (!settings || typeof settings !== "object") return;
   for (const [name, value] of Object.entries(settings)) {
     if (HIDDEN_WIDGETS.has(name) && !PROJECT_CARRIED_HIDDEN.has(name)) continue;
-    // A project file written before this rule still carries the Models tab;
+    // A project file written before this rule still carries the settings tabs;
     // those choices belong to the machine now and must not be overwritten.
-    if (isModelSetting(name)) continue;
+    if (isGlobalSetting(name)) continue;
     const item = widget(node, name);
     if (item) item.value = value;
   }
@@ -15027,13 +15149,13 @@ function applyProjectSettings(node, settings) {
   syncControls(node);
 }
 
-// Every Models-tab value JSON can carry, so the user's model choices follow them
+// Every settings-tab value JSON can carry, so the user's choices follow them
 // from one project to the next.
-function collectModelSettings(node) {
+function collectGlobalSettings(node) {
   const settings = {};
   for (const item of node.widgets || []) {
     if (!item || !item.name || HIDDEN_WIDGETS.has(item.name)) continue;
-    if (!isModelSetting(item.name)) continue;
+    if (!isGlobalSetting(item.name)) continue;
     if (item.serialize === false || item.type === "button") continue;
     const value = item.value;
     if (value === undefined || typeof value === "function") continue;
@@ -15046,46 +15168,60 @@ function collectModelSettings(node) {
   return settings;
 }
 
-function applyModelSettings(node, settings) {
+// The project record and the global record together, for routes that plan or
+// describe the current work without writing it into the project file.
+function collectWorkingSettings(node) {
+  return { ...collectProjectSettings(node), ...collectGlobalSettings(node) };
+}
+
+function applyGlobalSettings(node, settings) {
   if (!settings || typeof settings !== "object") return;
   for (const [name, value] of Object.entries(settings)) {
-    if (!isModelSetting(name)) continue;
+    if (!isGlobalSetting(name)) continue;
     const item = widget(node, name);
     if (item) item.value = value;
   }
   syncControls(node);
 }
 
-function scheduleModelSettingsSave(node) {
+function scheduleGlobalSettingsSave(node) {
   const state = node._h3t;
   if (!state) return;
-  clearTimeout(state.modelSettingsTimer);
-  state.modelSettingsTimer = setTimeout(() => {
-    state.modelSettingsTimer = null;
-    void saveModelSettings(node);
+  state.globalSettings = collectGlobalSettings(node);
+  clearTimeout(state.globalSettingsTimer);
+  state.globalSettingsTimer = setTimeout(() => {
+    state.globalSettingsTimer = null;
+    void saveGlobalSettings(node);
   }, 500);
 }
 
-async function saveModelSettings(node) {
+async function saveGlobalSettings(node) {
   try {
+    const settings = collectGlobalSettings(node);
+    if (node._h3t) node._h3t.globalSettings = settings;
     await api.fetchApi("/film_auteur_studio/model_settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ settings: collectModelSettings(node) }),
+      body: JSON.stringify({ settings }),
     });
   } catch (error) {
-    console.warn("[FilmAuteurStudio] could not save the Models settings:", error);
+    console.warn("[FilmAuteurStudio] could not save the global settings:", error);
   }
 }
 
-async function loadModelSettings(node) {
+async function loadGlobalSettings(node) {
   try {
     const response = await api.fetchApi("/film_auteur_studio/model_settings");
     if (!response?.ok) return;
     const data = await readJson(response);
-    applyModelSettings(node, data.settings);
+    const settings = data.settings && typeof data.settings === "object"
+      ? data.settings : null;
+    if (!settings) return;
+    const state = node._h3t;
+    if (state) state.globalSettings = settings;
+    applyGlobalSettings(node, settings);
   } catch (error) {
-    console.warn("[FilmAuteurStudio] could not read the Models settings:", error);
+    console.warn("[FilmAuteurStudio] could not read the global settings:", error);
   }
 }
 
@@ -15197,6 +15333,7 @@ async function saveProjectFile(node) {
         name: state.project.name || "",
         project: state.project,
         settings: collectProjectSettings(node),
+        working_settings: collectWorkingSettings(node),
       }),
     });
     if (state.saveToken !== token) return;
@@ -16592,6 +16729,10 @@ function buildUI(node) {
     screenScanLines: null,
     screenCaFilterRed: null,
     screenCaFilterBlue: null,
+    screenLeaveMatrix: null,
+    screenLeaveSaturate: null,
+    screenLeaveAdjustMatrix: null,
+    screenLeaveAdjustSaturate: null,
     effectPreview: "",
     screenMorph: null,
     morphImages: [],
@@ -16852,6 +16993,30 @@ function buildUI(node) {
         <feBlend in="h3t-a-ca-r2" in2="h3t-a-ca-g" mode="screen" result="h3t-a-ca-rg"/>
         <feBlend in="h3t-a-ca-rg" in2="h3t-a-ca-b2" mode="screen"/>
       </filter>
+      <filter id="h3t-screen-leave" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+        <feColorMatrix id="h3t-leave-matrix" in="SourceGraphic" type="matrix" values="0.5 0 0 0 0  0 0.5 0 0 0.5  0 0 0.5 0 0.5  0 0 0 1 0" result="h3t-lc-diff"/>
+        <feBlend in="h3t-lc-diff" in2="h3t-lc-diff" mode="multiply" result="h3t-lc-sq"/>
+        <feComposite in="h3t-lc-sq" in2="h3t-lc-diff" operator="arithmetic" k1="0" k2="4" k3="-4" k4="1" result="h3t-lc-d2"/>
+        <feColorMatrix in="h3t-lc-d2" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.333333 0.333333 0.333333 0 0" result="h3t-lc-avg"/>
+        <feComponentTransfer in="h3t-lc-avg" result="h3t-lc-mask">
+          <feFuncA type="linear" slope="-2.777778" intercept="1"/>
+        </feComponentTransfer>
+        <feColorMatrix id="h3t-leave-saturate" in="SourceGraphic" type="saturate" values="1" result="h3t-lc-base"/>
+        <feComposite in="SourceGraphic" in2="h3t-lc-mask" operator="in" result="h3t-lc-keep"/>
+        <feComposite in="h3t-lc-keep" in2="h3t-lc-base" operator="over"/>
+      </filter>
+      <filter id="h3t-screen-leave-adjust" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+        <feColorMatrix id="h3t-leave-adjust-matrix" in="SourceGraphic" type="matrix" values="0.5 0 0 0 0  0 0.5 0 0 0.5  0 0 0.5 0 0.5  0 0 0 1 0" result="h3t-lca-diff"/>
+        <feBlend in="h3t-lca-diff" in2="h3t-lca-diff" mode="multiply" result="h3t-lca-sq"/>
+        <feComposite in="h3t-lca-sq" in2="h3t-lca-diff" operator="arithmetic" k1="0" k2="4" k3="-4" k4="1" result="h3t-lca-d2"/>
+        <feColorMatrix in="h3t-lca-d2" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.333333 0.333333 0.333333 0 0" result="h3t-lca-avg"/>
+        <feComponentTransfer in="h3t-lca-avg" result="h3t-lca-mask">
+          <feFuncA type="linear" slope="-2.777778" intercept="1"/>
+        </feComponentTransfer>
+        <feColorMatrix id="h3t-leave-adjust-saturate" in="SourceGraphic" type="saturate" values="1" result="h3t-lca-base"/>
+        <feComposite in="SourceGraphic" in2="h3t-lca-mask" operator="in" result="h3t-lca-keep"/>
+        <feComposite in="h3t-lca-keep" in2="h3t-lca-base" operator="over"/>
+      </filter>
     </svg>
     <div class="h3t-help" data-open="0" aria-hidden="true">
       <div class="h3t-help-card" role="dialog" aria-modal="true" aria-label="Tab instructions">
@@ -16947,6 +17112,10 @@ function buildUI(node) {
   state.screenCaFilterBlue = root.querySelector("#h3t-ca-blue");
   state.screenCaAdjustRed = root.querySelector("#h3t-adjust-ca-red");
   state.screenCaAdjustBlue = root.querySelector("#h3t-adjust-ca-blue");
+  state.screenLeaveMatrix = root.querySelector("#h3t-leave-matrix");
+  state.screenLeaveSaturate = root.querySelector("#h3t-leave-saturate");
+  state.screenLeaveAdjustMatrix = root.querySelector("#h3t-leave-adjust-matrix");
+  state.screenLeaveAdjustSaturate = root.querySelector("#h3t-leave-adjust-saturate");
   state.screenMorph = root.querySelector(".h3t-screen-morph");
   state.screenEmpty = root.querySelector(".h3t-screen-empty");
   state.screenEmptyTitle = root.querySelector(".h3t-screen-title");
@@ -17141,7 +17310,7 @@ function buildUI(node) {
   // Captured while the widgets still hold the values this node ships with: a
   // loaded workflow applies its own values later, in configure.
   state.defaultSettings = collectProjectSettings(node);
-  void loadModelSettings(node);
+  void loadGlobalSettings(node);
   const saved = readProject(node);
   state.project = saved && Array.isArray(saved.shots)
     ? saved
@@ -17422,6 +17591,9 @@ function buildUI(node) {
       writeProject(node);
     }
     state.fileError = "";
+    // Global settings win over values stored in an old workflow, whether the
+    // file arrived before or after the workflow's widgets were restored.
+    if (state.globalSettings) applyGlobalSettings(node, state.globalSettings);
     syncControls(node);
     // A workflow saved before the Project Manager still gets its project file.
     if (state.loaded) scheduleProjectFileSave(node);
@@ -17537,8 +17709,8 @@ function hookPlanning(node) {
   }
 }
 
-// A settings change belongs to the project, not just to the workflow: save it
-// in h3_project.json, which is what reopening the project reads back.
+// A settings change belongs to the global record for the settings tabs, and to
+// the project for its own panes (Write and References).
 function hookSettingWrites(node) {
   for (const item of node.widgets || []) {
     if (!item || !item.name || item._h3tSettingHooked) continue;
@@ -17546,8 +17718,7 @@ function hookSettingWrites(node) {
     const original = item.callback;
     item.callback = function onSettingChanged() {
       const result = original?.apply(this, arguments);
-      // The Models tab saves globally; everything else belongs to the project.
-      if (isModelSetting(item.name)) scheduleModelSettingsSave(node);
+      if (isGlobalSetting(item.name)) scheduleGlobalSettingsSave(node);
       else scheduleProjectFileSave(node);
       return result;
     };
@@ -17773,6 +17944,13 @@ api.addEventListener("film_auteur_studio.export", (event) => {
   }
 });
 
+// Old names kept as aliases for callers that still use the Models-only names.
+const applyModelSettings = applyGlobalSettings;
+const collectModelSettings = collectGlobalSettings;
+const loadModelSettings = loadGlobalSettings;
+const saveModelSettings = saveGlobalSettings;
+const scheduleModelSettingsSave = scheduleGlobalSettingsSave;
+
 // Exported for tests/test_film_auteur_studio_save_state.mjs. ComfyUI loads this module
 // for its side effects and ignores the exports.
 export {
@@ -17787,6 +17965,7 @@ export {
   CONTROL_LABELS,
   adoptProject,
   applyCollapseState,
+  applyGlobalSettings,
   applyModelSettings,
   applyProjectSettings,
   applyPublishedProjectState,
@@ -17885,8 +18064,10 @@ export {
   assetRevertTarget,
   buildPropStandIn,
   closeLightbox,
+  collectGlobalSettings,
   collectModelSettings,
   collectProjectSettings,
+  collectWorkingSettings,
   touchingCuts,
   timelineCutAt,
   projectTransitions,
@@ -17905,6 +18086,9 @@ export {
   exportTimelineDuration,
   exportTimelineCutTime,
   tintWash,
+  fxFilter,
+  leaveColorPreview,
+  leaveColorMatrix,
   monitorMorphKey,
   monitorMorphNotice,
   monitorMorphPayload,
@@ -17921,6 +18105,7 @@ export {
   gapsForShots,
   hookSettingWrites,
   installCollapse,
+  isGlobalSetting,
   isModelSetting,
   LANE_TOP,
   layOutTracks,
@@ -17944,6 +18129,7 @@ export {
   RULER_H,
   shotsNeedPlannedPrompts,
   layOutShots,
+  loadGlobalSettings,
   loadModelSettings,
   loadProject,
   locationSettingChoices,
@@ -18019,7 +18205,10 @@ export {
   refreshProjects,
   registerProjectPath,
   retryProjectFileSave,
+  saveGlobalSettings,
+  saveModelSettings,
   saveProjectFile,
+  scheduleGlobalSettingsSave,
   scheduleModelSettingsSave,
   scheduleProjectFileSave,
   setManagerError,
