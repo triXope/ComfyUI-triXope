@@ -685,6 +685,95 @@ def _prepare_av_noise(samples, seed):
         return comfy.nested_tensor.NestedTensor((video_noise, audio_noise))
 
 
+def free_ltx_model_vram():
+    """Free GPU memory before the LTX sampler, VAE decode or latent upscaler.
+
+    ComfyUI's memory manager leaves Dynamic VRAM models resident when another
+    Dynamic VRAM model loads. A 22B LTX model can then fill VRAM while the
+    video VAE or the latent upscaler needs to load, which stalls the run at
+    100% VRAM use. Free the GPU first: Dynamic VRAM models keep their RAM copy,
+    other models unload fully.
+    """
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import comfy.model_management as model_management
+    except Exception:
+        model_management = None
+    if model_management is not None:
+        try:
+            loaded = getattr(model_management, "current_loaded_models", None)
+            keep = []
+            if loaded is not None:
+                for loaded_model in list(loaded):
+                    try:
+                        model = getattr(loaded_model, "model", None)
+                        if model is None:
+                            continue
+                        is_dead = getattr(loaded_model, "is_dead", None)
+                        if callable(is_dead) and is_dead():
+                            continue
+                        is_dynamic = getattr(model, "is_dynamic", None)
+                        if not (callable(is_dynamic) and is_dynamic()):
+                            continue
+                        offload = getattr(model, "offload_device", None)
+                        unload = getattr(model, "partially_unload", None)
+                        if offload is None or not callable(unload):
+                            continue
+                        unload(offload, 1e32)
+                        keep.append(loaded_model)
+                    except Exception:
+                        continue
+            free_memory = getattr(model_management, "free_memory", None)
+            devices_fn = getattr(
+                model_management, "get_all_torch_devices", None,
+            )
+            devices = []
+            if callable(devices_fn):
+                try:
+                    devices = list(devices_fn())
+                except Exception:
+                    devices = []
+            if not devices:
+                get_device = getattr(
+                    model_management, "get_torch_device", None,
+                )
+                if callable(get_device):
+                    try:
+                        devices = [get_device()]
+                    except Exception:
+                        devices = []
+            if callable(free_memory) and devices:
+                for device in devices:
+                    try:
+                        free_memory(1e30, device, keep_loaded=keep)
+                    except Exception:
+                        pass
+            else:
+                unload_all = getattr(
+                    model_management, "unload_all_models", None,
+                )
+                if callable(unload_all):
+                    unload_all()
+            soft_empty = getattr(
+                model_management, "soft_empty_cache", None,
+            )
+            if callable(soft_empty):
+                soft_empty()
+        except Exception:
+            pass
+    try:
+        import torch
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None and cuda.is_available():
+            cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _scheduler_sigmas(model, scheduler, steps, denoise):
     import comfy.samplers
     steps = max(1, int(steps))
@@ -770,6 +859,13 @@ def run_ltx_shot(*, model, clip, video_vae, audio_vae, prompt, width, height,
         from comfy_extras.nodes_custom_sampler import BasicGuider
         guider = BasicGuider.execute(model, positive).args[0]
 
+    print(
+        "[LTXFilm] LTX 2.5 sampling: %dx%d, %d frame(s) at %.3g fps, "
+        "%d step(s) %s/%s (denoise %.2f)..."
+        % (int(width), int(height), int(aligned_frames), float(fps),
+           int(steps), sampler_name, scheduler, float(denoise))
+    )
+    free_ltx_model_vram()
     noise = _prepare_av_noise(samples, run_seed)
     sampled = guider.sample(
         noise,
@@ -777,9 +873,12 @@ def run_ltx_shot(*, model, clip, video_vae, audio_vae, prompt, width, height,
         sampler,
         sigmas,
         denoise_mask=latent.get("noise_mask"),
-        disable_pbar=True,
+        disable_pbar=not bool(getattr(
+            comfy.utils, "PROGRESS_BAR_ENABLED", True,
+        )),
         seed=run_seed,
     )
+    free_ltx_model_vram()
     sampled_dict = {"samples": sampled}
     video_latent, _audio_latent = split_av_samples(sampled)
     if video_latent is None:
@@ -876,8 +975,27 @@ def upscale_ltx_latent(samples, *, model_name, target_lat_h, target_lat_w, vae=N
     if (target_lat_h, target_lat_w) == (src_h, src_w):
         return samples.clone()
 
+    # The sampling model and VAEs may still hold VRAM. ComfyUI's dynamic VRAM
+    # manager leaves dynamic models resident for other dynamic models, which
+    # can stall the upscaler load with VRAM at 100%.
+    free_ltx_model_vram()
     loaded = _load_ltx_upscaler(model_name)
-    target_model = getattr(loaded, "model", loaded)
+    # Current ComfyUI returns a CoreModelPatcher from LatentUpscaleModelLoader.
+    # It must be loaded through model_management before its inner model runs;
+    # calling the inner model directly skips Dynamic VRAM setup and can crash
+    # or run out of memory. Older builds return a plain module.
+    patcher = None
+    for candidate in (loaded, getattr(loaded, "patcher", None)):
+        if (candidate is not None
+                and hasattr(candidate, "load_device")
+                and callable(getattr(candidate, "model_dtype", None))
+                and getattr(candidate, "model", None) is not None):
+            patcher = candidate
+            break
+    if patcher is not None:
+        target_model = patcher.model
+    else:
+        target_model = getattr(loaded, "model", loaded)
     if not callable(target_model):
         if hasattr(target_model, "upscale") and callable(target_model.upscale):
             target_model = target_model.upscale
@@ -886,14 +1004,41 @@ def upscale_ltx_latent(samples, *, model_name, target_lat_h, target_lat_w, vae=N
                 "[FilmAuteurStudio] the LTX latent upscale model %s is not callable"
                 % model_name
             )
-    try:
-        device = next(target_model.parameters()).device
-    except Exception:
-        device = samples.device
-    try:
-        dtype = next(target_model.parameters()).dtype
-    except Exception:
-        dtype = samples.dtype
+    if patcher is not None:
+        device = patcher.load_device
+        try:
+            dtype = patcher.model_dtype()
+        except Exception:
+            dtype = None
+        try:
+            import math
+            import comfy.model_management as model_management
+            memory_required = math.prod(
+                int(value) for value in tuple(samples.shape)
+            ) * 3000.0
+            model_management.load_models_gpu(
+                [patcher], memory_required=memory_required,
+            )
+        except Exception as error:
+            raise RuntimeError(
+                "[FilmAuteurStudio] could not load the LTX latent upscale "
+                "model %s into memory: %s" % (model_name, error)
+            ) from error
+        target_model = getattr(patcher, "model", target_model)
+        if dtype is None:
+            try:
+                dtype = next(target_model.parameters()).dtype
+            except Exception:
+                dtype = samples.dtype
+    else:
+        try:
+            device = next(target_model.parameters()).device
+        except Exception:
+            device = samples.device
+        try:
+            dtype = next(target_model.parameters()).dtype
+        except Exception:
+            dtype = samples.dtype
 
     work = samples.to(device=device, dtype=dtype, copy=True)
     stats = None
@@ -955,6 +1100,9 @@ def upscale_ltx_latent(samples, *, model_name, target_lat_h, target_lat_w, vae=N
         raise RuntimeError(
             "[FilmAuteurStudio] the LTX latent upscaler returned NaN or Inf values"
         )
+    # Decode of the upscaled latent runs next. Free the upscaler's VRAM first
+    # so the video VAE decode has room.
+    free_ltx_model_vram()
     return output
 
 
@@ -965,5 +1113,5 @@ __all__ = [
     "ltx_latent_step_geometry", "ltx_latent_step_range_for_frames",
     "ltx_video_frames_for_latents", "model_family_from_name",
     "resolve_model_family", "run_ltx_shot", "split_av_samples",
-    "upscale_ltx_latent",
+    "upscale_ltx_latent", "free_ltx_model_vram",
 ]

@@ -1111,7 +1111,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.Combo.Input("video_model", options=_unet_choices(), default=_unet_choices()[0],
                                tooltip="MiniMax H3 or LTX 2.5 video model (the sampling model every shot uses); the architecture is detected when it loads."),
                 io.Combo.Input("image_model_file", options=["none"] + _unet_names(), default="none",
-                               tooltip="Optional H3 UNet for generated stills. With an LTX video model, select an H3 model here to serve as the H3 helper for stills, voices and ControlNet."),
+                               tooltip="Optional H3 UNet for generated stills. With an LTX video model, select an H3 model here to serve as the H3 helper for stills, voices and H3 latent upscaling."),
                 io.Combo.Input("h3_clip", options=["none"] + _clip_names(), default=(["none"] + _clip_names())[1] if len(_clip_names()) else "none",
                                tooltip="H3 or LTX text encoder. One encoder, matched to the selected video model."),
                 io.Combo.Input("text_clip", options=_text_clip_names(), default=_text_clip_names()[0],
@@ -1310,8 +1310,9 @@ class FilmAuteurStudio(io.ComfyNode):
                     default="none",
                     tooltip=(
                         "MiniMax H3 Fun ControlNet patch from ComfyUI/models/model_patches. "
-                        "When set, every shot's Blocking previz depth pass is applied as "
-                        "its control_video through Apply MiniMax H3 Fun ControlNet."
+                        "When set, every H3 shot's Blocking previz depth pass is applied "
+                        "as its control_video through Apply MiniMax H3 Fun ControlNet. "
+                        "LTX 2.5 shots bypass ControlNet, whether it is on or off."
                     ),
                 ),
                 # Appended after every earlier slot so saved workflows keep their
@@ -1461,10 +1462,11 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.Boolean.Input(
                     "enable_controlnet", default=True,
                     tooltip=(
-                        "On applies every shot's Blocking depth pass through the "
+                        "On applies every H3 shot's Blocking depth pass through the "
                         "Fun ControlNet patch. Off skips the pass and the patch "
                         "for every shot, even when a patch is chosen; the "
-                        "ControlNet tab's other values are kept."
+                        "ControlNet tab's other values are kept. LTX 2.5 shots "
+                        "always bypass ControlNet, whether this is on or off."
                     ),
                 ),
                 # Appended last so every earlier widget keeps its saved
@@ -1543,7 +1545,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     options=_helper_file_choices(_clip_names()), default="Auto",
                     tooltip=(
                         "CLIP for H3 helper passes when the video model is LTX "
-                        "2.5: stills, voices, ControlNet and H3 latent upscaling. "
+                        "2.5: stills, voices and H3 latent upscaling. "
                         "Auto matches an H3 file whose name includes h3 or minimax; "
                         "none disables the helper CLIP."
                     ),
@@ -2206,7 +2208,7 @@ class FilmAuteurStudio(io.ComfyNode):
             # and returns; it does not render.
             blocking_targets = _queue_blocking_targets(
                 action, kwargs, project.get("shots") or [], stored_labels,
-                assets=assets,
+                assets=assets, architecture=models.get("architecture"),
             )
             if blocking_targets:
                 values["prop_stand_ins"] = (
@@ -2530,7 +2532,7 @@ class FilmAuteurStudio(io.ComfyNode):
         blocking_targets = [] if action in ("shots", "render_shots") else (
             _queue_blocking_targets(
                 action, kwargs, project.get("shots") or [], stored_labels,
-                assets=assets,
+                assets=assets, architecture=models.get("architecture"),
             )
         )
         if blocking_targets:
@@ -11269,6 +11271,17 @@ def _h3_transition_mode(mode):
     return "auto"
 
 
+#: ControlNet tab values plus the patch picker. LTX bypasses ControlNet, so
+#: these do not shape an LTX shot's digest.
+_CONTROLNET_RENDER_KEYS = frozenset((
+    "pose_translation_scale", "track_targets", "track_points_per_actor",
+    "include_background_lock_tracks", "include_frame0_composition_guides",
+    "include_canny_edges", "mask_target", "mask_grow_px", "depth_near",
+    "depth_far", "canny_low_threshold", "canny_high_threshold", "strength",
+    "start_percent", "end_percent", "controlnet_file",
+    "enable_controlnet",
+))
+
 _RENDER_SETTING_KEYS = (
     "steps", "sampler_name", "scheduler", "denoise", "context_windows",
     "window_frames", "overlap_frames", "cross_shot_context",
@@ -11295,12 +11308,16 @@ _RENDER_SETTING_KEYS = (
 ) + _POLISH_SETTING_KEYS + _COLOR_SETTING_KEYS
 
 
-def _render_signature(settings, fps, aspect_ratio, megapixels, seed, duration):
+def _render_signature(settings, fps, aspect_ratio, megapixels, seed, duration,
+                      architecture=None):
     values = [
         ("fps", fps), ("aspect_ratio", aspect_ratio), ("megapixels", megapixels),
         ("seed", seed), ("duration", duration),
     ]
+    skip_controlnet = _controlnet_bypassed(settings, architecture)
     for key in _RENDER_SETTING_KEYS:
+        if skip_controlnet and key in _CONTROLNET_RENDER_KEYS:
+            continue
         value = settings.get(key)
         # The picker's new spellings are the same H3 pass: a dissolve stays
         # crossfade, and a timeline-only dip or morph leaves H3 on auto.
@@ -11313,7 +11330,7 @@ def _render_signature(settings, fps, aspect_ratio, megapixels, seed, duration):
 def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_hash,
                         key_hash, audio_signature, settings, fps, aspect_ratio,
                         megapixels, seed, project_path, duration_override=None,
-                        blocking_hash="", chain_hash=""):
+                        blocking_hash="", chain_hash="", architecture=None):
     """What the base H3 pass was made from.
 
     The base pass's own length is used, not the edited timeline length, so
@@ -11339,7 +11356,8 @@ def _shot_render_digest(shot, *, shot_prompt, shot_beats, ref_hash, location_has
     # adding the control does not re-render a whole current film.
     digest = "%s|%s|%s|%s|%s|%s|%s|%s|%s" % (
         shot_prompt, shot_beats, ref_hash, location_hash, key_hash, audio_signature,
-        _render_signature(settings, fps, aspect_ratio, megapixels, seed, base_duration),
+        _render_signature(settings, fps, aspect_ratio, megapixels, seed,
+                          base_duration, architecture=architecture),
         _hash_text(project_path), blocking_hash or "",
     )
     if chain_hash:
@@ -14372,7 +14390,7 @@ def _cross_shot_source(shots, position):
     return None
 
 
-def _render_start_warnings(settings):
+def _render_start_warnings(settings, architecture=None):
     """Settings that will not do what the tab promises, as console warnings.
 
     None of these stops a render: each one is a look the user may want. They
@@ -14407,25 +14425,26 @@ def _render_start_warnings(settings):
             "denoise %.2f on a turbo LoRA starts from a partly noisy frame; "
             "1.0 is the schedule the LoRA was trained for" % denoise
         )
-    control = _controlnet_settings(settings)
-    if control["enable_controlnet"]:
-        if control["strength"] > 0.7:
-            messages.append(
-                "ControlNet strength %.2f holds every frame on the depth pass; "
-                "0.55 still follows blocking and lets the last steps draw light"
-                % control["strength"]
-            )
-        if control["end_percent"] > 0.85:
-            messages.append(
-                "ControlNet applies to %.0f%% of the schedule; past about 55%% "
-                "the control wins over the prompt and the frame stays flat"
-                % (control["end_percent"] * 100.0)
-            )
-        if control["include_canny_edges"]:
-            messages.append(
-                "Include Canny Edges adds line detail to the depth pass; on a "
-                "turbo schedule it renders as a flat drawing"
-            )
+    if not _controlnet_bypassed(settings, architecture):
+        control = _controlnet_settings(settings)
+        if control["enable_controlnet"]:
+            if control["strength"] > 0.7:
+                messages.append(
+                    "ControlNet strength %.2f holds every frame on the depth pass; "
+                    "0.55 still follows blocking and lets the last steps draw light"
+                    % control["strength"]
+                )
+            if control["end_percent"] > 0.85:
+                messages.append(
+                    "ControlNet applies to %.0f%% of the schedule; past about 55%% "
+                    "the control wins over the prompt and the frame stays flat"
+                    % (control["end_percent"] * 100.0)
+                )
+            if control["include_canny_edges"]:
+                messages.append(
+                    "Include Canny Edges adds line detail to the depth pass; on a "
+                    "turbo schedule it renders as a flat drawing"
+                )
     return messages
 
 
@@ -15148,6 +15167,8 @@ def _apply_shot_extension(
     from . import ltx_film
     info = model_info if isinstance(model_info, dict) else {}
     architecture = info.get("architecture") or ltx_film.FAMILY_H3
+    if _controlnet_bypassed(architecture=architecture):
+        controlnet_patch = None
     h3_helper = info.get("h3_helper_model")
     helper_clip = clip
     helper_vae = vae
@@ -15278,25 +15299,6 @@ def _apply_shot_extension(
                 seconds=seconds + _EXTENSION_OVERLAP_SECONDS,
             )
             if control_video is not None:
-                if pass_architecture == ltx_film.FAMILY_LTX:
-                    if h3_helper is None:
-                        raise RuntimeError(
-                            "[FilmAuteurStudio] shot %s %s extension uses "
-                            "ControlNet, which needs an H3 helper model while "
-                            "the video model is LTX 2.5. Select an H3 model in "
-                            "Image Model (H3 only) under Models, or set ControlNet to "
-                            "none." % (shot.get("id"), direction)
-                        )
-                    pass_architecture = ltx_film.FAMILY_H3
-                    pass_model = info.get("h3_helper_shot_model") or h3_helper
-                    _helper_model, pass_clip, pass_vae, pass_audio_vae = (
-                        _studio_h3_helper_resources(
-                            info,
-                            "shot %s %s extension ControlNet pass"
-                            % (shot.get("id"), direction),
-                            audio=True,
-                        )
-                    )
                 pass_model = _apply_shot_controlnet(
                     pass_model, controlnet_patch, pass_vae, control_video, settings,
                 )
@@ -16692,6 +16694,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     from . import ltx_film
     info = model_info if isinstance(model_info, dict) else {}
     main_architecture = info.get("architecture") or ltx_film.FAMILY_H3
+    if _controlnet_bypassed(architecture=main_architecture):
+        # LTX has no ControlNet path yet: bypass the patch and control pass
+        # even when Enable ControlNet is on.
+        controlnet_patch = None
     h3_helper = info.get("h3_helper_model")
     if not ignore_stop and _interrupted():
         print("[FilmAuteurStudio] shot render interrupted before continuity checks")
@@ -16834,7 +16840,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     live_av_latent = None
     live_av_shot = ""
     context_on = bool(settings.get("cross_shot_context", True))
-    for warning in _render_start_warnings(settings):
+    for warning in _render_start_warnings(settings, architecture=main_architecture):
         print("[FilmAuteurStudio] warning: %s" % warning)
     for warning in _shot_room_warnings(shots) + _shot_backdrop_warnings(shots):
         print("[FilmAuteurStudio] warning: %s" % warning)
@@ -17136,6 +17142,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             aspect_ratio=aspect_ratio, megapixels=megapixels, seed=shot_seed,
             project_path=project_path, duration_override=shot_seconds,
             blocking_hash=_shot_blocking_hash(shot), chain_hash=chain_hash,
+            architecture=main_architecture,
         )
         digest = full_digest
         edge_plan = _shot_edge_plan(shot)
@@ -17171,6 +17178,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 project_path=project_path,
                 duration_override=edge_plan["media"],
                 blocking_hash=_shot_blocking_hash(shot), chain_hash=chain_hash,
+                architecture=main_architecture,
             )
             if shot.get("hash") != base_digest:
                 extension_ready = False
@@ -17300,32 +17308,6 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 shot, settings, base_w, base_h, seconds=shot_seconds,
             )
             if control_video is not None:
-                if shot_architecture == ltx_film.FAMILY_LTX:
-                    if h3_helper is None:
-                        raise RuntimeError(
-                            "[FilmAuteurStudio] shot %s uses ControlNet, which "
-                            "needs an H3 helper model while the video model is "
-                            "LTX 2.5. Select an H3 model in Image Model (H3 only) "
-                            "under the Models tab, or set ControlNet to none."
-                            % shot.get("id")
-                        )
-                    shot_architecture = ltx_film.FAMILY_H3
-                    shot_model = info.get("h3_helper_shot_model") or h3_helper
-                    shot_upscale_model = (
-                        info.get("h3_helper_upscale_model") or shot_model
-                    )
-                    _helper_model, shot_clip, shot_vae, shot_audio_vae = (
-                        _studio_h3_helper_resources(
-                            info,
-                            "shot %s ControlNet pass" % shot.get("id"),
-                            audio=True,
-                        )
-                    )
-                    print(
-                        "[FilmAuteurStudio] shot %s routed to the H3 helper "
-                        "model for ControlNet (video model is LTX 2.5)."
-                        % shot.get("id")
-                    )
                 shot_model = _apply_shot_controlnet(
                     shot_model, controlnet_patch, shot_vae, control_video, settings,
                 )
@@ -27733,6 +27715,38 @@ def _controlnet_settings(settings):
     }
 
 
+def _forced_model_family(settings):
+    """The family Model Type forces, or None when Auto lets the file decide."""
+    from . import ltx_film
+    settings = settings if isinstance(settings, dict) else {}
+    setting = str(settings.get("model_type") or "Auto").strip()
+    key = re.sub(r"[^a-z0-9]+", "-", setting.lower()).strip("-")
+    if key in ("ltxv", "ltx", "ltx-2-5", "ltx2-5"):
+        return ltx_film.FAMILY_LTX
+    if key in ("minimax-h3", "minimax", "h3"):
+        return ltx_film.FAMILY_H3
+    return None
+
+
+def _selected_model_family(settings):
+    """The selected video family when the settings alone can tell it."""
+    settings = settings if isinstance(settings, dict) else {}
+    forced = _forced_model_family(settings)
+    if forced is not None:
+        return forced
+    from . import ltx_film
+    return ltx_film.model_family_from_name(settings.get("video_model"))
+
+
+def _controlnet_bypassed(settings=None, architecture=None):
+    """True when LTX is selected: LTX has no ControlNet path yet."""
+    if architecture is not None:
+        return str(architecture).strip().lower() in (
+            "ltx", "ltx_2_5", "ltx-2.5",
+        )
+    return _selected_model_family(settings) == "ltx_2_5"
+
+
 def _blocking_needs_upgrade(blocking):
     """True when a generated setup predates the current builder.
 
@@ -27789,17 +27803,21 @@ def _blocking_missing_location_backdrop(shot, blocking, assets):
     )
 
 
-def _queue_blocking_targets(action, settings, shots, stored=None, assets=None):
+def _queue_blocking_targets(action, settings, shots, stored=None, assets=None,
+                            architecture=None):
     """The shots a whole-film queue must stage before it renders them.
 
     Blocking is built by the Blocking tab and by a Queue all with Enable
     ControlNet on. That queue fills only the shots that have no setup yet: a
     saved setup, generated or edited, is never restaged. Write, Re-plan and
-    every other action return no shots.
+    every other action return no shots. LTX shots bypass ControlNet, so an LTX
+    run stages no setups.
     """
     if str(action or "").strip().lower() not in (
         "inspect", "render", "blocking", "blocking_build",
     ):
+        return []
+    if _controlnet_bypassed(settings, architecture):
         return []
     if not _controlnet_settings(settings).get("enable_controlnet"):
         return []
@@ -27957,13 +27975,7 @@ def _resolve_studio_models(settings, with_controlnet=True):
     # the loader's clip type; when a file has no family token, the loaded model
     # itself is inspected and an LTX model is reloaded with the LTX clip type;
     # unknown models stay on the H3 path.
-    model_type_setting = str(settings.get("model_type") or "Auto").strip()
-    model_type_key = re.sub(r"[^a-z0-9]+", "-", model_type_setting.lower()).strip("-")
-    forced_family = None
-    if model_type_key in ("ltxv", "ltx", "ltx-2-5", "ltx2-5"):
-        forced_family = ltx_film.FAMILY_LTX
-    elif model_type_key in ("minimax-h3", "minimax", "h3"):
-        forced_family = ltx_film.FAMILY_H3
+    forced_family = _forced_model_family(settings)
     if forced_family == ltx_film.FAMILY_LTX:
         loader_model_type = "ltxv"
     elif forced_family == ltx_film.FAMILY_H3:
@@ -28204,6 +28216,11 @@ def _resolve_studio_models(settings, with_controlnet=True):
                 helper_vae = loaded_vae
             if load_audio_name != "none":
                 helper_audio_vae = loaded_audio
+    controlnet_bypassed = _controlnet_bypassed(architecture=architecture)
+    if (with_controlnet and controlnet_bypassed
+            and str(settings.get("controlnet_file") or "").strip().lower()
+            not in ("", "none")):
+        print("[FilmAuteurStudio] LTX 2.5 selected: ControlNet is bypassed.")
     result = {
         "model": shot_model,
         "image_model": (
@@ -28234,7 +28251,7 @@ def _resolve_studio_models(settings, with_controlnet=True):
         "audio_vae": audio_vae,
         "controlnet_patch": (
             _load_model_patch(settings.get("controlnet_file"))
-            if with_controlnet else None
+            if with_controlnet and not controlnet_bypassed else None
         ),
     }
     _MODEL_CACHE.clear()

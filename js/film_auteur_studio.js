@@ -1154,7 +1154,8 @@ const TAB_HELP = {
     summary: "Shape the Blocking control video and how the Fun ControlNet applies to it.",
     points: [
       "These settings apply only when a ControlNet (model_patches) (H3 only) file is chosen on the Models tab and Enable ControlNet is on; without either, Blocking still renders, with no control pass.",
-      "Enable ControlNet is on by default. Turn it off to render every shot without the Blocking pass and the patch, while these values stay as you set them.",
+      "LTX 2.5 bypasses ControlNet, whether Enable ControlNet is on or off. LTX shots render without the control pass or the patch.",
+      "Enable ControlNet is on by default. Turn it off to render every H3 shot without the Blocking pass and the patch, while these values stay as you set them.",
       "Pose Translation Scale follows how far tracked actors travel along their Blocking action paths.",
       "Track Targets picks every actor or only the primary actor; Track Points per Actor keeps that move horizontal or also follows crouches and jumps.",
       "Background Lock Tracks keeps the camera's authored move; turn it off to scale the camera with the actors.",
@@ -5575,6 +5576,19 @@ function queueToggleEnabled(node, name, fallback = true) {
   return Boolean(value);
 }
 
+// LTX has no ControlNet path yet, so an LTX run skips the camera setup stage
+// in Queue all, just like an H3 run with Enable ControlNet off. Mirror the
+// backend's Model Type override and LTX filename tokens.
+function queueModelIsLtx(node) {
+  const typeText = String(widget(node, "model_type")?.value ?? "Auto")
+    .trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  if (["ltxv", "ltx", "ltx-2-5", "ltx2-5"].includes(typeText)) return true;
+  if (["minimax-h3", "minimax", "h3"].includes(typeText)) return false;
+  const name = String(widget(node, "video_model")?.value ?? "")
+    .replace(/\\/g, "/").toLowerCase();
+  return /(ltx|lightricks|ltxav)/.test(name);
+}
+
 function queueEntryName(line) {
   let text = String(line ?? "").trim().replace(/^\|+|\|+$/g, "").trim();
   for (const prefix of QUEUE_ENTRY_NAME_PREFIXES) {
@@ -5936,7 +5950,8 @@ function queueAllStagesForProject(node) {
   if ((mode === "keyframes" || mode === "all") && queueStoryboardsMissing(project, assets)) {
     stages.push({ action: "storyboards", label: "Storyboards" });
   }
-  if (queueToggleEnabled(node, "enable_controlnet", true)
+  if (!queueModelIsLtx(node)
+      && queueToggleEnabled(node, "enable_controlnet", true)
       && queueBlockingMissing(project, assets)) {
     stages.push({ action: "blocking", label: "Camera setups" });
   }
@@ -18175,6 +18190,7 @@ export {
   nextQueueLabel,
   markQueuedRunRunning,
   queueBlockingRegenerate,
+  queueModelIsLtx,
   queueAllStages,
   queueAllStagesForProject,
   cancelQueuedTask,
