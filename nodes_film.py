@@ -2383,6 +2383,89 @@ def _cite_prose_subjects(selected_shot, definitions_block):
     return text
 
 
+_SOUNDSCAPE_SHOT_LINE = re.compile(
+    r"^\s*Shot\s+(\d+)\s*[:\-\u2013\u2014]\s*(.*?)\s*$",
+    re.IGNORECASE,
+)
+_GENERIC_SOUNDSCAPE_RE = re.compile(
+    r"\bname\s+room\s+tone\b|\bconcrete\s+foley\s+sounds\s+tied\b|"
+    r"\bsuch\s+as\s+footsteps\b",
+    re.IGNORECASE,
+)
+
+
+def _tagged_soundscape_entries(body):
+    """[(shot_number, soundscape_text)] for per-shot lines in an audio section."""
+    entries = []
+    for line in str(body or "").splitlines():
+        match = _SOUNDSCAPE_SHOT_LINE.match(line)
+        if match:
+            entries.append((int(match.group(1)), match.group(2).strip()))
+    return entries
+
+
+def _shot_soundscape_body(body, shot_number):
+    """This shot's own soundscape from tagged lines, or None for a shared line."""
+    entries = _tagged_soundscape_entries(body)
+    if not entries:
+        return None
+    try:
+        wanted = int(shot_number)
+    except (TypeError, ValueError):
+        return None
+    for number, text in entries:
+        if number == wanted:
+            return text or "Diegetic sounds only: quiet room tone."
+    return "Diegetic sounds only: quiet room tone."
+
+
+def _shots_soundscape_body(body, shot_numbers):
+    """Merge the selected shots' tagged soundscapes, or None for a shared line."""
+    entries = _tagged_soundscape_entries(body)
+    if not entries:
+        return None
+    wanted = set()
+    for number in shot_numbers or ():
+        try:
+            wanted.add(int(number))
+        except (TypeError, ValueError):
+            continue
+    chosen = [text for number, text in entries if number in wanted]
+    if not chosen:
+        chosen = [text for _number, text in entries]
+    merged = []
+    had_room_tone = False
+    for text in chosen:
+        text = str(text or "").strip()
+        text = re.sub(r"^Diegetic sounds only:\s*", "", text, flags=re.IGNORECASE)
+        if re.search(r",?\s*quiet\s+room\s+tone\b\.?\s*$", text, flags=re.IGNORECASE):
+            had_room_tone = True
+            text = re.sub(r",?\s*quiet\s+room\s+tone\b\.?\s*$", "", text,
+                          flags=re.IGNORECASE).strip(" .,;:")
+        if text:
+            merged.append(text)
+    if had_room_tone:
+        merged.append("quiet room tone")
+    return "Diegetic sounds only: " + "; ".join(merged) + "." if merged else (
+        "Diegetic sounds only: quiet room tone."
+    )
+
+
+def _derived_soundscape_for_text(text):
+    """Derive one shot's diegetic Foley line from its visible action."""
+    try:
+        from .nodes_writing import _shot_foley_soundscape
+    except Exception:
+        try:
+            from nodes_writing import _shot_foley_soundscape
+        except Exception:
+            return ""
+    try:
+        return _shot_foley_soundscape({"action": str(text or "")})
+    except Exception:
+        return ""
+
+
 def _prompt_for_shot(prompt, shot_number, extra_text=""):
     """Keep shared identities/style/audio and only this shot's action description."""
     text = prompt or ""
@@ -2452,7 +2535,19 @@ def _prompt_for_shot(prompt, shot_number, extra_text=""):
             retention = _retention_section(filtered)
             if retention:
                 shared_parts.append(retention)
-        elif name in {"overall_soundscape", "non_diegetic_music"}:
+        elif name == "overall_soundscape":
+            body = text[header.end():next_end].strip()
+            selected = _shot_soundscape_body(body, shot_number)
+            if selected is not None:
+                shared_parts.append("overall_soundscape:\n" + selected)
+            elif _GENERIC_SOUNDSCAPE_RE.search(body):
+                derived = _derived_soundscape_for_text(selected_shot)
+                shared_parts.append(
+                    "overall_soundscape:\n" + (derived or body)
+                )
+            else:
+                shared_parts.append(text[header.start():next_end].strip())
+        elif name == "non_diegetic_music":
             shared_parts.append(text[header.start():next_end].strip())
 
     style = text[integrated_header.end():shot_headers[0].start()].strip()
@@ -2538,7 +2633,19 @@ def _prompt_for_shots(prompt, shot_numbers, extra_text=""):
             retention = _retention_section(filtered)
             if retention:
                 shared_parts.append(retention)
-        elif name in {"overall_soundscape", "non_diegetic_music"}:
+        elif name == "overall_soundscape":
+            body = text[header.end():next_end].strip()
+            selected = _shots_soundscape_body(body, wanted)
+            if selected is not None:
+                shared_parts.append("overall_soundscape:\n" + selected)
+            elif _GENERIC_SOUNDSCAPE_RE.search(body):
+                derived = _derived_soundscape_for_text(selected_text)
+                shared_parts.append(
+                    "overall_soundscape:\n" + (derived or body)
+                )
+            else:
+                shared_parts.append(text[header.start():next_end].strip())
+        elif name == "non_diegetic_music":
             shared_parts.append(text[header.start():next_end].strip())
     style = text[integrated_header.end():shot_headers[0].start()].strip()
     if style:
@@ -10784,10 +10891,46 @@ class H3UpscaleEngine:
         decoded = normalize_decoded(vae.decode(video_samples))
         return decoded.to(device=image.device, dtype=torch.float32)
 
+    @staticmethod
+    def _audio_latent_for_window(audio_latent, first, last, total_frames):
+        """The base audio latent that matches one temporal pixel window.
+
+        H3's audio latent runs at 40 Hz along its last axis while the video
+        window is in pixel frames on the 24 fps timeline. The slice mirrors
+        `_slice_window`: the start is converted from the window's first frame,
+        the length from the window span, and the final window keeps any tail
+        the base audio latent carries.
+        """
+        if audio_latent is None:
+            return None
+        shape = tuple(getattr(audio_latent, "shape", ()) or ())
+        if len(shape) != 4 or int(shape[1]) != 32:
+            return None
+        total_frames = max(1, int(total_frames))
+        first = max(0, min(int(first), total_frames))
+        last = max(first, min(int(last), total_frames))
+        if last <= first:
+            return None
+        total_audio = int(shape[-1])
+        start = frames_to_audio_latents(first)
+        length = frames_to_audio_latents(last - first)
+        end = total_audio if last >= total_frames else min(total_audio, start + length)
+        if start >= end:
+            return None
+        return audio_latent[..., start:end]
+
     def _diffuse_sequence(self, vae, model, positive, negative, images, steps, cfg, sampler_name, scheduler,
                           denoise, seed, noise_offset=0.0, pin_frames=0,
-                          conditioning_tile=None, pad_short_decode=False):
-        """Diffuse an IMAGE batch as one temporal sequence; images are [T,H,W,C]."""
+                          conditioning_tile=None, pad_short_decode=False,
+                          audio_latent=None):
+        """Diffuse an IMAGE batch as one temporal sequence; images are [T,H,W,C].
+
+        When `audio_latent` is given, the sampler runs jointly on the resized
+        video and that fixed base audio stream: the audio mask is zero so the
+        sampler can condition on the speech the base video was synced to
+        without changing it. The caller muxes the original audio as the final
+        track; only the sampled video stream is returned here.
+        """
         seed = int(seed) & 0xffffffffffffffff
         frame_count = images.shape[0]
         latent = vae.encode(images[..., :3])
@@ -10850,25 +10993,76 @@ class H3UpscaleEngine:
                 offset[:, :, :pin_latents] = 0.0
             latent_samples = latent_samples + offset
 
-        # Keep the dummy audio stream at the H3 still-image/audio-free default;
-        # the issue here is the mismatched visual conditioning rows, not audio.
+        # Use the base-sampled audio stream as a fixed joint-AV anchor when one
+        # was saved with the shot. Without one, keep the dummy audio stream at
+        # the H3 still-image/audio-free default.
+        audio_anchor = None
+        if audio_latent is not None:
+            try:
+                candidate = (audio_latent.detach()
+                             if callable(getattr(audio_latent, "detach", None))
+                             else audio_latent)
+                shape = tuple(getattr(candidate, "shape", ()) or ())
+                if len(shape) == 4 and int(shape[1]) == 32 and int(shape[0]) >= 1:
+                    want_audio_t = frames_to_audio_latents(int(frame_count))
+                    if int(shape[-1]) > want_audio_t:
+                        candidate = candidate[..., :want_audio_t]
+                    elif int(shape[-1]) < want_audio_t:
+                        pad = want_audio_t - int(shape[-1])
+                        candidate = torch.nn.functional.pad(candidate, (0, pad))
+                    if int(candidate.shape[0]) != int(latent_samples.shape[0]):
+                        candidate = candidate[:1].expand(
+                            int(latent_samples.shape[0]), -1, -1, -1,
+                        )
+                    move = getattr(candidate, "to", None)
+                    if callable(move):
+                        candidate = move(
+                            device=latent_samples.device,
+                            dtype=latent_samples.dtype,
+                        )
+                    if callable(getattr(candidate, "contiguous", None)):
+                        candidate = candidate.contiguous()
+                    audio_anchor = candidate
+                    logger.info(
+                        "[H3 Upscale] audio anchor: sampling jointly with the base "
+                        "audio stream, kept fixed (%d latent step(s) for %d frame(s))",
+                        int(audio_anchor.shape[-1]), int(frame_count),
+                    )
+                else:
+                    logger.warning(
+                        "[H3 Upscale] audio anchor has shape %s; expected [B,32,2,T]; "
+                        "sampling with the dummy audio stream instead",
+                        tuple(shape),
+                    )
+            except Exception as error:
+                logger.warning(
+                    "[H3 Upscale] could not prepare the audio anchor (%s); "
+                    "sampling with the dummy audio stream instead", error,
+                )
+                audio_anchor = None
         audio_dummy = latent_samples.new_zeros((1, 32, 2, 65))
+        audio_stream = audio_anchor if audio_anchor is not None else audio_dummy
         denoise_mask = None
-        if pin_latents > 0:
+        if pin_latents > 0 or audio_anchor is not None:
             video_mask = latent_samples.new_ones(
                 (1, 1, latent_frame_count, latent_samples.shape[3], latent_samples.shape[4])
             )
-            video_mask[:, :, :pin_latents] = 0.0
-            # The dummy audio stream has nothing to continue, so it is pinned whole.
-            audio_mask = audio_dummy.new_zeros((1, 1) + tuple(audio_dummy.shape[2:]))
+            if pin_latents > 0:
+                video_mask[:, :, :pin_latents] = 0.0
+            # A real base audio stream is held fixed for the whole window; the
+            # dummy stream has nothing to continue, so it is pinned whole too.
+            audio_mask = latent_samples.new_zeros(
+                (int(audio_stream.shape[0]), 1,
+                 int(audio_stream.shape[2]), int(audio_stream.shape[3]))
+            )
             if hasattr(comfy, "nested_tensor") and hasattr(comfy.nested_tensor, "NestedTensor"):
                 denoise_mask = comfy.nested_tensor.NestedTensor((video_mask, audio_mask))
             else:
                 denoise_mask = (video_mask, audio_mask)
         if hasattr(comfy, "nested_tensor") and hasattr(comfy.nested_tensor, "NestedTensor"):
-            latent_samples = comfy.nested_tensor.NestedTensor((latent_samples, audio_dummy))
+            latent_samples = comfy.nested_tensor.NestedTensor((latent_samples, audio_stream))
         else:
-            latent_samples = (latent_samples, audio_dummy)
+            latent_samples = (latent_samples, audio_stream)
 
         noise = comfy.sample.prepare_noise(latent_samples, seed)
 
@@ -10956,7 +11150,7 @@ class H3UpscaleEngine:
                              scheduler, denoise, seed, latent_noise_offset, lock_scale,
                              t_mix, t_edge, t_detail, align_to_source, tile_diffusion,
                              pin_frames=0, temporal_window=0, temporal_overlap=0,
-                             temporal_overlap_after=None):
+                             temporal_overlap_after=None, audio_latent=None):
         """Diffuse the clip one temporal window at a time.
 
         Each window is a separate sampler run over `temporal_window` frames plus context on each
@@ -10980,6 +11174,7 @@ class H3UpscaleEngine:
                 tile_padding, steps, cfg, sampler_name, scheduler, denoise, seed,
                 latent_noise_offset, lock_scale, t_mix, t_edge, t_detail,
                 align_to_source, tile_diffusion, pin_frames=pin_frames,
+                audio_latent=audio_latent,
             )
         before = max(0, min(int(temporal_overlap or 0), window))
         after = (before if temporal_overlap_after is None
@@ -11015,12 +11210,17 @@ class H3UpscaleEngine:
                     )
                     pin = have
             made += 1
+            window_audio = (
+                self._audio_latent_for_window(
+                    audio_latent, first, last, frame_count,
+                ) if audio_latent is not None else None
+            )
             part = self._upscale_video_batch_window(
                 source, vae, model, positive, negative, tile_width,
                 tile_height, tile_padding, steps, cfg, sampler_name, scheduler,
                 denoise, seed, latent_noise_offset, lock_scale, t_mix,
                 t_edge, t_detail, align_to_source, tile_diffusion,
-                pin_frames=pin,
+                pin_frames=pin, audio_latent=window_audio,
             )
             logger.info(
                 "[H3 Upscale] latent diffusion window %d: frames %d-%d of %d, "
@@ -11045,7 +11245,7 @@ class H3UpscaleEngine:
                                     sampler_name, scheduler, denoise, seed,
                                     latent_noise_offset, lock_scale, t_mix, t_edge,
                                     t_detail, align_to_source, tile_diffusion,
-                                    pin_frames=0):
+                                    pin_frames=0, audio_latent=None):
         """Run matching spatial tiles across every frame in one temporal H3 diffusion call."""
         frame_count, target_h, target_w, channels = images.shape
         if denoise < 0.01 or not tile_diffusion:
@@ -11071,7 +11271,7 @@ class H3UpscaleEngine:
                     sampler_name, scheduler, denoise, seed + tile_index,
                     noise_offset=latent_noise_offset, pin_frames=pin_frames,
                     conditioning_tile=(y1, y2, x1, x2, target_h, target_w),
-                    pad_short_decode=True,
+                    pad_short_decode=True, audio_latent=audio_latent,
                 )
                 tile_index += 1
                 if decoded_sequence.shape[1:3] != (curr_h, curr_w):
@@ -12410,6 +12610,10 @@ class H3UpscaleEngine:
                 window = image[start:end]
             part = dict(kwargs)
             part["image"] = window
+            if part.get("audio_latent") is not None:
+                part["audio_latent"] = H3UpscaleEngine._audio_latent_for_window(
+                    part["audio_latent"], start, end, frame_count,
+                )
             if segments:
                 # One pixel render per segment; the writing stays out here.
                 part["h3_upscale_mode"] = "pixel"
@@ -13014,6 +13218,7 @@ class H3UpscaleEngine:
         latent_noise_offset: float = 0.0, tone_lock: float = 1.0, sam3_prompt: str = "head", face_structure_lock: float = 0.8, reference_pose_match: bool = True, reference_flow_align: bool = True, face_chroma_lock: float = 0.9, face_seamless_blend: bool = True, frontal_only_threshold: float = 0.0, locks_follow_denoise: bool = True, redraw_only: bool = False, align_to_source: bool = True, chroma_lock: float = 0.9, edge_protect: float = 0.85, diffusion_mix: float = 1.0,
         latent_segment_upscale: bool = False,
         latent_window_frames="auto", latent_overlap_frames="auto",
+        audio_latent=None,
         **kwargs
     ):
         # H3 tile diffusion always runs without guidance (cfg 1.0) and the node has no
@@ -13152,6 +13357,7 @@ class H3UpscaleEngine:
                 pin_frames=pin_frames,
                 temporal_window=diffusion_window, temporal_overlap=diffusion_overlap,
                 temporal_overlap_after=diffusion_overlap_after,
+                audio_latent=audio_latent,
             )
         else:
             output_batch = []

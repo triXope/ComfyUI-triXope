@@ -900,7 +900,11 @@ PLATE_BACKDROP = ("a seamless mid-grey studio backdrop (18% reflectance neutral 
 
 # Shared blocks of the shot list: they ride in every shot of the Film Auteur (H3) node.
 SHOT_LIST_STYLE = "A cinematic live-action film with motivated, naturalistic lighting and a controlled color grade."
-SHOT_LIST_SOUNDSCAPE = "Natural ambient sound that fits each environment."
+# Shot audio is diegetic room tone and Foley tied to each shot's own action; the
+# shot list pairs it with non_diegetic_music: N/A so the video model does not
+# need to invent a score. This quiet fallback is used only when a shot has no
+# action from which concrete Foley can be derived.
+SHOT_LIST_SOUNDSCAPE = "Diegetic sounds only: quiet room tone."
 
 # Visual style presets for the shot list. Each value is the COMPLETE look wording: it is
 # emitted once at the head of integrated_multimodal_description, which the Film Auteur (H3)
@@ -2190,10 +2194,11 @@ Every reference asset was generated in this fixed order and is cited by its EXAC
 16. Continuous Runs: a continuous run in one place opens on its widest useful shot and, when possible, ends on a wide view that shows people and props. Close-ups happen inside the run. A new place or a clear time jump gets a hard cut and its own opening picture; never insert a separately staged shot into the middle of a continuous run.
 17. Camera Language Precision: use formal camera operations (Zoom In/Out, Push In/Pull Out, Pan Left/Right, Truck Left/Right, Tilt Up/Down, Pedestal Up/Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly/Strongly, POV, Roll Clockwise/Counterclockwise) as [Motion Type] + [Amplitude] + [Speed], plus shot size and angle. For a static shot, explicitly state the framing constraint. Never let a shot repeat the previous shot's shot size AND angle: change at least one of them, either one full size step (e.g. medium shot to close-up) or at least 30 degrees of angle (e.g. eye-level to low angle or over-the-shoulder), and name both in literal, comparable words. Cross the cut on the same side of the action line so screen direction never mirrors. Target aspect ratio is @@ASPECT@@.
 18. Dynamic Shot Duration: set `duration_seconds` to an integer of at least @@MIN@@ seconds, proportional to the visual action and spoken dialogue. There is no maximum duration; do not truncate a shot or dialogue to fit a time cap. Target roughly 60 seconds per formatted screenplay page (about 55 screenplay lines), with dialogue paced at a natural speaking rate and holds/actions allowed time as needed.
+19. Diegetic Soundscape: write `soundscape` as one short sentence naming ONLY the diegetic room tone and concrete Foley sounds this shot's own visible action makes (e.g. footsteps on a wooden floor, a cup clicking onto a table, rain tapping on window glass, quiet room tone). Tie every sound to this shot's own on-screen action; never reuse one generic sound line across shots; never include music, score, soundtrack, narration or sounds with no on-screen source.
 
 # Output Format (STRICT)
 Output EXACTLY ONE single-line JSON object per shot, in screenplay order, and nothing else:
-{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<observable action with spatial placements, verbatim dialogue and quoted on-screen text>", "continuity": "FIXED: <...> VARIABLE: <...>"}
+{"shot": <INTEGER starting at 1>, "location": "<EXACT LOCATION NAME or empty string>", "characters": ["<EXACT NAME>", ...], "props": ["<EXACT NAME>", ...], "camera": "<formal camera operation + shot size + angle>", "source_blocks": [<one or more local source-block IDs>], "duration_seconds": <INTEGER >= @@MIN@@>, "action": "<observable action with spatial placements, verbatim dialogue and quoted on-screen text>", "continuity": "FIXED: <...> VARIABLE: <...>", "soundscape": "<diegetic room tone and concrete Foley sounds tied to this shot's own action; no music>"}
 - One object per line, valid JSON, no trailing commas, no markdown code fences, no commentary.
 - Source blocks are numbered and tagged ACTION, DIALOGUE, SCENE_HEADING, CHARACTER, PARENTHETICAL, TRANSITION or SHOT_HEADER. Scene headings, character cues and parentheticals provide context; do not create a shot for each such line. Every ACTION block and DIALOGUE block must be covered by one or more shots, with exact spoken dialogue preserved verbatim. Usually use one visual beat per short action paragraph; split only when a paragraph contains distinct sequential visual beats. A shot may cover several consecutive dialogue blocks in the same continuous exchange; dialogue lines do not dictate camera cuts. Use `source_blocks` to list every covered local block ID.
 - Complete the whole current screenplay page before moving to the next page. Never omit or truncate script content.
@@ -3965,8 +3970,503 @@ def _shot_names_character(shot, rx, lookup):
     return any(a.get("kind") == KIND_CHARACTER for a in found.values())
 
 
+_DIEGETIC_SOUNDSCAPE_PREFIX = "Diegetic sounds only: "
+
+
+def _diegetic_soundscape_text(value, fallback="quiet room tone"):
+    """Normalise one shot's soundscape to diegetic-only wording with a final stop."""
+    text = _collapse(value).strip(" .,;:")
+    if re.match(r"^diegetic sounds only\b", text, re.IGNORECASE):
+        if ":" in text:
+            head, _, rest = text.partition(":")
+            prefix = ((head.strip() + ": ") if head.strip()
+                      else _DIEGETIC_SOUNDSCAPE_PREFIX)
+            text = rest.strip()
+        else:
+            prefix = _DIEGETIC_SOUNDSCAPE_PREFIX
+            text = re.sub(r"^diegetic sounds only\s*", "", text,
+                          flags=re.IGNORECASE).strip()
+    else:
+        prefix = _DIEGETIC_SOUNDSCAPE_PREFIX
+    text = text or _collapse(fallback) or "quiet room tone"
+    return prefix + text.strip(" .,;:") + "."
+
+
+def _shot_foley_cues(action, heading=""):
+    """Concrete diegetic Foley cues drawn from one shot's own visible action."""
+    text = _collapse(action)
+    low = text.casefold()
+    place = _collapse(heading).casefold()
+    where = (low + " " + place).strip()
+    cues = []
+    seen = set()
+
+    def add(position, phrase):
+        phrase = _collapse(phrase).strip(" .,;:")
+        key = phrase.casefold()
+        if not phrase or key in seen:
+            return
+        seen.add(key)
+        cues.append((position if isinstance(position, int) else 0, phrase))
+
+    step = re.search(
+        r"\b(?:walks?|walking|walked|paces?|pacing|paced|strides?|striding|"
+        r"strode|runs?|running|hurries|hurrying|hurried|rushes?|rushing|"
+        r"rushed|crosses?|crossing|crossed|enters?|entering|entered|exits?|"
+        r"exiting|exited|approaches?|approaching|approached|climbs?|climbing|"
+        r"climbed|descends?|descending|descended|tiptoes?|tiptoeing|marches?|"
+        r"marching|stomps?|stomping|shuffles?|shuffling|wanders?|wandering|"
+        r"footsteps?)\b",
+        low,
+    )
+    if step:
+        phrase = "footsteps"
+        for pattern, candidate in (
+            (r"\b(?:stairs?|staircase|stairwell)\b", "footsteps on the stairs"),
+            (r"\bgravel\b", "footsteps crunch on gravel"),
+            (r"\bsnow\b", "footsteps crunch in the snow"),
+            (r"\bgrass\b", "footsteps brush through the grass"),
+            (r"\bmud\b", "footsteps squelch through the mud"),
+            (r"\bsand\b", "footsteps on the sand"),
+            (r"\b(?:pavement|sidewalk)\b", "footsteps on the pavement"),
+            (r"\b(?:street|road|asphalt)\b", "footsteps on the road"),
+            (r"\b(?:tiles?|linoleum)\b", "footsteps on the tile"),
+            (r"\b(?:wooden floor|wood floor|floorboards?|boards?)\b",
+             "footsteps on the wooden floor"),
+            (r"\bconcrete\b", "footsteps on concrete"),
+        ):
+            if re.search(pattern, where):
+                phrase = candidate
+                break
+        if phrase == "footsteps" and re.match(r"\s*(?:INT|I/E)", place):
+            phrase = "footsteps on the floor"
+        add(step.start(), phrase)
+
+    rain = re.search(r"\brain(?:s|drops?|water|storm)?\b|\braining\b", low)
+    if rain:
+        if re.search(r"\b(?:windscreen|windshield)\b", where):
+            phrase = "rain drums on the windscreen"
+        elif re.search(r"\b(?:window|windowpane|glass|pane)\b", where):
+            phrase = "rain taps on the window glass"
+        elif re.search(r"\broof(?:s|top)?\b", where):
+            phrase = "rain drums on the roof"
+        elif re.search(r"\b(?:pavement|sidewalk|street|road|ground|asphalt)\b", where):
+            surface = next(
+                (name for name in ("pavement", "sidewalk", "street", "road", "ground")
+                 if re.search(r"\b" + name + r"\b", where)),
+                "ground",
+            )
+            phrase = "rain patters on the " + surface
+        elif re.search(r"\b(?:leaves|trees|foliage|branches)\b", where):
+            phrase = "rain patters on the leaves"
+        elif re.search(r"\b(?:car|truck|van|taxi|bus)\b", where):
+            phrase = "rain drums on the car roof"
+        else:
+            phrase = "rain falls steadily"
+        add(rain.start(), phrase)
+
+    utensils = re.search(
+        r"\b(cutlery|forks?|knives|knife|spoons?|chopsticks)\b", low
+    )
+    utensil_phrase = ""
+    if utensils:
+        noun = utensils.group(1).casefold()
+        if noun == "knives":
+            noun = "knife"
+        surface = next(
+            (name for name in ("plate", "dish", "bowl", "table", "counter",
+                               "desk", "tray", "sink")
+             if re.search(r"\b" + name + r"\b", low)),
+            "",
+        )
+        if re.search(r"\b(?:stir|stirs|stirring|stirred)\b", low) and re.search(
+            r"\b(?:cup|mug|glass|bowl|pot|pan)\b", low
+        ):
+            phrase = "spoon clinks against a cup as it stirs"
+        elif noun == "cutlery":
+            if surface in ("plate", "dish", "bowl"):
+                phrase = "cutlery clinks against the " + surface
+            elif surface:
+                phrase = "cutlery clinks onto the " + surface
+            else:
+                phrase = "cutlery clinks"
+        elif surface in ("plate", "dish", "bowl"):
+            phrase = noun + " clinks against the " + surface
+        elif surface:
+            phrase = noun + " clinks onto the " + surface
+        else:
+            phrase = noun + " clinks"
+        utensil_phrase = phrase
+        add(utensils.start(), phrase)
+
+    cup = re.search(
+        r"\b(cups?|mugs?|glasses|teacups?|goblets?|bottles?|flasks?|jars?)\b", low
+    )
+    if cup:
+        forms = {
+            "cups": "cup", "mugs": "mug", "glasses": "glass",
+            "teacups": "teacup", "goblets": "goblet", "bottles": "bottle",
+            "flasks": "flask", "jars": "jar",
+        }
+        noun = cup.group(1).casefold()
+        noun = forms.get(noun, noun)
+        surface = next(
+            (name for name in ("table", "counter", "desk", "shelf", "saucer",
+                               "tray", "floor", "sink")
+             if re.search(r"\b" + name + r"\b", low)),
+            "",
+        )
+        phrase = ""
+        if re.search(r"\b(?:stir|stirs|stirring|stirred)\b", low):
+            phrase = "spoon clinks against the " + noun
+        elif re.search(
+            r"\b(?:pour|pours|pouring|poured|fill|fills|filling|filled)\b", low
+        ):
+            phrase = "liquid pours into the " + noun
+        elif re.search(
+            r"\b(?:put|puts|putting|set|sets|setting|place|places|placing|"
+            r"rest|rests|resting|drop|drops|dropping|land|lands|landing|"
+            r"clink|clinks|clinking|tap|taps|tapping)\b", low
+        ):
+            phrase = noun + ((" clinks onto the " + surface) if surface
+                             else " clinks down")
+        elif re.search(
+            r"\b(?:lift|lifts|lifting|lifted|pick|picks|picking|picked|"
+            r"raise|raises|raising|raised|grab|grabs|grabbing|grabbed|"
+            r"snatch|snatches|snatching|snatched|take|takes|taking|took)\b",
+            low,
+        ):
+            phrase = noun + ((" scrapes softly on the " + surface) if surface
+                             else " scrapes softly")
+        if phrase:
+            add(cup.start(), phrase)
+
+    dishes = re.search(
+        r"\b(plates?|saucers?|bowls?|dishes|dish|trays?|pans?|pots?)\b", low
+    )
+    if (dishes and not (cup and cup.start() == dishes.start())
+            and not (utensil_phrase and any(
+                word in utensil_phrase for word in ("plate", "dish", "bowl")
+            ))):
+        if re.search(
+            r"\b(?:set|sets|put|puts|place|places|stack|stacks|stacking|"
+            r"drop|drops|clatter|clatters|clattering|wash|washes|washing|"
+            r"scrub|scrubs|scrape|scrapes|lift|lifts|pick|picks|carry|carries)\b",
+            low,
+        ):
+            forms = {
+                "plates": "plate", "saucers": "saucer", "bowls": "bowl",
+                "dishes": "dish", "trays": "tray", "pans": "pan", "pots": "pot",
+            }
+            noun = dishes.group(1).casefold()
+            noun = forms.get(noun, noun)
+            surface = next(
+                (name for name in ("table", "counter", "desk", "shelf",
+                                   "tray", "sink")
+                 if re.search(r"\b" + name + r"\b", low)),
+                "",
+            )
+            phrase = noun + ((" clatters onto the " + surface) if surface
+                             else " clatters")
+            add(dishes.start(), phrase)
+
+    door = re.search(r"\bdoors?\b", low)
+    if door:
+        if re.search(r"\b(?:slams?|slammed|slamming)\b", low):
+            add(door.start(), "door slams")
+        elif re.search(r"\b(?:opens?|opened|opening)\b", low):
+            add(door.start(), "door creaks open")
+        elif re.search(r"\b(?:closes?|closed|closing|shuts?|shutting)\b", low):
+            add(door.start(), "door closes with a click")
+        elif re.search(r"\b(?:creaks?|creaked|creaking)\b", low):
+            add(door.start(), "door creaks")
+        elif re.search(r"\b(?:knocks?|knocked|knocking)\b", low):
+            add(door.start(), "knuckles knock on the door")
+    elif re.search(r"\b(?:knocks?|knocked|knocking|raps?|rapped|rapping)\b", low):
+        knock = re.search(
+            r"\b(?:knocks?|knocked|knocking|raps?|rapped|rapping)\b", low
+        )
+        add(knock.start(), "knuckles knock on the door")
+
+    keys = re.search(r"\bkeys?\b", low)
+    if keys and re.search(
+        r"\b(?:jingle|jingles|jingling|rattle|rattles|rattling|turn|turns|"
+        r"turning|unlock|unlocks|unlocking|lock|locks|locking)\b", low
+    ):
+        add(keys.start(), "keys jingle")
+    lock = re.search(r"\b(?:lock|unlock|deadbolt|latch)\b", low)
+    if lock and re.search(
+        r"\b(?:clicks?|clicked|clicking|turns?|turned|turning)\b", low
+    ):
+        add(lock.start(), "a lock clicks")
+
+    phone = re.search(
+        r"\b(?:phone|smartphone|cellphone|telephone|mobile)\b", low
+    )
+    if phone and re.search(
+        r"\b(?:rings?|ringing|rang|buzz(?:es|ing|ed)?|vibrat(?:es|ing|ed))\b",
+        low,
+    ):
+        add(phone.start(), "phone buzzes" if re.search(r"\bbuzz", low)
+            else "phone rings")
+
+    vehicle = re.search(
+        r"\b(car|truck|van|taxi|bus|motorcycle|motorbike|scooter|vehicle|engine)\b",
+        low,
+    )
+    if vehicle and re.search(
+        r"\b(?:idles?|idling|idled|purrs?|hum(?:s|ming|med)?|revs?|revving|"
+        r"revved|starts?|starting|started|ignition|drives?|driving|drove|"
+        r"pulls? away|pulling away|pulled away|passes?|passing|passed|rolls?|"
+        r"rolling|arrives?|arriving|arrived|brakes?|braking|braked|"
+        r"screeches?|horn|honks?)\b",
+        low,
+    ):
+        if re.search(r"\b(?:idles?|idling|idled|purrs?|hum(?:s|ming|med)?)\b", low):
+            noun = vehicle.group(1).casefold()
+            phrase = "engine idles" if noun == "engine" else noun + " engine idles"
+        elif re.search(r"\b(?:starts?|starting|started|ignition)\b", low):
+            phrase = "engine turns over and hums"
+        elif re.search(r"\b(?:horn|honks?)\b", low):
+            phrase = "car horn sounds"
+        elif re.search(r"\b(?:brakes?|braking|braked|screeches?)\b", low):
+            phrase = "brakes squeal softly"
+        else:
+            phrase = "tires roll over the road"
+        add(vehicle.start(), phrase)
+
+    drip = re.search(r"\b(?:drips?|dripping|dripped)\b", low)
+    if drip and re.search(r"\b(?:water|tap|faucet|sink|roof|pipe|leak)\b", where):
+        add(drip.start(), "water drips")
+    tap = re.search(r"\b(?:tap|faucet)\b", low)
+    if tap and re.search(r"\b(?:runs?|running|stream|on)\b", low):
+        add(tap.start(), "tap water runs")
+    shower = re.search(r"\bshower\b", low)
+    if shower and re.search(r"\b(?:runs?|running|on|water)\b", low):
+        add(shower.start(), "shower water hisses")
+    kettle = re.search(r"\bkettle\b", low)
+    if kettle and re.search(
+        r"\b(?:boils?|boiling|boiled|whistles?|whistling|sings?)\b", low
+    ):
+        add(kettle.start(), "kettle boils")
+    water = re.search(r"\b(?:ocean|sea|surf|waves?|river|stream)\b", low)
+    if water and re.search(
+        r"\b(?:lap|laps|crash|crashes|roll|rolls|break|breaks|wash|washes|"
+        r"flows?|flowing|babbling|babbles)\b",
+        low,
+    ):
+        if re.search(r"\b(?:ocean|sea|surf|waves?)\b", low):
+            add(water.start(), "waves lap at the shore")
+        else:
+            add(water.start(), "water flows over stones")
+
+    fire = re.search(r"\b(?:fire|campfire|flames?|bonfire|brazier)\b", low)
+    if fire and re.search(
+        r"\b(?:crackles?|crackling|crackled|burns?|burning|roars?|"
+        r"roaring|flickers?|flickering)\b",
+        low,
+    ):
+        add(fire.start(), "fire crackles")
+    wind = re.search(r"\bwind\b", low)
+    if wind and re.search(
+        r"\b(?:howls?|howling|blows?|blowing|gusts?|gusting|rushes?|"
+        r"rushing|whistles?|whistling|rustles?|rustling)\b",
+        low,
+    ):
+        phrase = "wind howls" if re.search(r"howl", low) else "wind blows"
+        if re.search(r"\b(?:trees?|leaves|branches|forest|woods)\b", where):
+            phrase = "wind rustles through the trees"
+        add(wind.start(), phrase)
+    thunder = re.search(r"\bthunder\b", low)
+    if thunder:
+        add(thunder.start(), "thunder rumbles")
+
+    keyboard = re.search(r"\b(?:keyboard|typewriter|laptop)\b", low)
+    if keyboard and re.search(
+        r"\b(?:types?|typing|typed|clatters?|clicks?|keys?)\b", low
+    ):
+        add(keyboard.start(), "keys click on a keyboard")
+    writing = re.search(
+        r"\b(?:pen|pencil|writes?|writing|wrote|scribbles?|scribbling)\b", low
+    )
+    if writing and re.search(
+        r"\b(?:writes?|writing|wrote|scribbles?|scribbling|signs?|signing|"
+        r"jots?|jotting)\b",
+        low,
+    ):
+        add(writing.start(), "pen scratches on paper")
+    paper = re.search(
+        r"\b(?:paper|pages?|newspaper|letter|book|notebook)\b", low
+    )
+    if paper and re.search(
+        r"\b(?:turns?|turning|turned|rustles?|rustling|rustled|flips?|"
+        r"flipping|flipped|tears?|tearing|tore|folds?|folding|folded)\b",
+        low,
+    ):
+        add(paper.start(), "paper rustles")
+    bag = re.search(
+        r"\b(?:bag|purse|backpack|satchel|briefcase|rucksack)\b", low
+    )
+    if bag and re.search(
+        r"\b(?:opens?|opening|opened|closes?|closing|closed|zips?|zipping|"
+        r"zipped|rummages?|rummaging|rummaged|searches?|searching|packs?|"
+        r"packing|unpacks?|unpacking)\b",
+        low,
+    ):
+        add(bag.start(), "bag rustles and zips")
+
+    glass = re.search(
+        r"\b(?:glass|window|bottle|mirror|vase|jar|windscreen|windshield)\b", low
+    )
+    if glass and re.search(
+        r"\b(?:shatters?|shattering|shattered|smashes?|smashing|smashed|"
+        r"breaks?|breaking|broke|crashes?|crashing|crashed)\b",
+        low,
+    ):
+        add(glass.start(), "glass shatters")
+    impact = re.search(
+        r"\b(?:slaps?|slapping|slapped|punches?|punching|punched|"
+        r"kicks?|kicking|kicked)\b",
+        low,
+    )
+    if impact:
+        add(impact.start(), "a dull impact thuds")
+    elif re.search(
+        r"\b(?:hits?|hitting|strikes?|striking)\b", low
+    ) and re.search(
+        r"\b(?:him|her|them|the\s+(?:door|table|desk|counter|wall|floor|"
+        r"ground|man|woman|boy|girl|surface|shield))\b",
+        low,
+    ):
+        hit = re.search(r"\b(?:hits?|hitting|strikes?|striking)\b", low)
+        add(hit.start(), "a dull impact thuds")
+    if re.search(r"\b(?:body|figure|man|woman|person|boy|girl)\b", low) and re.search(
+        r"\b(?:falls?|falling|fell|collapses?|collapsing|collapsed|"
+        r"crumples?|crumpling|crumpled)\b",
+        low,
+    ):
+        fall = re.search(
+            r"\b(?:falls?|falling|fell|collapses?|collapsing|collapsed|"
+            r"crumples?|crumpling|crumpled)\b",
+            low,
+        )
+        add(fall.start(), "a body thuds to the floor")
+
+    breath = re.search(
+        r"\b(?:gasp(?:s|ing|ed)?|pant(?:s|ing|ed)?|breath(?:es|ing|ed)?|"
+        r"exhal(?:es|ing|ed)|sigh(?:s|ing|ed)|inhal(?:es|ing|ed))\b",
+        low,
+    )
+    if breath:
+        token = breath.group(0)
+        phrase = ("a sharp breath" if "gasp" in token or "pant" in token
+                  else "a quiet sigh" if "sigh" in token else "soft breathing")
+        add(breath.start(), phrase)
+    laugh = re.search(
+        r"\b(?:laughs?|laughing|laughed|chuckles?|chuckling|chuckled|"
+        r"sobs?|sobbing|sobbed|cries|crying|weeps?|weeping|wept)\b",
+        low,
+    )
+    if laugh:
+        add(laugh.start(), "a quiet laugh" if re.search(
+            r"laugh|chuckle", laugh.group(0)) else "a stifled sob")
+
+    clock = re.search(r"\b(?:clock|watch)\b", low)
+    if clock and re.search(
+        r"\b(?:ticks?|ticking|ticked|chimes?|chiming|chimed|strikes?|striking)\b",
+        low,
+    ):
+        add(clock.start(), "a clock ticks" if re.search(r"tick", low)
+            else "a clock chimes")
+    bird = re.search(
+        r"\b(birds?|gulls?|seagulls?|crows?|pigeons?|sparrows?|owls?)\b", low
+    )
+    if bird:
+        name = bird.group(1).casefold()
+        if name == "birds":
+            name = "bird"
+        elif name == "seagulls":
+            name = "seagull"
+        elif name.endswith("s"):
+            name = name[:-1]
+        if re.search(
+            r"\b(?:lands?|landing|landed|flies|flying|flew|flaps?|flapping|"
+            r"flapped|takes? off|taking off|took off)\b",
+            low,
+        ):
+            add(bird.start(), name + " wings flutter")
+        elif re.search(
+            r"\b(?:calls?|calling|cried|cries|sings?|singing|sang|"
+            r"chirps?|chirping|screeches?)\b",
+            low,
+        ):
+            add(bird.start(), name + " calls")
+    if re.search(r"\bdogs?\b", low) and re.search(
+        r"\b(?:barks?|barking|barked|growls?|growling|growled|snarls?)\b", low
+    ):
+        add(re.search(r"\bdogs?\b", low).start(),
+            "dog barks" if re.search(r"bark", low) else "dog growls")
+    if re.search(r"\bcats?\b", low) and re.search(
+        r"\b(?:meows?|mewing|mewed|hisses?|purrs?|purring|hissing)\b", low
+    ):
+        add(re.search(r"\bcats?\b", low).start(),
+            "cat purrs" if re.search(r"purr", low) else "cat meows")
+    if re.search(r"\b(?:horses?|horse)\b", low) and re.search(
+        r"\b(?:hooves?|trots?|trotting|gallops?|galloping|neighs?|whinnies?)\b",
+        low,
+    ):
+        add(re.search(r"\b(?:horses?|horse)\b", low).start(),
+            "hooves clop on the ground")
+
+    crowd = re.search(
+        r"\b(?:crowd|audience|patrons|market|restaurant|diner|bar|cafe|party)\b",
+        low,
+    )
+    if crowd and re.search(
+        r"\b(?:full|busy|murmurs?|murmuring|chatters?|chattering|"
+        r"bustles?|bustling|talking|murmur)\b",
+        low,
+    ):
+        add(crowd.start(), "low crowd murmur")
+
+    if not cues:
+        quiet_place = re.search(
+            r"\b(street|alley|road|pavement|sidewalk|rooftop|roof|forest|"
+            r"woods|beach|shore|park)\b",
+            where,
+        )
+        if quiet_place:
+            noun = quiet_place.group(1).casefold()
+            if noun in ("forest", "woods", "beach", "shore", "park"):
+                phrase = "light wind through the " + noun
+            else:
+                phrase = "light wind along the " + noun
+            add(quiet_place.start(), phrase)
+    cues.sort(key=lambda item: item[0])
+    return [phrase for _position, phrase in cues]
+
+
+def _shot_foley_soundscape(shot, fallback=None):
+    """One shot's diegetic soundscape, using its own action and no shared example line."""
+    if not isinstance(shot, dict):
+        shot = {}
+    explicit = _collapse(shot.get("soundscape") or "")
+    if explicit:
+        return _diegetic_soundscape_text(explicit)
+    action = _shot_list_action(shot)
+    heading = _collapse(shot.get("heading") or "")
+    cues = _shot_foley_cues(action, heading)
+    if cues:
+        return _diegetic_soundscape_text(", ".join(cues + ["quiet room tone"]))
+    if _collapse(fallback or ""):
+        return _diegetic_soundscape_text(fallback)
+    if not action:
+        return _diegetic_soundscape_text(SHOT_LIST_SOUNDSCAPE)
+    return _DIEGETIC_SOUNDSCAPE_PREFIX + "quiet room tone."
+
+
 def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE,
-                        soundscape=SHOT_LIST_SOUNDSCAPE):
+                        soundscape=None):
     """
     Build the MiniMax-H3 shot list: shared definitions and style, then ONE [Shot N] line per shot.
 
@@ -4019,6 +4519,7 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
     ]
 
     shot_lines = []
+    soundscape_lines = []
     for index, shot in enumerate(shots, 1):
         number = int(shot.get("shot") or index)
         action = _shot_list_action(shot)
@@ -4031,6 +4532,12 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
             heading = ""
         shot_style = (
             cast_style if _shot_names_character(shot, rx, lookup) else ""
+        )
+        raw_soundscape = _shot_foley_soundscape(shot, fallback=soundscape)
+        if not _collapse(shot.get("soundscape") or ""):
+            shot["soundscape"] = raw_soundscape
+        soundscape_lines.append(
+            f"Shot {number}: {_collapse(L(raw_soundscape))}"
         )
         shot_lines.append(_shot_prompt_line(
             number, L(_collapse(shot.get("camera") or "")), L(action),
@@ -4055,7 +4562,11 @@ def _assemble_shot_list(shots, registry, trigger_words="", style=SHOT_LIST_STYLE
     blocks.append("subject_definitions:\n" + ("\n".join(def_lines) or "none"))
     blocks.append("integrated_multimodal_description:\n"
                   + "\n".join(line for line in [look_style] + shot_lines if line))
-    blocks.append("overall_soundscape:\n" + _collapse(soundscape))
+    if soundscape_lines:
+        soundscape_block = "\n".join(soundscape_lines)
+    else:
+        soundscape_block = _collapse(soundscape or SHOT_LIST_SOUNDSCAPE)
+    blocks.append("overall_soundscape:\n" + soundscape_block)
     blocks.append("non_diegetic_music:\nN/A")
     return {"text": "\n\n".join(blocks), "used": used_list, "labels": labels, "warnings": warnings}
 
@@ -5665,6 +6176,7 @@ class ScreenplayFormatterNode:
                     "locations": locations, "camera": str(obj.get("camera", "")).strip(),
                     "duration": obj.get("duration_seconds"),
                     "action": str(obj.get("action", "")).strip() or source_content,
+                    "soundscape": str(obj.get("soundscape", "")).strip(),
                     "continuity": str(obj.get("continuity", "")).strip(), "_from_llm": True,
                     "_block_ids": block_ids,
                     "_content_ids": [block_id for block_id in block_ids
@@ -5717,6 +6229,8 @@ class ScreenplayFormatterNode:
                 shot["shot"] = len(shots) + 1
                 shot["duration"] = duration + increment
                 shots.append(shot)
+        for shot in shots:
+            shot["soundscape"] = _shot_foley_soundscape(shot)
         return shots
 
     def _shot_brief(self, s, words=60):
@@ -5810,6 +6324,8 @@ class ScreenplayFormatterNode:
                 delivery = " in an off-screen voiceover" if state.get("voiceover") else ""
                 state["dialogue"].append(f'{state["curr_char"]} says{delivery}: "{text}"')
         finalize()
+        for shot in shots:
+            shot["soundscape"] = _shot_foley_soundscape(shot)
         return shots
 
     def _timeline_shots(self, items, duration, registry):
@@ -5856,6 +6372,8 @@ class ScreenplayFormatterNode:
                 "camera": camera, "duration": seconds, "action": action, "desc": desc,
                 "dialogue": dialogue, "continuity": "", "_from_llm": False,
             })
+        for shot in shots:
+            shot["soundscape"] = _shot_foley_soundscape(shot)
         return shots
 
     # ---------------- story: shot list + beats ----------------

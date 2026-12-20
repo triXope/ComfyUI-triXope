@@ -223,6 +223,48 @@ class TriXopeUniversalLoaderMultiGPU:
         )
         return (model, image_model, clip, video_vae, image_vae, audio_vae)
 
+    def load_media(self, clip_name="none", vae_name="none", audio_vae_name="none",
+                   model_type="minimax", unet_name="",
+                   distribution_mode="Auto: UNet GPU0 / Encoders GPU1",
+                   manual_unet_device="cuda:0", manual_clip_device="cuda:1",
+                   manual_vae_device="cuda:1"):
+        """Load an extra CLIP and VAEs without reloading a diffusion model.
+
+        The studio uses this for an H3 helper's CLIP and VAEs while the main
+        video model is LTX 2.5, so a helper pass does not put a second copy of
+        a diffusion model into VRAM.
+        """
+        _unet_dev, clip_dev, _vae_dev = select_optimal_devices(
+            mode=distribution_mode,
+            manual_unet=manual_unet_device,
+            manual_clip=manual_clip_device,
+            manual_vae=manual_vae_device,
+        )
+        clip = None
+        if clip_name not in (None, "", "none"):
+            c_type = resolve_clip_type(model_type, unet_name or clip_name)
+            p1 = resolve_clip_path(clip_name)
+            if is_gguf_file(p1):
+                clip = load_clip_gguf_on_device(
+                    [p1], clip_type=c_type, target_device=clip_dev,
+                )
+            else:
+                clip = comfy.sd.load_clip(
+                    ckpt_paths=[p1],
+                    embedding_directory=folder_paths.get_folder_paths("embeddings"),
+                    clip_type=c_type,
+                    model_options={
+                        "load_device": torch.device(clip_dev),
+                        "offload_device": torch.device("cpu"),
+                    },
+                )
+        vae = _load_vae(vae_name) if vae_name not in (None, "", "none") else None
+        audio_vae = (
+            _load_vae(audio_vae_name)
+            if audio_vae_name not in (None, "", "none") else None
+        )
+        return clip, vae, audio_vae
+
 # --- moved from EfficientImageBatchLoader.py --------------------------------
 import os
 import torch

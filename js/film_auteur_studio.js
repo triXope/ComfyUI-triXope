@@ -120,6 +120,9 @@ const HIDDEN_WIDGETS = new Set([
   // The old Audio Drive boolean is behind the dropdown now; the file is the
   // project's copy of the audio chosen with Load from file.
   "audio_drive", "audio_drive_file",
+  // Filled in from the rendered monitor before an export is queued so the
+  // export can scale pixel-sized effects to match the preview the user sees.
+  "monitor_preview_height",
 ]);
 // Hidden values that still belong in h3_project.json: the source files chosen
 // with a folder button. Other hidden widgets are workflow-only or global.
@@ -146,7 +149,19 @@ const LABELS = {
   write_story_period: "Time Period",
   write_story_premise: "Premise",
   write_story_duration: "Target Duration (minutes)",
-  controlnet_file: "ControlNet (model_patches)",
+  controlnet_file: "ControlNet (model_patches) (H3 only)",
+  model_type: "Model Type",
+  video_model: "Video Model (H3 or LTX)",
+  image_model_file: "Image Model (H3 only)",
+  h3_helper_clip: "H3 Helper Clip",
+  h3_helper_vae_file: "H3 Helper Video VAE",
+  h3_helper_audio_vae_file: "H3 Helper Audio VAE",
+  h3_clip: "H3 or LTX Clip",
+  video_vae_file: "Video VAE (H3 or LTX)",
+  image_vae_file: "Image VAE (H3 only)",
+  audio_vae_file: "Audio VAE (H3 or LTX)",
+  turbo_lora: "Turbo or Distilled Lora",
+  latent_upscale_model: "Latent Upscale Model (H3 or LTX)",
   ntfy_topic: "ntfy topic",
   face_detailer_smart: "Smart mode (character shots only)",
   monitor_cpu: "Monitor CPU",
@@ -218,6 +233,7 @@ const trackIndexList = (value) => {
 };
 const videoTrackHidden = (project, index) => trackIndexList(project?.hidden_video_tracks).includes(index);
 const audioTrackMuted = (project, index) => trackIndexList(project?.muted_audio_tracks).includes(index);
+const adjustmentLayerHidden = (project) => Boolean(project?.adjustment_layer_hidden);
 const shotAudioLinked = (shot) => !Boolean(shot?.audio_unlinked);
 const shotVideoDeleted = (shot) => Boolean(shot?.video_deleted);
 const shotAudioDeleted = (shot) => Boolean(shot?.audio_deleted);
@@ -258,7 +274,7 @@ const shotsOnVideoTrack = (shots, index) => (shots || [])
 const SCENE_MEMBER_MEDIA_FIELDS = [
   "segment", "segment_url", "thumb", "thumb_image", "frame", "hash",
   "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
-  "base_duration", "source_duration", "upscaled", "dlss5", "latent_file",
+  "base_duration", "source_duration", "upscaled", "dlss5", "face_detailed", "latent_file",
   "conditioning_prompt",
 ];
 function clearCoveredSceneMembers(shots) {
@@ -305,15 +321,17 @@ function hasColorFx(fx) {
 }
 
 // Effects sit on top of the grade and are deliberately separate from it: film
-// grain, vertical scan lines, gate weave, colour fringing, a blurred border and
-// a vignette. Every control is off at zero, and scan_lines is a count, not a
-// fraction. The export bakes the same six into each clip's frames.
+// grain, film scratches, CRT scan lines, gate weave, colour fringing, a
+// blurred border and a vignette. Every control is off at zero; scan_lines is
+// a count of scratches, and crt_scan_lines is an amount. The export bakes the
+// same seven into each clip's frames.
 const SHOT_EFFECT_KEYS = [
-  "grain", "scan_lines", "gate_weave", "aberration", "edge_blur", "vignette",
+  "grain", "scan_lines", "crt_scan_lines", "gate_weave", "aberration", "edge_blur", "vignette",
 ];
 const SHOT_EFFECT_LIMITS = {
   grain: [0, 1],
   scan_lines: [0, 24],
+  crt_scan_lines: [0, 1],
   gate_weave: [0, 1],
   aberration: [0, 1],
   edge_blur: [0, 1],
@@ -444,6 +462,7 @@ function touchingCuts(shots) {
 }
 
 function adjustmentAt(project, seconds) {
+  if (adjustmentLayerHidden(project)) return null;
   let found = null;
   for (const entry of projectAdjustments(project)) {
     if (seconds + 0.0005 < entry.start || seconds >= entry.end - 0.0005) continue;
@@ -554,29 +573,65 @@ function monitorMorphBakesEffects(state) {
     && state.screenMorph?.dataset.open === "1";
 }
 
-// Scan lines are drawn one lane at a time rather than as one repeating
-// gradient. A single gradient translated by its own period looks frozen, so
-// every lane gets its own period, start point and direction: neighbouring
-// lines stream past each other left and right, entering one edge and leaving
-// the other, and the comb is visibly in motion like the grain and gate weave.
-function scanLineLanes(count) {
+// A film scratch is a short vertical run at a time: it appears at a random
+// point inside the frame, travels randomly left or right at its own speed and
+// fades out before it reaches an edge. Each new run lands somewhere else.
+function scratchRandom(seed) {
+  let value = (Number(seed) >>> 0) || 1;
+  return () => {
+    value = (value + 0x6D2B79F5) >>> 0;
+    let mixed = Math.imul(value ^ (value >>> 15), 1 | value);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function scratchRun(index, cycle) {
+  const random = scratchRandom(
+    (Math.imul((index + 1) >>> 0, 0x9E3779B1)
+      ^ Math.imul((cycle + 1) >>> 0, 0x85EBCA6B)
+      ^ 0x5F356495) >>> 0,
+  );
+  const direction = random() < 0.5 ? -1 : 1;
+  const travel = 0.15 + random() * 0.45;
+  const start = direction > 0
+    ? 0.04 + random() * (0.92 - travel)
+    : 0.04 + travel + random() * (0.92 - travel);
+  const duration = 1.1 + random() * 2.2;
+  const phase = random();
+  return {
+    from: start * 100,
+    to: (start + direction * travel) * 100,
+    direction,
+    duration,
+    // A negative delay drops each lane somewhere along its first run, so the
+    // first paint already has scratches spread across the frame.
+    delay: -duration * phase * 0.9,
+  };
+}
+
+function scratchLanes(count) {
   const lines = Math.max(0, Math.round(Number(count) || 0));
-  return Array.from({ length: lines }, (_, index) => {
-    const period = 1.7 + 0.6 * ((index * 5) % 7) / 6;
-    return {
-      period,
-      reverse: index % 2 === 1,
-      // A negative delay drops each lane somewhere along its own sweep, so the
-      // first paint already has lines spread across the frame.
-      delay: -period * (((index + 0.5) * 0.6180339887498949) % 1),
-    };
-  });
+  return Array.from({ length: lines }, (_, index) => scratchRun(index, 0));
+}
+
+function applyScratchRun(line, run) {
+  const from = `${run.from.toFixed(2)}%`;
+  const to = `${run.to.toFixed(2)}%`;
+  if (line.style && typeof line.style.setProperty === "function") {
+    line.style.setProperty("--h3t-scratch-from", from);
+    line.style.setProperty("--h3t-scratch-to", to);
+  } else {
+    line.style["--h3t-scratch-from"] = from;
+    line.style["--h3t-scratch-to"] = to;
+  }
+  line.style.animationDuration = `${run.duration.toFixed(2)}s`;
 }
 
 // The monitor previews the effects with layers of their own: an edge layer that
 // blurs its backdrop through a rounded mask, a vignette gradient, a monochrome
-// grain tile and lane-by-lane vertical scan lines. Gate weave shunts the whole
-// picture with a CSS animation so the layers move with it.
+// grain tile, individual film scratches and horizontal CRT scan lines. Gate
+// weave shunts the whole picture with a CSS animation so the layers move with it.
 function paintMonitorEffectLayers(layers, fx) {
   if (layers.edge) {
     const amount = fx.edge_blur;
@@ -606,21 +661,31 @@ function paintMonitorEffectLayers(layers, fx) {
     layers.grain.style.opacity = fx.grain > 0.001
       ? String(0.18 + 0.55 * fx.grain) : "0";
   }
-  if (layers.scan) {
+  if (layers.scratches) {
     const count = Math.round(fx.scan_lines);
-    layers.scan.dataset.on = count > 0 ? "1" : "0";
-    if (count > 0 && layers.scan.dataset.count !== String(count)) {
-      layers.scan.textContent = "";
-      layers.scan.dataset.count = String(count);
-      for (const lane of scanLineLanes(count)) {
+    layers.scratches.dataset.on = count > 0 ? "1" : "0";
+    if (count > 0 && layers.scratches.dataset.count !== String(count)) {
+      layers.scratches.textContent = "";
+      layers.scratches.dataset.count = String(count);
+      for (let index = 0; index < count; index += 1) {
         const line = document.createElement("i");
-        line.style.animationName = lane.reverse
-          ? "h3t-scan-sweep-reverse" : "h3t-scan-sweep";
-        line.style.animationDuration = `${lane.period.toFixed(2)}s`;
-        line.style.animationDelay = `${lane.delay.toFixed(2)}s`;
-        layers.scan.appendChild(line);
+        let cycle = 0;
+        const run = scratchRun(index, cycle);
+        line.style.animationName = "h3t-scratch-run";
+        line.style.animationDelay = `${run.delay.toFixed(2)}s`;
+        applyScratchRun(line, run);
+        line.addEventListener("animationiteration", () => {
+          cycle += 1;
+          applyScratchRun(line, scratchRun(index, cycle));
+        });
+        layers.scratches.appendChild(line);
       }
     }
+  }
+  if (layers.scanlines) {
+    const amount = fx.crt_scan_lines;
+    layers.scanlines.dataset.on = amount > 0.001 ? "1" : "0";
+    layers.scanlines.style.opacity = amount > 0.001 ? String(amount) : "0";
   }
 }
 
@@ -646,6 +711,38 @@ function setMonitorAberration(red, blue, amount) {
   blue.setAttribute("dx", String(-spread));
 }
 
+// The monitor draws its pixel-sized effects in CSS pixels on the rendered
+// picture (aberration offsets, edge blur, CRT lines, weave travel, scratches).
+// Measure that picture so the export can use the same pixels-per-picture ratio.
+function monitorPreviewHeight(node) {
+  const state = node?._h3t;
+  if (!state) return 0;
+  const measure = (element) => {
+    if (!element || typeof element.getBoundingClientRect !== "function") return 0;
+    const rect = element.getBoundingClientRect();
+    return rect && rect.height > 0 ? rect.height : 0;
+  };
+  for (const video of state.screenVideos || []) {
+    if (video?.dataset?.on !== "1") continue;
+    const height = measure(video);
+    if (height > 0) return height;
+  }
+  const morphImage = state.screenMorph?.querySelector?.('img[data-on="1"]');
+  const morphHeight = measure(morphImage);
+  if (morphHeight > 0) return morphHeight;
+  return measure(state.screenStack) || measure(state.screen)
+    || Number(state.screen?.clientHeight) || 0;
+}
+
+function syncMonitorPreviewHeight(node) {
+  const item = widget(node, "monitor_preview_height");
+  if (!item) return;
+  const height = monitorPreviewHeight(node);
+  if (Number.isFinite(height) && height > 0) {
+    item.value = Math.round(height * 100) / 100;
+  }
+}
+
 function applyMonitorShotEffects(state, shot) {
   if (!state) return;
   const fx = shotEffects(shot?.effects);
@@ -657,13 +754,18 @@ function applyMonitorShotEffects(state, shot) {
     edge: state.screenEdgeBlur,
     vignette: state.screenVignette,
     grain: state.screenGrain,
-    scan: state.screenScanLines,
+    scratches: state.screenScratches,
+    scanlines: state.screenScanLines,
   };
   if (baked) {
     // A ready morph shows the node's frames, which already carry the clip's
     // effects, so the monitor's layers step aside.
     for (const layer of Object.values(layers)) {
-      if (layer) layer.dataset.on = "0";
+      if (!layer) continue;
+      layer.dataset.on = "0";
+      if (layer === layers.grain || layer === layers.scanlines) {
+        layer.style.opacity = "0";
+      }
     }
     setMonitorWeave(state.screenStack, 0);
     return;
@@ -684,6 +786,7 @@ function applyMonitorAdjustmentEffects(state, adjustment, scale = 1) {
   const fx = {
     grain: values.grain * amount,
     scan_lines: Math.round(values.scan_lines * amount),
+    crt_scan_lines: values.crt_scan_lines * amount,
     gate_weave: values.gate_weave * amount,
     aberration: values.aberration * amount,
     edge_blur: values.edge_blur * amount,
@@ -696,7 +799,8 @@ function applyMonitorAdjustmentEffects(state, adjustment, scale = 1) {
     edge: state.screenAdjustEdgeBlur,
     vignette: state.screenAdjustVignette,
     grain: state.screenAdjustGrain,
-    scan: state.screenAdjustScanLines,
+    scratches: state.screenAdjustScratches,
+    scanlines: state.screenAdjustScanLines,
   }, fx);
   setMonitorWeave(state.screenAdjustWeave, fx.gate_weave);
   setMonitorAberration(state.screenCaAdjustRed, state.screenCaAdjustBlue, fx.aberration);
@@ -762,7 +866,7 @@ const TAB_OF = {};
 function assignTab(tab, names) {
   for (const name of names.split(/\s+/)) TAB_OF[name] = tab;
 }
-assignTab("models", "video_model image_model_file h3_clip text_clip video_vae_file image_vae_file audio_vae_file controlnet_file weight_dtype distribution_mode manual_unet_device manual_clip_device manual_vae_device model_attention_backend turbo_lora turbo_lora_strength video_loras_json upscale_lora upscale_lora_strength location_lora location_lora_strength image_loras_json");
+assignTab("models", "video_model image_model_file h3_helper_clip h3_helper_vae_file h3_helper_audio_vae_file h3_clip text_clip video_vae_file image_vae_file audio_vae_file controlnet_file model_type weight_dtype distribution_mode manual_unet_device manual_clip_device manual_vae_device model_attention_backend turbo_lora turbo_lora_strength video_loras_json upscale_lora upscale_lora_strength location_lora location_lora_strength image_loras_json");
 assignTab("write", WRITE_SETTINGS.join(" "));
 assignTab("references", "audio_drive audio_drive_mode");
 assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha room_views fps");
@@ -887,21 +991,22 @@ const TAB_HELP = {
       "Click a gap to close it and move the clips after it back.",
       "Click any other empty space to clear the selection and close the clip panel.",
       "The clip panel edits a video clip's opacity and live Color FX.",
-      "Its Effects section adds film grain, vertical scan lines, gate weave, colour aberration, edge blur and a vignette to that clip; the monitor previews them and the export bakes them in.",
+      "Its Effects section adds film grain, film scratches, scan lines, gate weave, colour aberration, edge blur and a vignette to that clip; the monitor previews them and the export bakes them in.",
       "It also edits a video clip's seed, ↻ Regenerate and New seed, and Extend to generate just the seconds its edge gained as a continuation of the clip's own material, with the shot's action line dropped so H3 carries the edge forward (a changed prompt or setting rebuilds the whole clip instead).",
       "The panel edits an audio clip's gain; the monitor plays above 100% too.",
       "It edits an adjustment layer's strength, grade and effects.",
       "Delete asks first, then removes the selected clip from the Timeline and Shot List. This cannot be undone.",
       "Deleting an unlinked video or audio clip removes only that side; deleting a linked clip, or the last remaining side, removes the whole shot.",
       "Right-click a clip to unlink its video from its audio, or select both unlinked clips and right-click Link to reconnect them.",
+      "Right-click a rendered clip to run Upscale, DLSS5 or Face Detailer on every selected clip in timeline order; clips that already have that pass applied are skipped.",
       "An unlinked video and audio clip can each be moved, stretched or deleted without changing the other.",
-      "Click the eye left of a video track to hide or show its video, and the speaker left of an audio track to mute or unmute its audio.",
+      "Click the eye left of a video track to hide or show its video, the eye left of the adjustment layer to hide or show its grade and effects, and the speaker left of an audio track to mute or unmute its audio.",
       "Shift-click video and/or audio clips to select several; Shift-drag a box from empty timeline space to select the clips it touches.",
       "The Finishing section on a rendered clip offers Upscale, DLSS5 and Face Detailer; each disappears once applied, and an older clip with no pass record says (unknown).",
       "Queue all renders every dirty shot and reuses finished shots. When the film still needs assets, storyboards or camera setups, it queues each one first in run order, then the shots.",
       "Actions clicked while a run is going stack in the order clicked; the corner pill lists every item still to run.",
       "Each item in the corner queue has its own × to cancel and remove that item; the rest of the queue keeps running.",
-      "Cancel stops the queue, clears every waiting item and keeps the finished shots.",
+      "Cancel stops the queue or a running export, removes the export's partial file, clears every waiting item and keeps the finished shots.",
       "Re-plan asks first, then restores every clip's planned order and length, closes every gap and returns deleted clips as placeholders.",
       "Space plays or pauses, and S cuts the clip under the playhead.",
       "⏮ ◀ ▶ ▶| ⏭ jump to the start, step a frame, play and step on to the end; the timecode shows the position, total length and shot.",
@@ -925,6 +1030,7 @@ const TAB_HELP = {
       "A circular percentage ring in the bottom-right shows the running render's progress while the studio is expanded or the monitor is fullscreen; the overlay hides ComfyUI's own progress bars.",
       "Undo and Redo (Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z) cover timeline edits.",
       "Export joins every rendered shot and its audio into one MP4 with each cut's transition; a partial film exports as long as one shot is rendered.",
+      "While an export runs, a bar above the timeline shows the stage, frame count, percentage and estimated time left; Cancel stops the export and deletes its partial file.",
       "Download export appears when an export is ready and opens the finished MP4.",
       "Drag the playhead or the ruler to scrub.",
     ],
@@ -966,7 +1072,7 @@ const TAB_HELP = {
     title: "ControlNet",
     summary: "Shape the Blocking control video and how the Fun ControlNet applies to it.",
     points: [
-      "These settings apply only when a ControlNet (model_patches) file is chosen on the Models tab and Enable ControlNet is on; without either, Blocking still renders, with no control pass.",
+      "These settings apply only when a ControlNet (model_patches) (H3 only) file is chosen on the Models tab and Enable ControlNet is on; without either, Blocking still renders, with no control pass.",
       "Enable ControlNet is on by default. Turn it off to render every shot without the Blocking pass and the patch, while these values stay as you set them.",
       "Pose Translation Scale follows how far tracked actors travel along their Blocking action paths.",
       "Track Targets picks every actor or only the primary actor; Track Points per Actor keeps that move horizontal or also follows crouches and jumps.",
@@ -1188,11 +1294,11 @@ const CSS = `
 .h3t-screen-fx[data-on="1"]{opacity:1}
 .h3t-screen-fx[data-fx="edge"]{backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);-webkit-mask-image:radial-gradient(ellipse at center,transparent 70%,#000 100%);mask-image:radial-gradient(ellipse at center,transparent 70%,#000 100%)}
 .h3t-screen-fx[data-fx="grain"]{mix-blend-mode:overlay;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");background-size:120px 120px;animation:h3t-grain .6s steps(3,end) infinite}
-.h3t-screen-fx[data-fx="scan"]{mix-blend-mode:soft-light;overflow:hidden}
-.h3t-screen-fx[data-fx="scan"] i{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.42);animation-timing-function:linear;animation-iteration-count:infinite}
+.h3t-screen-fx[data-fx="scratch"]{mix-blend-mode:soft-light;overflow:hidden}
+.h3t-screen-fx[data-fx="scratch"] i{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.42);opacity:0;animation-name:h3t-scratch-run;animation-timing-function:linear;animation-iteration-count:infinite}
+.h3t-screen-fx[data-fx="scanlines"]{mix-blend-mode:multiply;background-image:radial-gradient(ellipse at center,rgba(0,0,0,0) 48%,rgba(0,0,0,.55) 100%),repeating-linear-gradient(to bottom,rgba(0,0,0,.55) 0,rgba(0,0,0,.55) 1px,rgba(0,0,0,0) 1px,rgba(0,0,0,0) 3px)}
 @keyframes h3t-grain{0%{background-position:0 0}33%{background-position:-40px 26px}66%{background-position:34px -32px}100%{background-position:0 0}}
-@keyframes h3t-scan-sweep{from{left:-2%}to{left:102%}}
-@keyframes h3t-scan-sweep-reverse{from{left:102%}to{left:-2%}}
+@keyframes h3t-scratch-run{0%{left:var(--h3t-scratch-from);opacity:0}4%{opacity:1}86%{opacity:1}100%{left:var(--h3t-scratch-to);opacity:0}}
 .h3t-screen-stack[data-weave="1"]{animation:h3t-gate-weave var(--h3t-weave-duration,.6s) steps(4,end) infinite}
 @keyframes h3t-gate-weave{0%{transform:translate3d(0,0,0)}20%{transform:translate3d(calc(var(--h3t-weave,6px) * -1),0,0)}40%{transform:translate3d(var(--h3t-weave,6px),1px,0)}60%{transform:translate3d(calc(var(--h3t-weave,6px) * -0.5),-1px,0)}80%{transform:translate3d(var(--h3t-weave,6px),0,0)}100%{transform:translate3d(0,0,0)}}
 .h3t-screen-filters{position:absolute;width:0;height:0;overflow:hidden}
@@ -1259,6 +1365,14 @@ const CSS = `
 .h3t-queue-next-item-label{min-width:0;overflow-wrap:anywhere}
 .h3t-queue-next-cancel{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;padding:0;border:1px solid #3a4759;border-radius:3px;background:#232933;color:#cfd6e2;font:600 11px/1 system-ui,sans-serif;cursor:pointer}
 .h3t-queue-next-cancel:hover{background:#3a2429;border-color:#8a4a5e;color:#f0b7bd}
+.h3t-export-progress{display:flex;align-items:center;gap:7px;flex:1 1 230px;min-width:170px;max-width:470px;padding:4px 8px;border:1px solid #2c3441;border-radius:5px;background:#12161d;color:#cfd6e2;font:500 10.5px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;box-sizing:border-box}
+.h3t-export-progress[hidden]{display:none}
+.h3t-export-progress-text{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.h3t-export-progress-track{position:relative;flex:1 1 90px;min-width:54px;height:5px;border-radius:3px;background:#232b37;overflow:hidden}
+.h3t-export-progress-fill{display:block;width:0;height:100%;border-radius:3px;background:linear-gradient(90deg,#2f8a55,#46c07c);transition:width .2s linear}
+.h3t-export-progress-pct{flex:0 0 auto;color:#9fe0b0;font:600 10.5px/1 ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+.h3t-export-progress[data-indeterminate="1"] .h3t-export-progress-fill{width:35%!important;animation:h3t-export-progress-sweep 1.1s ease-in-out infinite}
+@keyframes h3t-export-progress-sweep{from{margin-left:-35%}to{margin-left:100%}}
 .h3t-transport{display:flex;align-items:center;gap:10px;padding:5px 8px;border-top:1px solid #222833;flex-wrap:wrap}
 .h3t-transport-left,.h3t-transport-right{display:flex;align-items:center;gap:5px;min-width:0}
 .h3t-transport-right{margin-left:auto}
@@ -1299,6 +1413,10 @@ const CSS = `
 .h3t-clip-menu button:disabled{color:#647184;cursor:default}
 .h3t-clip-menu button[data-clip-action="unlink"]{color:#e2c68e}
 .h3t-clip-menu button[data-clip-action="link"]{color:#b9e8ce}
+.h3t-clip-sep{height:1px;margin:4px 2px;background:#2a3340}
+.h3t-clip-menu button[data-clip-action="upscale"]{color:#b9e8ce}
+.h3t-clip-menu button[data-clip-action="dlss"]{color:#c3d4f4}
+.h3t-clip-menu button[data-clip-action="face"]{color:#f0d9a8}
 .h3t-tracks{display:flex;align-items:center;gap:4px;margin-left:6px}
 .h3t-tracks button{padding:4px 6px;font-size:11px}
 .h3t-foot{display:flex;align-items:center;gap:12px;padding:4px 9px;border-top:1px solid #222833;color:#8b96a7;font-size:10.5px;white-space:nowrap;overflow:hidden}
@@ -2535,7 +2653,7 @@ function carryLegacySceneMedia(old, previous, scene) {
 // keeping the old one would mark the new unit rendered with the wrong media.
 const SCENE_SHAPE_CLIP_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
-  "keyframe", "hash", "upscaled", "dlss5", "latent_file",
+  "keyframe", "hash", "upscaled", "dlss5", "face_detailed", "latent_file",
   "audio_file", "audio_url",
   "audio_samples", "audio_sample_rate", "audio_attempt", "source_duration",
   "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
@@ -2553,7 +2671,7 @@ const PLAN_SHAPE_FIELDS = [
 
 const MERGED_SHOT_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe",
-  "hash", "upscaled", "dlss5", "latent_file",
+  "hash", "upscaled", "dlss5", "face_detailed", "latent_file",
   "audio_file", "audio_url", "audio_samples", "audio_sample_rate",
   "audio_attempt", "seed",
   "source_duration", "base_duration", "duration", "trim_in", "trim_out",
@@ -2647,6 +2765,7 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     version: 1,
     ...(hiddenVideoTracks.length ? { hidden_video_tracks: hiddenVideoTracks } : {}),
     ...(mutedAudioTracks.length ? { muted_audio_tracks: mutedAudioTracks } : {}),
+    ...(adjustmentLayerHidden(state) ? { adjustment_layer_hidden: true } : {}),
     name: typeof state?.name === "string" ? state.name : "Untitled film",
     project_path: String(state?.project_path || "").trim(),
     fps: Number(fps) || 24,
@@ -2775,6 +2894,8 @@ function mergeProject(state, shots, fps, freshLengths = false) {
     if (cleaned.length) project[key] = cleaned;
     else delete project[key];
   }
+  if (project.adjustment_layer_hidden) project.adjustment_layer_hidden = true;
+  else delete project.adjustment_layer_hidden;
   // The locked write record (screenplay, shot list, beats, lengths and the
   // writer's character, prop and location lists) belongs to the project, not to
   // the plan: re-planning rebuilds the timeline from it, so a merge must never
@@ -2878,7 +2999,7 @@ const PUBLISHED_PROJECT_FIELDS = new Set([
 ]);
 const PUBLISHED_SHOT_FIELDS = new Set([
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash",
-  "upscaled", "dlss5", "latent_file", "error",
+  "upscaled", "dlss5", "face_detailed", "latent_file", "error",
   "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt",
   "source_duration", "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
   "end", "conditioning_prompt", "preview_prompt",
@@ -2930,7 +3051,7 @@ const PLAN_TIMING_FIELDS = [
 // publish and the editor agree on the shot it was made for.
 const CLIP_SHOT_FIELDS = [
   "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
-  "keyframe", "hash", "upscaled", "dlss5", "latent_file", "error", "audio_file", "audio_url", "audio_samples",
+  "keyframe", "hash", "upscaled", "dlss5", "face_detailed", "latent_file", "error", "audio_file", "audio_url", "audio_samples",
   "audio_sample_rate", "audio_attempt", "source_duration", "base_duration", "start", "end",
   "conditioning_prompt",
 ];
@@ -3440,6 +3561,8 @@ function applyPublishedProjectState(node, project) {
     if (cleaned.length) next[key] = cleaned;
     else delete next[key];
   }
+  if (adjustmentLayerHidden(previous)) next.adjustment_layer_hidden = true;
+  else delete next.adjustment_layer_hidden;
   pruneShotLatents(next);
   const statusOnly = isStatusOnlyPublish(state.project, next);
   state.project = next;
@@ -4582,12 +4705,13 @@ function buildModelsPane(node) {
   const files = el("div", "h3t-write-grid");
   const modelCard = writeCard("Model files");
   modelCard.appendChild(writeRows(node, [
-    "video_model", "image_model_file", "h3_clip", "text_clip",
+    "video_model", "image_model_file", "h3_helper_clip",
+    "h3_helper_vae_file", "h3_helper_audio_vae_file", "h3_clip", "text_clip",
     "video_vae_file", "image_vae_file", "audio_vae_file", "controlnet_file",
   ]));
   const loadCard = writeCard("Loading");
   loadCard.appendChild(writeRows(node, [
-    "weight_dtype", "distribution_mode", "manual_unet_device",
+    "model_type", "weight_dtype", "distribution_mode", "manual_unet_device",
     "manual_clip_device", "manual_vae_device", "model_attention_backend",
   ]));
   files.append(modelCard, loadCard);
@@ -6009,6 +6133,9 @@ async function runPromptTask(node, task) {
   const actionWidget = widget(node, "ui_action");
   node._h3tQueuedAction = spec.queuedAction;
   if (actionWidget) actionWidget.value = "inspect";
+  if (spec.action === "export" || spec.action === "join") {
+    syncMonitorPreviewHeight(node);
+  }
   writeProject(node);
   node.graph?.change?.();
   let queued = false;
@@ -6339,6 +6466,7 @@ async function cancelQueue(node) {
     // of the run, including a blocking rebuild's token progress.
     hideStudioProgress(node);
     setAssetProgress(node, null);
+    clearExportProgress(node);
     scheduleQueueNext(node);
     if (state?.renderStatus) {
       const cleared = pending.length + queuedTasks.length;
@@ -7610,11 +7738,12 @@ const FX_ROWS = [
   ["Tint", "tint", -1, 1, 0.01, (value) => `${Math.round(value * 100)}`],
 ];
 
-// The optical effects, kept in their own section below the grade. Scan lines is
-// a count of lines; the rest are amounts out of 100.
+// The optical effects, kept in their own section below the grade. Film
+// Scratches is a count of lines; Scan Lines and the rest are amounts out of 100.
 const EFFECT_ROWS = [
   ["Film Grain", "grain", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
-  ["Scan Lines", "scan_lines", 0, 24, 1, (value) => `${Math.round(value)}`],
+  ["Film Scratches", "scan_lines", 0, 24, 1, (value) => `${Math.round(value)}`],
+  ["Scan Lines", "crt_scan_lines", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
   ["Gate Weave", "gate_weave", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
   ["Aberration", "aberration", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
   ["Edge Blur", "edge_blur", 0, 1, 0.01, (value) => `${Math.round(value * 100)}`],
@@ -7930,7 +8059,7 @@ function renderInspector(node) {
     }
     effects.appendChild(el(
       "div", "h3t-inspector-hint",
-      "Baked into this clip on export and previewed live: film grain, vertical scan lines, gate weave, colour fringing, a blurred border and a vignette.",
+      "Baked into this clip on export and previewed live: film grain, film scratches, scan lines, gate weave, colour fringing, a blurred border and a vignette.",
     ));
     host.appendChild(effects);
 
@@ -7988,7 +8117,7 @@ function renderInspector(node) {
   }
   effects.appendChild(el(
     "div", "h3t-inspector-hint",
-    "Applied above every video layer below it, live and in the export: film grain, vertical scan lines, gate weave, colour fringing, a blurred border and a vignette.",
+    "Applied above every video layer below it, live and in the export: film grain, film scratches, scan lines, gate weave, colour fringing, a blurred border and a vignette.",
   ));
   layer.appendChild(effects);
   layer.appendChild(spanRow("Start (s)", adjustment.start, (value) => {
@@ -8559,6 +8688,11 @@ const TRACK_RAIL_WIDTH = PAD;
 function trackControlAt(node, x, y, limit = TRACK_RAIL_WIDTH) {
   const project = node?._h3t?.project;
   if (!project || x < 0 || x >= limit) return null;
+  if (y >= ADJUST_LANE_TOP && y <= ADJUST_LANE_TOP + ADJUST_LANE_H) {
+    return {
+      kind: "adjustment", index: 0, hidden: adjustmentLayerHidden(project),
+    };
+  }
   for (let index = 0; index < videoTrackCount(project); index += 1) {
     const top = videoLaneTop(project, index);
     if (y >= top && y <= top + LANE_H) {
@@ -8577,18 +8711,24 @@ function trackControlAt(node, x, y, limit = TRACK_RAIL_WIDTH) {
 function toggleTrackFlag(node, kind, index) {
   const state = node?._h3t;
   const project = state?.project;
-  const track = Math.trunc(Number(index));
-  if (!project || !Number.isInteger(track) || track < 0 || track >= MAX_TRACKS) return false;
-  const key = kind === "video" ? "hidden_video_tracks" : "muted_audio_tracks";
-  const limit = kind === "video" ? videoTrackCount(project) : audioTrackCount(project);
-  if (track >= limit) return false;
-  const list = trackIndexList(project[key]);
-  const at = list.indexOf(track);
-  if (at >= 0) list.splice(at, 1);
-  else list.push(track);
-  const normalized = trackIndexList(list);
-  if (normalized.length) project[key] = normalized;
-  else delete project[key];
+  if (!project) return false;
+  if (kind === "adjustment") {
+    if (project.adjustment_layer_hidden) delete project.adjustment_layer_hidden;
+    else project.adjustment_layer_hidden = true;
+  } else {
+    const track = Math.trunc(Number(index));
+    if (!Number.isInteger(track) || track < 0 || track >= MAX_TRACKS) return false;
+    const key = kind === "video" ? "hidden_video_tracks" : "muted_audio_tracks";
+    const limit = kind === "video" ? videoTrackCount(project) : audioTrackCount(project);
+    if (track >= limit) return false;
+    const list = trackIndexList(project[key]);
+    const at = list.indexOf(track);
+    if (at >= 0) list.splice(at, 1);
+    else list.push(track);
+    const normalized = trackIndexList(list);
+    if (normalized.length) project[key] = normalized;
+    else delete project[key];
+  }
   writeProject(node);
   updateHeader(node);
   updateMonitor(node);
@@ -9085,6 +9225,32 @@ function closeGapInShots(shots, gap) {
   return length;
 }
 
+// The project file and the server merge trust project.order. A plain drag across
+// another clip moves its start past that clip without touching the saved list,
+// so write the timeline's start order back whenever clips cross.
+function orderShotsByTimeline(project) {
+  if (!project || !Array.isArray(project.shots)) return;
+  const shots = project.shots;
+  const original = new Map(shots.map((shot, index) => [shot, index]));
+  const ordered = shots.slice().sort((left, right) => {
+    const delta = (Number(left?.start) || 0) - (Number(right?.start) || 0);
+    if (Math.abs(delta) > 0.0005) return delta;
+    return (original.get(left) ?? 0) - (original.get(right) ?? 0);
+  });
+  const changed = ordered.some((shot, index) => shot !== shots[index]);
+  if (changed) {
+    shots.length = 0;
+    shots.push(...ordered);
+  }
+  if (!changed && !Array.isArray(project.order)) return;
+  const ids = ordered.map((shot) => shot.id).filter(Boolean);
+  const current = Array.isArray(project.order) ? project.order : null;
+  if (!current || current.length !== ids.length
+      || current.some((id, index) => id !== ids[index])) {
+    project.order = ids;
+  }
+}
+
 function reorderShots(shots, id, insertionIndex) {
   const from = (Array.isArray(shots) ? shots : []).findIndex((shot) => shot.id === id);
   if (from < 0) return false;
@@ -9145,6 +9311,7 @@ function reorderShot(node, id, insertionIndex) {
     ? reorderTrackShots(shots, id, insertionIndex, shot ? shotVideoTrack(shot, state.project) : 0)
     : reorderShots(shots, id, insertionIndex);
   if (!reordered) return;
+  orderShotsByTimeline(state.project);
   state.project.order = shots.map((shot) => shot.id);
   state.project.duration = layOutTracks(shots);
   const moved = shots.find((shot) => shot.id === id);
@@ -9196,6 +9363,7 @@ function closeGap(node, gap) {
   const closed = closeGapInShots(laneShots, gap);
   if (!(closed > 0)) return;
   state.project.duration = layOutTracks(shots);
+  orderShotsByTimeline(state.project);
   state.project.playhead = round3(
     clamp(Number(state.project.playhead) || 0, 0, state.project.duration),
   );
@@ -9425,6 +9593,9 @@ function canvasPointerMove(node, x, y) {
     if (control.kind === "video") {
       state.canvas.title = control.hidden
         ? `Show V${control.index + 1} video` : `Hide V${control.index + 1} video`;
+    } else if (control.kind === "adjustment") {
+      state.canvas.title = control.hidden
+        ? "Show adjustment layer" : "Hide adjustment layer";
     } else {
       state.canvas.title = control.muted
         ? `Unmute A${control.index + 1} audio` : `Mute A${control.index + 1} audio`;
@@ -9703,18 +9874,20 @@ function drawAdjustmentLane(node, ctx, width) {
   const state = node._h3t;
   const project = state.project;
   const top = ADJUST_LANE_TOP;
+  const hidden = adjustmentLayerHidden(project);
   roundRect(ctx, PAD, top, width - PAD * 2, ADJUST_LANE_H, 6);
-  ctx.fillStyle = "#151a22";
+  ctx.fillStyle = hidden ? "#11141a" : "#151a22";
   ctx.fill();
-  ctx.strokeStyle = "#2c3341";
+  ctx.strokeStyle = hidden ? "#262b34" : "#2c3341";
   ctx.lineWidth = 1;
   ctx.stroke();
-  ctx.fillStyle = "#7d8ba0";
+  drawTrackToggleButton(ctx, "video", top, ADJUST_LANE_H, hidden);
+  ctx.fillStyle = hidden ? "#4f5968" : "#7d8ba0";
   ctx.font = "10px system-ui, sans-serif";
   ctx.fillText("ADJ · adjustment layer — applies its grade and effects to every video track below", PAD + 8, top + 12);
   const entries = projectAdjustments(project);
   if (!entries.length) {
-    ctx.fillStyle = "#5f6a7a";
+    ctx.fillStyle = hidden ? "#4f5968" : "#5f6a7a";
     ctx.font = "10.5px system-ui, sans-serif";
     ctx.fillText("No adjustment layer. + ADJ adds one over the selected clip.", PAD + 8, top + 32);
     return;
@@ -9725,13 +9898,13 @@ function drawAdjustmentLane(node, ctx, width) {
     const blockWidth = Math.max(3, right - left - 1);
     const selected = entry.id === state.selected;
     roundRect(ctx, left + 0.5, top + 18, blockWidth, ADJUST_LANE_H - 24, 4);
-    ctx.fillStyle = "rgba(107,143,216,.18)";
+    ctx.fillStyle = hidden ? "#1b1f25" : "rgba(107,143,216,.18)";
     ctx.fill();
-    ctx.strokeStyle = selected ? "#7bd88f" : "#5f7db8";
+    ctx.strokeStyle = selected ? "#7bd88f" : (hidden ? "#3a4350" : "#5f7db8");
     ctx.lineWidth = selected ? 2 : 1;
     ctx.stroke();
     if (blockWidth > 44) {
-      ctx.fillStyle = "#c3d1ea";
+      ctx.fillStyle = hidden ? "#737d8c" : "#c3d1ea";
       ctx.font = "10px system-ui, sans-serif";
       ctx.fillText(`ADJ ${entry.strength.toFixed(2)}`, left + 5, top + 32);
     }
@@ -10265,7 +10438,13 @@ function timelineExportShots(project) {
 // preview, header and ruler cannot each reconstruct a different model.
 function timelineLayout(project, node) {
   const all = Array.isArray(project?.shots) ? project.shots : [];
-  const source = timelineExportShots(project);
+  // Play order follows the timeline's start positions, not the saved list
+  // order, so a plain drag and a closed gap preview exactly as they export.
+  const source = timelineExportShots(project).slice().sort((left, right) => {
+    const delta = (Number(left?.start) || 0) - (Number(right?.start) || 0);
+    if (Math.abs(delta) > 0.0005) return delta;
+    return all.indexOf(left) - all.indexOf(right);
+  });
   const window = monitorTransitionWindow(project, node);
   const authoredCuts = touchingCuts(all);
   const indexById = new Map(
@@ -10761,8 +10940,10 @@ function monitorMorphPayload(cut, info, project = null, node = null, timeline = 
   const sourceTime = (shot, seconds) => (shifted
     ? exportShotSourceTime(project, shot, seconds, node, layout)
     : shotSourceTime(shot, seconds));
+  const previewHeight = monitorPreviewHeight(node);
   return JSON.stringify({
     frames: info.frames,
+    ...(previewHeight > 0 ? { monitor_preview_height: previewHeight } : {}),
     left: {
       file: String(cut.left?.segment || ""),
       source_time: sourceTime(cut.left, info.leftTime),
@@ -11450,6 +11631,7 @@ function removeShot(node, id) {
   if (Array.isArray(state.missingSegments)) {
     state.missingSegments = state.missingSegments.filter((entry) => entry !== shotId);
   }
+  orderShotsByTimeline(project);
   project.duration = timelineShotsDuration(project.shots);
   project.playhead = round3(clamp(
     Number(project.playhead) || 0, 0, project.duration,
@@ -12161,6 +12343,7 @@ async function regenerateBlocking(node, button) {
     // ring: without this it sits at the text model's last token percentage.
     hideStudioProgress(node);
     setAssetProgress(node, null);
+    clearExportProgress(node);
     scheduleQueueNext(node);
     if (button) button.disabled = false;
   }
@@ -14215,6 +14398,104 @@ function hideStudioProgress(node) {
   updateStudioProgressView(node);
 }
 
+function formatExportEta(seconds) {
+  const total = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
+}
+
+function exportProgressText(progress) {
+  const phase = String(progress.phase || "");
+  const frame = Math.max(0, Number(progress.frame) || 0);
+  const total = Math.max(0, Number(progress.total) || 0);
+  const value = Math.max(0, Number(progress.value) || 0);
+  let text = String(progress.message || "");
+  if (!text) {
+    if (phase === "preparing") text = "Preparing export...";
+    else if (phase === "encoding") {
+      text = total > 0
+        ? `Encoding video — frame ${frame} of ${total}`
+        : `Encoding video — ${frame} frame${frame === 1 ? "" : "s"}`;
+    } else if (phase === "muxing") text = "Muxing audio...";
+    else if (phase === "finalizing") text = "Finishing export...";
+    else if (phase === "done") text = "Export complete.";
+    else text = "Exporting film...";
+  }
+  if (phase === "encoding" && progress.startedAt && value > 0 && total > value) {
+    const elapsed = (Date.now() - progress.startedAt) / 1000;
+    if (elapsed > 0.2) {
+      const remaining = elapsed * (total - value) / value;
+      if (Number.isFinite(remaining) && remaining >= 1) {
+        text += ` · ~${formatExportEta(remaining)} left`;
+      }
+    }
+  }
+  return text;
+}
+
+function renderExportProgress(node) {
+  const state = node?._h3t;
+  const bar = state?.exportProgressBar;
+  if (!bar) return;
+  const progress = state.exportProgress;
+  const visible = Boolean(progress?.active);
+  bar.hidden = !visible;
+  bar.dataset.visible = visible ? "1" : "0";
+  if (!visible) return;
+  const value = Math.max(0, Number(progress.value) || 0);
+  const total = Math.max(0, Number(progress.total) || 0);
+  const ratio = total > 0 ? clamp(value / total, 0, 1) : 0;
+  const pct = Math.round(ratio * 100);
+  const text = exportProgressText(progress);
+  bar.dataset.indeterminate = total > 0 ? "0" : "1";
+  bar.setAttribute("aria-valuenow", String(total > 0 ? pct : 0));
+  bar.setAttribute("aria-valuetext", total > 0 ? `${text} (${pct}%)` : text);
+  if (state.exportProgressFill) {
+    state.exportProgressFill.style.width = total > 0 ? `${pct}%` : "0%";
+  }
+  if (state.exportProgressPct) {
+    state.exportProgressPct.textContent = total > 0 ? `${pct}%` : "…";
+  }
+  if (state.exportProgressText) state.exportProgressText.textContent = text;
+}
+
+function setExportProgress(node, progress) {
+  const state = node?._h3t;
+  if (!state) return;
+  if (!progress || typeof progress !== "object" || progress.active === false) {
+    state.exportProgress = null;
+    renderExportProgress(node);
+    return;
+  }
+  const value = Math.max(0, Number(progress.value) || 0);
+  const total = Math.max(0, Number(progress.total) || 0);
+  const frameValue = Number(progress.frame);
+  const frame = Number.isFinite(frameValue)
+    ? Math.max(0, Math.round(frameValue)) : Math.max(0, Math.round(value));
+  const previous = state.exportProgress;
+  const startedAt = previous?.startedAt || (value > 0 ? Date.now() : 0);
+  state.exportProgress = {
+    active: true,
+    value,
+    total,
+    frame,
+    phase: String(progress.phase || ""),
+    message: String(progress.message || ""),
+    startedAt: value > 0 ? startedAt : 0,
+  };
+  renderExportProgress(node);
+  if (total > 0) setStudioProgress(node, value / total);
+}
+
+function clearExportProgress(node) {
+  const state = node?._h3t;
+  if (!state) return;
+  state.exportProgress = null;
+  renderExportProgress(node);
+}
+
 // A queued prompt's ui_action, shown as the short name this node uses on its
 // tabs. The overlay names the process that runs after the current one.
 function queueActionLabel(action) {
@@ -14454,6 +14735,7 @@ function bindStudioProgress(node) {
       closeStudioError(node);
       setStudioProgress(node, 0);
       setAssetProgress(node, null);
+      clearExportProgress(node);
       notePromptEvent(node, "start", event);
       scheduleQueueNext(node);
       void markQueuedRunRunning(node, event?.detail?.prompt_id);
@@ -14497,12 +14779,14 @@ function bindStudioProgress(node) {
     execution_success(event) {
       finishStudioProgress(node);
       setAssetProgress(node, null);
+      clearExportProgress(node);
       notePromptEvent(node, "success", event);
       scheduleQueueNext(node);
     },
     execution_error(event) {
       hideStudioProgress(node);
       setAssetProgress(node, null);
+      clearExportProgress(node);
       notePromptEvent(node, "error", event);
       scheduleQueueNext(node);
       const detail = event?.detail || {};
@@ -14515,6 +14799,7 @@ function bindStudioProgress(node) {
     execution_interrupted(event) {
       hideStudioProgress(node);
       setAssetProgress(node, null);
+      clearExportProgress(node);
       notePromptEvent(node, "interrupted", event);
       scheduleQueueNext(node);
     },
@@ -15740,6 +16025,57 @@ function closeClipMenu(node) {
   if (state) state.contextClip = null;
 }
 
+const FINISH_PASS_ACTIONS = {
+  upscale: { label: "Upscale", flag: "upscaled" },
+  dlss: { label: "DLSS5", flag: "dlss5" },
+  face: { label: "Face Detailer", flag: "face_detailed" },
+};
+
+// Every selected shot on the timeline, left to right. A shot appears once
+// even when both its video and audio clips are selected.
+function selectedFinishShots(state) {
+  const ids = new Set(selectionEntries(state).map((entry) => entry.id));
+  if (!ids.size) return [];
+  return (state?.project?.shots || [])
+    .map((shot, index) => ({ shot, index }))
+    .filter(({ shot }) => shot && ids.has(shot.id))
+    .sort((left, right) =>
+      (Number(left.shot.start) || 0) - (Number(right.shot.start) || 0)
+      || left.index - right.index)
+    .map(({ shot }) => shot);
+}
+
+// The selected clips a finishing pass still has to run on: a rendered clip
+// whose own pass flag is not already true. A legacy clip with no flag is not
+// skipped, matching the inspector and the server pass.
+function finishPassTargets(state, action) {
+  const spec = FINISH_PASS_ACTIONS[action];
+  if (!spec) return [];
+  return selectedFinishShots(state).filter((shot) =>
+    Boolean(shot.segment) && shot[spec.flag] !== true);
+}
+
+function updateClipFinishButtons(state) {
+  for (const [action, spec] of Object.entries(FINISH_PASS_ACTIONS)) {
+    const button = state.clipMenu?.querySelector?.(`[data-clip-action="${action}"]`);
+    if (!button) continue;
+    const rendered = selectedFinishShots(state).filter((shot) => Boolean(shot.segment));
+    const targets = finishPassTargets(state, action);
+    button.disabled = targets.length === 0;
+    if (!rendered.length) {
+      button.title = `Select a rendered clip to run ${spec.label}`;
+    } else if (!targets.length) {
+      button.title = rendered.length === 1
+        ? `The selected rendered clip already has ${spec.label} applied`
+        : `The selected rendered clips already have ${spec.label} applied`;
+    } else {
+      const skipped = rendered.length - targets.length;
+      button.title = `Run ${spec.label} on ${targets.length} selected clip${targets.length === 1 ? "" : "s"} in timeline order`
+        + (skipped ? `, skipping ${skipped} that already ${skipped === 1 ? "has" : "have"} it applied` : "");
+    }
+  }
+}
+
 function openClipMenu(node, clip, clientX, clientY) {
   const state = node?._h3t;
   const shot = clip?.shot || projectShotById(state?.project, clip?.id);
@@ -15773,6 +16109,7 @@ function openClipMenu(node, clip, clientX, clientY) {
       ? "Reconnect this video and its audio; they will share timing and edits again"
       : "Select both the video clip and its audio clip to link them";
   }
+  updateClipFinishButtons(state);
   const menu = state.clipMenu;
   if (!menu) return;
   menu.dataset.open = "1";
@@ -15796,6 +16133,12 @@ function applyClipAction(node, action) {
     changed = unlinkShotAudio(node, clip.id, clip.kind);
   } else if (action === "link") {
     changed = linkSelectedShotPairs(node) > 0;
+  } else if (FINISH_PASS_ACTIONS[action]) {
+    const targets = finishPassTargets(state, action);
+    for (const target of targets) {
+      void queueNodeAction(node, action, target.id);
+    }
+    changed = targets.length > 0;
   }
   closeClipMenu(node);
   return changed;
@@ -15976,6 +16319,7 @@ function bindCanvasPointerEvents(node) {
       reorderShot(node, drag.id, insertionIndexForX(node, x, drag.track ?? 0));
     } else if (drag.moved) {
       // The clip stays where it was dropped, with any empty space it left.
+      orderShotsByTimeline(state.project);
       writeProject(node);
       renderAll(node);
     }
@@ -16160,6 +16504,11 @@ function buildUI(node) {
     progressLabel: null,
     progressValue: null,
     progressHandlers: null,
+    exportProgress: null,
+    exportProgressBar: null,
+    exportProgressFill: null,
+    exportProgressText: null,
+    exportProgressPct: null,
     queueNext: null,
     queueNextText: null,
     queueNextList: null,
@@ -16239,6 +16588,7 @@ function buildUI(node) {
     screenEdgeBlur: null,
     screenVignette: null,
     screenGrain: null,
+    screenScratches: null,
     screenScanLines: null,
     screenCaFilterRed: null,
     screenCaFilterBlue: null,
@@ -16277,7 +16627,7 @@ function buildUI(node) {
         </span>
         <div class="h3t-actions">
           <button class="h3t-queue-all" data-act="queue-all" title="Queue every dirty shot; finished shots are reused from the hash cache">Queue all</button>
-          <button data-act="cancel" title="Cancel the running ComfyUI queue; finished shots are kept for resume">Cancel</button>
+          <button data-act="cancel" title="Cancel the running ComfyUI queue or export; finished shots are kept for resume">Cancel</button>
           <button data-act="replan" title="Re-plan the shots from the prompt and apply the planned lengths">Re-plan</button>
           <button class="h3t-settings-toggle" data-act="settings" data-view="settings" type="button" title="Settings" aria-label="Settings" aria-pressed="false">⚙</button>
           <button data-act="expand" type="button" title="Expand the studio to fill the window" aria-label="Expand the studio to fill the window" aria-pressed="false">⛶</button>
@@ -16300,13 +16650,15 @@ function buildUI(node) {
             <div class="h3t-screen-fx" data-fx="edge" data-on="0"></div>
             <div class="h3t-screen-fx" data-fx="vignette" data-on="0"></div>
             <div class="h3t-screen-fx" data-fx="grain" data-on="0"></div>
-            <div class="h3t-screen-fx" data-fx="scan" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="scratch" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="scanlines" data-on="0"></div>
           </div>
           <div class="h3t-screen-adj-fx">
             <div class="h3t-screen-fx" data-fx="edge" data-on="0"></div>
             <div class="h3t-screen-fx" data-fx="vignette" data-on="0"></div>
             <div class="h3t-screen-fx" data-fx="grain" data-on="0"></div>
-            <div class="h3t-screen-fx" data-fx="scan" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="scratch" data-on="0"></div>
+            <div class="h3t-screen-fx" data-fx="scanlines" data-on="0"></div>
           </div>
         </div>
         <audio class="h3t-screen-audio" preload="auto"></audio>
@@ -16327,6 +16679,11 @@ function buildUI(node) {
           <span class="h3t-tc">00:00.000</span>
           <span class="h3t-tc-total">/ 00:00.000</span>
           <span class="h3t-transport-shot">—</span>
+        </div>
+        <div class="h3t-export-progress" data-role="export-progress" hidden role="progressbar" aria-label="Export progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <span class="h3t-export-progress-text">Preparing export...</span>
+          <span class="h3t-export-progress-track"><span class="h3t-export-progress-fill"></span></span>
+          <span class="h3t-export-progress-pct">…</span>
         </div>
         <div class="h3t-transport-right">
           <button data-act="fit" title="Fit the film in the timeline">Fit</button>
@@ -16357,7 +16714,7 @@ function buildUI(node) {
         <span class="h3t-time">00:00.000</span>
         <span class="h3t-duration"></span>
         <span class="h3t-zoom"></span>
-        <span class="h3t-hint">Right-click a clip to link or unlink its audio · right-click a cut to add a transition · click the eye or speaker to hide a video track or mute an audio track · click a video clip to select it and seek · click an audio clip to select it · Shift-click clips or drag a box on empty space to select several · drag a clip to slide it (the space stays and exports as black) · Alt-drag to reorder · drag an edge to trim or extend (later clips shift) · click a gap to close it · click empty space to clear the selection · wheel to zoom</span>
+        <span class="h3t-hint">Right-click a clip to link or unlink its audio, or run Upscale, DLSS5 or Face Detailer on the selected clips in order · right-click a cut to add a transition · click the eye to hide a video track or the adjustment layer, or the speaker to mute an audio track · click a video clip to select it and seek · click an audio clip to select it · Shift-click clips or drag a box on empty space to select several · drag a clip to slide it (the space stays and exports as black) · Alt-drag to reorder · drag an edge to trim or extend (later clips shift) · click a gap to close it · click empty space to clear the selection · wheel to zoom</span>
       </div>
     </div>
     </div>
@@ -16377,6 +16734,10 @@ function buildUI(node) {
       <div class="h3t-clip-title" data-role="clip-title">Clip</div>
       <button data-clip-action="unlink" type="button" role="menuitem">🔗 Unlink video and audio</button>
       <button data-clip-action="link" type="button" role="menuitem">🔗 Link video and audio</button>
+      <div class="h3t-clip-sep" aria-hidden="true"></div>
+      <button data-clip-action="upscale" type="button" role="menuitem">Upscale</button>
+      <button data-clip-action="dlss" type="button" role="menuitem">DLSS5</button>
+      <button data-clip-action="face" type="button" role="menuitem">Face Detailer</button>
     </div>
     <div class="h3t-manager" data-open="0" data-locked="0">
       <div class="h3t-manager-card">
@@ -16525,6 +16886,10 @@ function buildUI(node) {
   state.progressRing = root.querySelector(".h3t-progress-ring");
   state.progressLabel = root.querySelector(".h3t-progress-pct");
   state.progressValue = root.querySelector(".h3t-progress-value");
+  state.exportProgressBar = root.querySelector('[data-role="export-progress"]');
+  state.exportProgressFill = root.querySelector(".h3t-export-progress-fill");
+  state.exportProgressText = root.querySelector(".h3t-export-progress-text");
+  state.exportProgressPct = root.querySelector(".h3t-export-progress-pct");
   state.queueNext = root.querySelector(".h3t-queue-next");
   state.queueNextText = root.querySelector(".h3t-queue-next-text");
   state.queueNextList = root.querySelector(".h3t-queue-next-list");
@@ -16570,12 +16935,14 @@ function buildUI(node) {
   state.screenAdjustEdgeBlur = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="edge"]');
   state.screenAdjustVignette = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="vignette"]');
   state.screenAdjustGrain = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="grain"]');
-  state.screenAdjustScanLines = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="scan"]');
+  state.screenAdjustScratches = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="scratch"]');
+  state.screenAdjustScanLines = root.querySelector('.h3t-screen-adj-fx .h3t-screen-fx[data-fx="scanlines"]');
   state.screenTint = root.querySelector(".h3t-screen-tint");
   state.screenEdgeBlur = root.querySelector('.h3t-screen-fx[data-fx="edge"]');
   state.screenVignette = root.querySelector('.h3t-screen-fx[data-fx="vignette"]');
   state.screenGrain = root.querySelector('.h3t-screen-fx[data-fx="grain"]');
-  state.screenScanLines = root.querySelector('.h3t-screen-fx[data-fx="scan"]');
+  state.screenScratches = root.querySelector('.h3t-screen-fx[data-fx="scratch"]');
+  state.screenScanLines = root.querySelector('.h3t-screen-fx[data-fx="scanlines"]');
   state.screenCaFilterRed = root.querySelector("#h3t-ca-red");
   state.screenCaFilterBlue = root.querySelector("#h3t-ca-blue");
   state.screenCaAdjustRed = root.querySelector("#h3t-adjust-ca-red");
@@ -17379,6 +17746,13 @@ api.addEventListener("film_auteur_studio.asset_progress", (event) => {
   );
 });
 
+api.addEventListener("film_auteur_studio.export_progress", (event) => {
+  const payload = event.detail || {};
+  const node = nodeById(payload.node_id);
+  if (!isTimelineNode(node) || !node._h3t) return;
+  setExportProgress(node, payload);
+});
+
 api.addEventListener("film_auteur_studio.export", (event) => {
   const payload = event.detail || {};
   const node = nodeById(payload.node_id);
@@ -17386,6 +17760,7 @@ api.addEventListener("film_auteur_studio.export", (event) => {
   const state = node._h3t;
   const asset = payload.asset;
   if (!asset) return;
+  clearExportProgress(node);
   if (state.exportLink) {
     state.exportLink.href = asset.video_url || asset.url || "";
     state.exportLink.title = asset.file || "Download the exported MP4";
@@ -17447,6 +17822,7 @@ export {
   linkSelectedShotPairs,
   linkShotAudio,
   marqueeSelection,
+  finishPassTargets,
   openClipMenu,
   applyClipAction,
   closeClipMenu,
@@ -17462,6 +17838,9 @@ export {
   unlinkShotAudio,
   videoTrackHidden,
   audioTrackMuted,
+  adjustmentLayerHidden,
+  ADJUST_LANE_TOP,
+  ADJUST_LANE_H,
   shotAudioLinked,
   shotAudioSpan,
   shotAudioDeleted,
@@ -17514,7 +17893,7 @@ export {
   transitionForCut,
   applyMonitorTransition,
   applyMonitorFx,
-  scanLineLanes,
+  scratchLanes,
   monitorEffectAt,
   monitorMorphFrameIndex,
   monitorMorphHandles,
@@ -17603,6 +17982,8 @@ export {
   studioLaunchSize,
   STUDIO_LAUNCH_SIZE,
   setAssetProgress,
+  setExportProgress,
+  clearExportProgress,
   setStudioProgress,
   queueActionLabel,
   nextQueueLabel,
@@ -17670,4 +18051,6 @@ export {
   previewKeepsFormatting,
   writeProject,
   xForTime,
+  monitorPreviewHeight,
+  syncMonitorPreviewHeight,
 };

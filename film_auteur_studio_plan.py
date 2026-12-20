@@ -135,6 +135,10 @@ def _timeline_items(value):
 
 
 _SHOT_HEADER = re.compile(r"\[\s*shot\s+(\d+)\s*\]", re.IGNORECASE)
+_SOUNDSCAPE_SHOT_LINE = re.compile(
+    r"^\s*Shot\s+(\d+)\s*[:\-\u2013\u2014]\s*(.*?)\s*$",
+    re.IGNORECASE,
+)
 _PIPE_SPLIT = re.compile(r"\s*\|\s*")
 # Where one shot's line ends: the next shot, or the H3 sections that follow the shot lines.
 _SECTION_HEADER = re.compile(
@@ -218,7 +222,7 @@ def _clause_heads_camera(clause):
 # Fields the timeline owns for a shot. Re-planning keeps them so a re-queue does
 # not forget which shots are already rendered, how they are graded, or the text
 # the user rewrote for them.
-_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "latent_file", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "blocking", "opacity", "color_fx", "effects",
+_KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image", "frame", "keyframe", "hash", "upscaled", "dlss5", "face_detailed", "latent_file", "audio_file", "audio_url", "audio_samples", "audio_sample_rate", "audio_attempt", "seed", "source_duration", "base_duration", "duration", "trim_in", "trim_out", "extend_head", "extend_tail", "error", "start", "video_track", "audio_track", "description", "start_state", "end_state", "heading", "blocking", "opacity", "color_fx", "effects",
                     "volume", "preview_prompt", "scene_prompt", "scene_beats",
                     "audio_unlinked", "audio_start", "audio_end", "audio_duration",
                     "audio_trim_in", "audio_trim_out", "audio_extend_head", "audio_extend_tail",
@@ -229,7 +233,7 @@ _KEPT_SHOT_FIELDS = ("status", "segment", "segment_url", "thumb", "thumb_image",
 #: clip instead of marking the new unit rendered with it.
 _SCENE_SHAPE_CLIP_FIELDS = (
     "status", "segment", "segment_url", "thumb", "thumb_image", "frame",
-    "keyframe", "hash", "upscaled", "dlss5", "latent_file",
+    "keyframe", "hash", "upscaled", "dlss5", "face_detailed", "latent_file",
     "audio_file", "audio_url",
     "audio_samples", "audio_sample_rate", "audio_attempt", "source_duration",
     "base_duration", "trim_in", "trim_out", "extend_head", "extend_tail",
@@ -349,15 +353,18 @@ def has_color_fx(value):
 
 
 #: Optical effects a clip carries on top of its grade: black-and-white film
-#: grain, animated vertical scan lines, gate weave, colour fringing, a blurred
+#: grain, film scratches, CRT scan lines, gate weave, colour fringing, a blurred
 #: border and a vignette. Each is off at zero, so an untouched clip is passed
-#: through unchanged. ``scan_lines`` is a count, not a fraction.
+#: through unchanged. ``scan_lines`` is a count of scratches, not a fraction;
+#: ``crt_scan_lines`` is an amount.
 SHOT_EFFECT_KEYS = (
-    "grain", "scan_lines", "gate_weave", "aberration", "edge_blur", "vignette",
+    "grain", "scan_lines", "crt_scan_lines", "gate_weave", "aberration",
+    "edge_blur", "vignette",
 )
 _SHOT_EFFECT_LIMITS = {
     "grain": (0.0, 1.0),
     "scan_lines": (0.0, 24.0),
+    "crt_scan_lines": (0.0, 1.0),
     "gate_weave": (0.0, 1.0),
     "aberration": (0.0, 1.0),
     "edge_blur": (0.0, 1.0),
@@ -438,7 +445,9 @@ def adjustment_at(project, seconds):
     moment = _timeline_number(seconds, None)
     if moment is None:
         return None
-    entries = project.get("adjustments") if isinstance(project, dict) else None
+    if not isinstance(project, dict) or project.get("adjustment_layer_hidden"):
+        return None
+    entries = project.get("adjustments")
     best = None
     for entry in _timeline_items(entries):
         if not isinstance(entry, dict):
@@ -498,6 +507,73 @@ def shot_lines(section):
             body = body[:stop.start()]
         lines.append((int(header.group(1)), " ".join(body.split())))
     return lines
+
+
+def _tagged_soundscapes(text):
+    """Map shot number -> soundscape for a prompt's per-shot soundscape lines."""
+    source = str(text or "")
+    headers = list(_SECTION_HEADER.finditer(source))
+    for index, header in enumerate(headers):
+        if header.group("name").casefold() != "overall_soundscape":
+            continue
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(source)
+        found = {}
+        for line in source[header.end():end].splitlines():
+            match = _SOUNDSCAPE_SHOT_LINE.match(line)
+            if match:
+                found[int(match.group(1))] = match.group(2).strip()
+        return found
+    return {}
+
+
+def _merge_tagged_soundscape(text, numbers):
+    """Merge selected per-shot soundscape lines into one scene soundscape line."""
+    source = str(text or "")
+    headers = list(_SECTION_HEADER.finditer(source))
+    for index, header in enumerate(headers):
+        if header.group("name").casefold() != "overall_soundscape":
+            continue
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(source)
+        entries = []
+        for line in source[header.end():end].splitlines():
+            match = _SOUNDSCAPE_SHOT_LINE.match(line)
+            if match:
+                entries.append((int(match.group(1)), match.group(2).strip()))
+        if not entries:
+            return source
+        wanted = set()
+        for number in numbers or ():
+            try:
+                wanted.add(int(number))
+            except (TypeError, ValueError):
+                continue
+        chosen = [body for number, body in entries if number in wanted]
+        if not chosen:
+            chosen = [body for _number, body in entries]
+        merged = []
+        had_room_tone = False
+        for body in chosen:
+            body = str(body or "").strip()
+            body = re.sub(r"^Diegetic sounds only:\s*", "", body,
+                          flags=re.IGNORECASE)
+            if re.search(r",?\s*quiet\s+room\s+tone\b\.?\s*$", body,
+                         flags=re.IGNORECASE):
+                had_room_tone = True
+                body = re.sub(r",?\s*quiet\s+room\s+tone\b\.?\s*$", "", body,
+                              flags=re.IGNORECASE).strip(" .,;:")
+            if body:
+                merged.append(body)
+        if had_room_tone:
+            merged.append("quiet room tone")
+        text_body = "Diegetic sounds only: " + "; ".join(merged) + "." if merged else (
+            "Diegetic sounds only: quiet room tone."
+        )
+        section = "overall_soundscape:\n" + text_body
+        suffix = source[end:]
+        if suffix:
+            section += "\n"
+        return source[:header.start()] + section + suffix
+    return source
 
 
 def split_shot_camera(text):
@@ -1235,6 +1311,7 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
     index = 0
     length_index = 0
     for section_index, (section, count) in enumerate(planned_sections):
+        soundscapes = _tagged_soundscapes(section)
         if lengths:
             # The array describes the whole film in shot order, including a
             # prompt split into pipe sections. Consume it across the sections
@@ -1298,6 +1375,8 @@ def plan_shots(prompt, shot_lengths=None, length_seconds=5.0, story_beats=None,
                     "duration": round(max(0.5, part_seconds), 3),
                     "status": "placeholder",
                 }
+                if number in soundscapes:
+                    shot["soundscape"] = soundscapes[number]
                 if heading:
                     shot["heading"] = heading
                 shots.append(shot)
@@ -1591,8 +1670,9 @@ def scene_prompt(prompt, scene_shots, missing=None, single=False):
         part for part in (head, heading, " ".join(actions)) if part
     ).strip()
     tail = text[section_end:].lstrip()
-    return (text[:integrated.end()].rstrip() + "\n" + merged
-            + (("\n" + tail) if tail else "")).strip()
+    scene_text = (text[:integrated.end()].rstrip() + "\n" + merged
+                  + (("\n" + tail) if tail else "")).strip()
+    return _merge_tagged_soundscape(scene_text, numbers)
 
 
 def beats_for_window(story_beats, window_start, window_end):
@@ -1930,6 +2010,10 @@ def merge_project(state, shots, fps, name=""):
                 kept.add(index)
         if kept:
             project[key] = sorted(kept)
+    # The adjustment lane's eye switch belongs to the editor, like the track
+    # switches above: a merge must keep it hidden when the editor hid it.
+    if state.get("adjustment_layer_hidden"):
+        project["adjustment_layer_hidden"] = True
     # A writer record is project state, not a plan input: a merge from the
     # editor must not drop the shot list whose scope decides the next plan.
     if isinstance(state.get("write"), dict):

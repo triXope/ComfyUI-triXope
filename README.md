@@ -258,15 +258,18 @@ instructions control of its own:
   the monitor whenever a video clip, audio clip or adjustment layer is selected (and no panel when
   nothing is). A video clip gets opacity and live Color FX (exposure, contrast, saturation,
   temperature, tint) plus its own **Effects** section, kept apart from the grade: film grain,
-  vertical scan lines, gate weave, colour aberration, edge blur and a vignette. An audio clip gets
+  film scratches, CRT scan lines, gate weave, colour aberration, edge blur and a vignette. An audio clip gets
   its volume (the monitor plays the full gain range, above 100% included), and an adjustment layer
   its strength, grade and effects; click an adjustment layer's lane to select it. A clip's panel also holds its seed, **↻** (Regenerate), **New seed**, **Extend** and
   **Delete**; Regenerate rebuilds that entire clip, Extend generates just the seconds a clip's edge gained as a continuation of its own material at that edge, feeding H3 the identity and style guidance without the shot's action line (a changed prompt or setting rebuilds the whole clip instead),
   and Delete asks first before removing it from the Timeline and Shot List. A rendered clip's
-  **Finishing** section offers **Upscale** and **DLSS5**, each disappearing once applied. An
+  **Finishing** section offers **Upscale**, **DLSS5** and **Face Detailer**, each disappearing
+  once applied. Right-click the selected clips to run **Upscale**, **DLSS5** or **Face Detailer**
+  on all of them in timeline order; clips that already have that pass applied are skipped. An
   **adjustment layer** track sits above every video track, holds no picture, and grades whatever
   the tracks below it composite to. **Queue all** renders every dirty shot and reuses finished
-  ones, **Cancel** stops the queue and keeps finished shots, and **Re-plan** asks first, restores
+  ones, **Cancel** stops the queue or a running export, removing the export's partial file and
+  keeping finished shots, and **Re-plan** asks first, restores
   every clip's planned order and length, closes gaps and returns deleted clips as placeholders.
   **Right-click a cut** between two video clips to open the transition menu; both clips must be
   rendered before a transition can be chosen, and a gap is not a cut. **Crossfade** blends them
@@ -379,7 +382,7 @@ What it can do:
   quietly standing in for the morph. A failed flow pass in an export is an eased
   cross-dissolve, reported once.
 - **Color and audio on the timeline** — every clip carries its own opacity, Color FX, optical
-  Effects (film grain, vertical scan lines, gate weave, colour aberration, edge blur, vignette) and
+  Effects (film grain, film scratches, CRT scan lines, gate weave, colour aberration, edge blur, vignette) and
   audio gain, and the adjustment layer carries a grade and effects over a span of the film; the monitor previews
   them live, the monitor plays any gain the slider sets (above 100% too) and the export applies
   the same grade, effects, opacity and gain to the picture and the mix.
@@ -390,7 +393,9 @@ What it can do:
 - **Export** — joins the shots into one MP4 (H.264 + AAC), applying each cut's effect
   transition on one video and audio track and mixing a film whose clips actually use more
   than one track; extra used tracks hard-cut and warn. It takes a poster frame from the
-  first shot. A partial film exports as long as one shot is rendered.
+  first shot. A partial film exports as long as one shot is rendered. While it runs, a
+  progress bar above the timeline shows the stage, frame count, percentage and estimated
+  time left. **Cancel** stops a running export, deletes its partial MP4 and clears the bar.
 
 Sockets (all optional, each one replaces something the node would make itself): `script_override`
 (screenplay text), `audio_override` (a performance to drive the film, or audio to transcribe),

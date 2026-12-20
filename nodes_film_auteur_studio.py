@@ -33,6 +33,7 @@ segment.
 
 from __future__ import annotations
 
+from collections import deque
 import contextvars
 import functools
 import glob
@@ -353,16 +354,25 @@ def _scheduler_names():
 
 
 def _latent_upscale_models():
+    """Latent upscale checkpoints (H3 and LTX) from ComfyUI's model folder."""
     models = ["None"]
     try:
         from .h3_latent_upscale import latent_upscale_model_names
         models += [name for name in latent_upscale_model_names() if name not in models]
     except Exception:
         pass
+    try:
+        import folder_paths
+        for name in sorted(folder_paths.get_filename_list("latent_upscale_models")):
+            if name not in models:
+                models.append(name)
+    except Exception:
+        pass
     return models
 
 
 UPSCALE_MODES = ("Off", "Latent", "Pixel", "Both")
+MODEL_TYPE_OPTIONS = ("Auto", "MiniMax-H3", "LTXV")
 
 # A latent upscale window is rendered on H3's frame grid, so the window picker offers
 # those lengths (22 + 17k frames) and nothing in between. Auto keeps the memory
@@ -480,6 +490,49 @@ def _vae_names():
         return sorted(str(name) for name in folder_paths.get_filename_list("vae"))
     except Exception:
         return []
+
+
+def _helper_file_choices(names):
+    """Dropdown choices for an H3 helper file: Auto, none, then files."""
+    choices = ["Auto", "none"]
+    for name in names:
+        text = str(name or "").strip()
+        if text and text not in choices:
+            choices.append(text)
+    return choices
+
+
+def _helper_file_kind_matches(name, kind):
+    """Whether a file name fits a helper slot's VAE role."""
+    base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    has_audio = "audio" in base
+    if kind == "video_vae":
+        return not has_audio
+    if kind == "audio_vae":
+        return has_audio
+    return True
+
+
+def _auto_h3_helper_file(names, kind):
+    """Pick an H3-named file for an H3 helper slot, or None.
+
+    kind is clip, video_vae or audio_vae. A video VAE skips names with
+    "audio" in the file name, and an audio VAE requires it.
+    """
+    from . import ltx_film
+    matches = []
+    for raw_name in names:
+        name = str(raw_name or "").strip()
+        if not name or name.casefold() == "none":
+            continue
+        if ltx_film.model_family_from_name(name) != ltx_film.FAMILY_H3:
+            continue
+        if not _helper_file_kind_matches(name, kind):
+            continue
+        matches.append(name)
+    if not matches:
+        return None
+    return sorted(set(matches), key=str.lower)[0]
 
 
 def _lora_names():
@@ -1056,11 +1109,11 @@ class FilmAuteurStudio(io.ComfyNode):
                 # The node loads its own models: the Universal Loader is no longer
                 # part of this workflow. file lists come from ComfyUI's folders.
                 io.Combo.Input("video_model", options=_unet_choices(), default=_unet_choices()[0],
-                               tooltip="MiniMax H3 video model (the sampling model every shot uses)."),
+                               tooltip="MiniMax H3 or LTX 2.5 video model (the sampling model every shot uses); the architecture is detected when it loads."),
                 io.Combo.Input("image_model_file", options=["none"] + _unet_names(), default="none",
-                               tooltip="Optional separate UNet for generated stills; none reuses the video model."),
+                               tooltip="Optional H3 UNet for generated stills. With an LTX video model, select an H3 model here to serve as the H3 helper for stills, voices and ControlNet."),
                 io.Combo.Input("h3_clip", options=["none"] + _clip_names(), default=(["none"] + _clip_names())[1] if len(_clip_names()) else "none",
-                               tooltip="H3 text encoder. One encoder, as the node's sampling needs."),
+                               tooltip="H3 or LTX text encoder. One encoder, matched to the selected video model."),
                 io.Combo.Input("text_clip", options=_text_clip_names(), default=_text_clip_names()[0],
                                tooltip=(
                                    "Text model the Write tab uses. The two Local: encoders run "
@@ -1069,11 +1122,11 @@ class FilmAuteurStudio(io.ComfyNode):
                                    "Models tab refreshes the list as it opens."
                                )),
                 io.Combo.Input("video_vae_file", options=["none"] + _vae_names(), default=(["none"] + _vae_names())[1] if len(_vae_names()) else "none",
-                               tooltip="Video VAE used to encode references and decode shots."),
+                               tooltip="Video VAE (H3 or LTX) used to encode references and decode shots."),
                 io.Combo.Input("image_vae_file", options=["none"] + _vae_names(), default="none",
-                               tooltip="Optional image VAE for generated stills; none reuses the video VAE."),
+                               tooltip="Optional Image VAE (H3 only) for generated stills; none reuses the video VAE."),
                 io.Combo.Input("audio_vae_file", options=["none"] + _vae_names(), default="none",
-                               tooltip="Audio VAE required for shot audio and generated voices."),
+                               tooltip="Audio VAE (H3 or LTX) required for shot audio and generated voices."),
                 io.Combo.Input("weight_dtype", options=["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2", "float16", "bfloat16", "float32"], default="default"),
                 io.Combo.Input("distribution_mode", options=[
                     "Auto: UNet GPU0 / Encoders GPU1",
@@ -1089,9 +1142,9 @@ class FilmAuteurStudio(io.ComfyNode):
                 io.Combo.Input("model_attention_backend", options=["ComfyUI default", "pytorch attention", "comfy kitchen attention"], default="ComfyUI default"),
                 io.Combo.Input("turbo_lora", options=_lora_names(), default="none",
                                tooltip=(
-                                   "Speed/turbo LoRA applied before every other video LoRA. "
-                                   "It is also the only LoRA (plus the 360 LoRA) a location "
-                                   "reference video receives."
+                                   "Turbo or distilled LoRA applied before every other video "
+                                   "LoRA. It is also the only LoRA (plus the 360 LoRA) a "
+                                   "location reference video receives."
                                )),
                 io.Float.Input("turbo_lora_strength", default=1.0, min=-10.0, max=10.0, step=0.01),
                 io.String.Input("video_loras_json", default="[]", multiline=True, socketless=True,
@@ -1469,6 +1522,60 @@ class FilmAuteurStudio(io.ComfyNode):
                         "shot's blocking, first and last frame. Off by default; "
                         "the picture does not change."
                     ),
+                ),
+                # Appended last so every earlier widget keeps its saved
+                # positional value. The Models tab draws it first in the
+                # Loading card; Auto keeps the loaded-model detection.
+                io.Combo.Input(
+                    "model_type", options=list(MODEL_TYPE_OPTIONS), default="Auto",
+                    tooltip=(
+                        "Model architecture for loading. Auto detects MiniMax-H3 "
+                        "or LTX 2.5 from the loaded video model and file name; "
+                        "MiniMax-H3 and LTXV force that architecture."
+                    ),
+                ),
+                # Appended after the earlier slots so old workflows keep their
+                # widget order. These H3 files feed H3-only helper passes when
+                # the main video model is LTX 2.5. Auto picks an H3-named file
+                # or reuses the main VAE when it is already H3-compatible.
+                io.Combo.Input(
+                    "h3_helper_clip",
+                    options=_helper_file_choices(_clip_names()), default="Auto",
+                    tooltip=(
+                        "CLIP for H3 helper passes when the video model is LTX "
+                        "2.5: stills, voices, ControlNet and H3 latent upscaling. "
+                        "Auto matches an H3 file whose name includes h3 or minimax; "
+                        "none disables the helper CLIP."
+                    ),
+                ),
+                io.Combo.Input(
+                    "h3_helper_vae_file",
+                    options=_helper_file_choices(_vae_names()), default="Auto",
+                    tooltip=(
+                        "Video VAE for H3 helper passes when the video model is "
+                        "LTX 2.5. Auto matches an H3 video VAE or reuses the main "
+                        "video VAE when it is already H3-compatible; none disables it."
+                    ),
+                ),
+                io.Combo.Input(
+                    "h3_helper_audio_vae_file",
+                    options=_helper_file_choices(_vae_names()), default="Auto",
+                    tooltip=(
+                        "Audio VAE for H3 helper shots and voices when the video "
+                        "model is LTX 2.5. Auto matches an H3 audio VAE or reuses "
+                        "the main audio VAE when it is already H3-compatible; none "
+                        "disables it."
+                    ),
+                ),
+                # Appended last so no saved workflow's widget values shift. The
+                # browser fills this in with the rendered monitor picture height
+                # before it queues an export; pixel-sized monitor effects use it
+                # as their scale reference so the export matches the preview.
+                io.Float.Input(
+                    "monitor_preview_height", default=200.0, min=32.0,
+                    max=10000.0, step=0.01, socketless=True,
+                    extra_dict={"hidden": True},
+                    tooltip="Rendered height of the monitor picture in CSS pixels.",
                 ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo, io.Hidden.unique_id],
@@ -2011,7 +2118,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 scheduler=str(kwargs.get("scheduler") or "simple"),
                 aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
                 megapixels=float(kwargs.get("megapixels", 0.54) or 0.54),
-                settings=kwargs,
+                settings=kwargs, model_info=models,
             ):
                 # Publish the assets the stopped run finished even if the
                 # in-generation publish was lost, so the bins and project file
@@ -2069,9 +2176,10 @@ class FilmAuteurStudio(io.ComfyNode):
                     sampler_name=str(kwargs.get("sampler_name") or "euler"),
                     scheduler=str(kwargs.get("scheduler") or "simple"),
                     aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
-                    megapixels=float(kwargs.get("megapixels", 0.54) or 0.54),
-                    settings=kwargs,
+                                        megapixels=float(kwargs.get("megapixels", 0.54) or 0.54),
+                    settings=kwargs, model_info=models,
                 )
+
             finally:
                 project["assets"] = assets
                 # Fresh references or storyboards change which labels the shot
@@ -2163,11 +2271,20 @@ class FilmAuteurStudio(io.ComfyNode):
             # The pencil on a character or prop card: redraw that one picture
             # from itself and the instruction, then publish the same card.
             try:
+                edit_pass = _studio_h3_helper_resources(
+                    models, "still image edits",
+                )
+                if edit_pass is not None:
+                    edit_model, edit_clip, edit_vae, _edit_audio = edit_pass
+                    edit_image_model = edit_model
+                else:
+                    edit_model, edit_clip, edit_vae = model, clip, video_vae
+                    edit_image_model = image_model
                 _edit_asset(
                     node_id=node_id, project=project, values=values, assets=assets,
-                    target=action_target, model=model,
-                    image_model=image_model,
-                    clip=clip, vae=video_vae, image_vae=image_vae,
+                    target=action_target, model=edit_model,
+                    image_model=edit_image_model,
+                    clip=edit_clip, vae=edit_vae, image_vae=image_vae,
                     settings=kwargs,
                 )
             finally:
@@ -2206,7 +2323,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     node_id=node_id, project=project, values=values, assets=assets,
                     target=asset_target, model=model,
                     image_model=image_model,
-                    location_model=location_model if location_model is not None else model,
+                    location_model=(location_model if location_model is not None else model),
                     clip=clip, vae=video_vae, image_vae=image_vae,
                     audio_vae=audio_vae,
                     seed=int(kwargs.get("seed", 0) or 0),
@@ -2215,7 +2332,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     scheduler=str(kwargs.get("scheduler") or "simple"),
                     aspect_ratio=str(kwargs.get("aspect_ratio") or "21:9 (Ultrawide)"),
                     megapixels=float(kwargs.get("megapixels", 0.54) or 0.54),
-                    settings=kwargs,
+                    settings=kwargs, model_info=models,
                 )
             finally:
                 project["assets"] = assets
@@ -2230,10 +2347,19 @@ class FilmAuteurStudio(io.ComfyNode):
             return io.NodeOutput(json.dumps([]), None)
         if node_id and action in ("voice", "regenerate_voice"):
             try:
+                voice_pass = _studio_h3_helper_resources(
+                    models, "voice generation", audio=True,
+                )
+                if voice_pass is not None:
+                    voice_model, voice_clip, voice_vae, voice_audio_vae = voice_pass
+                else:
+                    voice_model, voice_clip, voice_vae, voice_audio_vae = (
+                        model, clip, video_vae, audio_vae,
+                    )
                 _regenerate_character_voice(
                     node_id=node_id, project=project, values=values, assets=assets,
-                    target=voice_target, model=model, clip=clip, vae=video_vae,
-                    audio_vae=audio_vae,
+                    target=voice_target, model=voice_model, clip=voice_clip,
+                    vae=voice_vae, audio_vae=voice_audio_vae,
                     seed=int(kwargs.get("seed", 0) or 0),
                     steps=int(kwargs.get("steps", 20) or 20),
                     sampler_name=str(kwargs.get("sampler_name") or "euler"),
@@ -2323,6 +2449,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     model=model, vae=video_vae, clip=clip,
                     reference_face=values.get("reference_face"),
                     face_mask=values.get("face_mask"),
+                    model_info=models,
                 )
             finally:
                 project["assets"] = assets
@@ -2350,6 +2477,7 @@ class FilmAuteurStudio(io.ComfyNode):
                     audio_vae=audio_vae, settings=render_settings,
                     force_full=action == "regenerate",
                     controlnet_patch=controlnet_patch,
+                    model_info=models,
                 )
             finally:
                 project["assets"] = assets
@@ -2373,6 +2501,9 @@ class FilmAuteurStudio(io.ComfyNode):
                     settings=export_settings,
                 )
             finally:
+                # A cancel or failure ends the export's bar even when it lands
+                # before the video container exists.
+                _publish_export_progress(node_id, None)
                 project["assets"] = assets
                 _publish_project(node_id, project)
                 _publish_references(
@@ -2435,7 +2566,7 @@ class FilmAuteurStudio(io.ComfyNode):
                 node_id=node_id, project=project, values=values, assets=assets,
                 model=model, upscale_model=upscale_model,
                 clip=clip, vae=video_vae, audio_vae=audio_vae, settings=render_settings,
-                controlnet_patch=controlnet_patch,
+                controlnet_patch=controlnet_patch, model_info=models,
             )
         else:
             print("[FilmAuteurStudio] shot render skipped: connect model, clip, video_vae and audio_vae")
@@ -2904,6 +3035,79 @@ def _publish_export(node_id, asset):
         )
     except Exception as error:
         print("[FilmAuteurStudio] could not publish the export: %s" % error)
+
+
+def _publish_export_progress(node_id, progress):
+    """Send the export's frame progress to the studio's progress bar."""
+    try:
+        from server import PromptServer
+    except Exception:
+        return
+    instance = getattr(PromptServer, "instance", None)
+    if instance is None:
+        return
+    payload = {"node_id": str(node_id or "")}
+    if isinstance(progress, dict):
+        payload.update(progress)
+        payload.setdefault("active", True)
+    else:
+        payload["active"] = False
+    try:
+        instance.send_sync("film_auteur_studio.export_progress", payload)
+    except Exception as error:
+        print("[FilmAuteurStudio] could not publish export progress: %s" % error)
+
+
+def _export_progress_reporter(node_id, min_interval=0.1):
+    """Return a throttled progress reporter for one export run."""
+    last = {"time": 0.0, "value": -1, "phase": ""}
+
+    def report(value, total, phase, message="", force=False):
+        value = max(0, int(value or 0))
+        total = max(0, int(total or 0))
+        phase = str(phase or "")
+        if not force and phase == last["phase"] and value == last["value"]:
+            return
+        now = time.monotonic()
+        if not force and phase == "encoding" and now - last["time"] < min_interval:
+            return
+        last["time"] = now
+        last["value"] = value
+        last["phase"] = phase
+        _publish_export_progress(node_id, {
+            "value": value,
+            "total": total,
+            "frame": value,
+            "phase": phase,
+            "message": str(message or ""),
+            "active": True,
+        })
+
+    return report
+
+
+def _check_export_interrupted():
+    """Raise ComfyUI's cancel when the export's prompt was stopped."""
+    if not _interrupted():
+        return
+    try:
+        import comfy.model_management as model_management
+    except Exception:
+        model_management = None
+    if model_management is not None:
+        throw = getattr(
+            model_management, "throw_exception_if_processing_interrupted", None,
+        )
+        if callable(throw):
+            # ComfyUI's helper consumes its flag and raises its interrupt,
+            # which the execution loop records as an interrupted prompt.
+            throw()
+        interrupt_type = getattr(
+            model_management, "InterruptProcessingException", None,
+        )
+        if isinstance(interrupt_type, type):
+            raise interrupt_type()
+    raise RuntimeError("export cancelled")
 
 
 def _publish_blocking_job(state, node_id=""):
@@ -5280,7 +5484,7 @@ def _project_has_timeline_edits(project):
     return False
 
 
-def _shot_audio_arrays(shots):
+def _shot_audio_arrays(shots, check=None):
     """Load the saved audio of rendered shots in timeline order.
 
     Missing audio files are skipped: a video-only shot still exports, and the
@@ -5291,6 +5495,8 @@ def _shot_audio_arrays(shots):
     chunks = []
     sample_rate = 0
     for shot in shots:
+        if check is not None:
+            check()
         if not isinstance(shot, dict):
             chunks.append(None)
             continue
@@ -5351,14 +5557,77 @@ def _shot_audio_arrays(shots):
             sample_rate = int(window.get("sample_rate") or sample_rate)
         chunks.append(waveform)
     if chunks and sample_rate:
+        if check is not None:
+            check()
         chunks = _level_match_audio_chunks(chunks)
+        if check is not None:
+            check()
         for index, (shot, chunk) in enumerate(zip(shots, chunks)):
+            if check is not None:
+                check()
             if chunk is None or not isinstance(shot, dict):
                 continue
             gain = shot_volume(shot)
             if abs(gain - 1.0) > 1e-6:
                 chunks[index] = (chunk * gain).astype(np.float32, copy=False)
     return chunks, sample_rate
+
+
+def _shot_timeline_span(shot):
+    """Return a shot's (start, duration) from the timeline slot it owns.
+
+    ``start`` and ``duration`` are the layout fields; a saved ``end`` can be
+    stale after a trim, stretch, reorder or closed gap, so it is only a
+    fallback when ``duration`` is missing.
+    """
+    if not isinstance(shot, dict):
+        return 0.0, 0.0
+    start = max(0.0, _plain_number(shot.get("start"), 0.0))
+    duration = max(0.0, _plain_number(shot.get("duration"), 0.0))
+    if duration <= 0.0:
+        end = max(0.0, _plain_number(shot.get("end"), 0.0))
+        duration = max(0.0, end - start)
+    return start, duration
+
+
+def _shot_timeline_end(shot):
+    """The timeline second where a shot's slot ends."""
+    start, duration = _shot_timeline_span(shot)
+    return start + duration
+
+
+def _timeline_export_shots(shots, project=None):
+    """Rendered clips in play order, without removed or hidden rows.
+
+    The export reads the timeline geometry, never the saved list order: a
+    plain drag in the editor can move a clip before another without rewriting
+    ``order``. Removed shots and scene rows hidden under a lead row never
+    become exported clips, even if an older payload still carries them. A
+    shot whose video side was deleted stays in the list so its unlinked audio
+    still reaches the multitrack mixer; the picture streams skip it.
+    """
+    deleted = {
+        str(shot_id).strip()
+        for shot_id in ((project or {}).get("deleted_shots") or [])
+        if str(shot_id).strip()
+    }
+    kept = []
+    for index, shot in enumerate(shots or []):
+        if not isinstance(shot, dict):
+            continue
+        if shot.get("covered_by"):
+            continue
+        shot_id = str(shot.get("id") or "").strip()
+        if shot_id and shot_id in deleted:
+            continue
+        if shot.get("status") != "rendered":
+            continue
+        if not _asset_exists({"file": shot.get("segment")}):
+            continue
+        start, _duration = _shot_timeline_span(shot)
+        kept.append((start, index, shot))
+    kept.sort(key=lambda item: (item[0], item[1]))
+    return [shot for _start, _index, shot in kept]
 
 
 def _shot_gaps(shots):
@@ -5371,15 +5640,8 @@ def _shot_gaps(shots):
     gaps = []
     cursor = 0.0
     for shot in shots or []:
-        try:
-            start = max(0.0, float(shot.get("start") or 0.0))
-        except (TypeError, ValueError):
-            start = cursor
+        start, duration = _shot_timeline_span(shot)
         gaps.append(round(max(0.0, start - cursor), 3))
-        try:
-            duration = float(shot.get("duration") or 0.0)
-        except (TypeError, ValueError):
-            duration = 0.0
         cursor = max(cursor, start) + duration
     return gaps
 
@@ -5399,7 +5661,34 @@ def _export_join_steps(shots, fps):
     ]
 
 
-def _concat_shot_audio(shots, overlap_frames=0, fps=24, overlaps=None):
+def _export_expected_frames(project, shots, fps):
+    """Estimate the MP4's output frame count before encoding starts."""
+    rate = max(1, int(fps or 24))
+    steps = _export_join_steps(shots, rate)
+    total = sum(step["gap_frames"] for step in steps)
+    for shot in shots:
+        _start, duration = _shot_timeline_span(shot)
+        plan = _shot_edge_plan(shot)
+        if duration > 0:
+            frames = max(1, int(round(duration * rate)))
+        elif plan["media"] > 0:
+            window = max(
+                0.0, plan["media"] - plan["trim_in"] - plan["trim_out"],
+            )
+            frames = max(1, int(round(window * rate)))
+        else:
+            frames = 0
+        total += frames
+    overlap = max(1, round(rate * TRANSITION_SECONDS))
+    modes = _timeline_transition_modes(project, shots)
+    for index, mode in enumerate(modes):
+        if mode in ("cross dissolve", "morph cut") and index + 1 < len(steps) \
+                and steps[index + 1]["gap_frames"] <= 0:
+            total -= overlap
+    return max(1, total)
+
+
+def _concat_shot_audio(shots, overlap_frames=0, fps=24, overlaps=None, check=None):
     """Return (channels x samples waveform, sample rate) for all rendered shots.
 
     A positive overlap crossfades the audio at that cut by the same duration as
@@ -5412,13 +5701,15 @@ def _concat_shot_audio(shots, overlap_frames=0, fps=24, overlaps=None):
     import numpy as np
 
     shots = list(shots or [])
-    chunks, sample_rate = _shot_audio_arrays(shots)
+    chunks, sample_rate = _shot_audio_arrays(shots, check=check)
     if not chunks or not sample_rate or all(chunk is None for chunk in chunks):
         return None, 0
     gaps = _shot_gaps(shots)
     channels = max(int(chunk.shape[0]) for chunk in chunks if chunk is not None)
     normalized = []
     for shot, chunk in zip(shots, chunks):
+        if check is not None:
+            check()
         if chunk is None:
             # Keep a missing shot's silence in place so later audio does not slide
             # forward under the wrong part of the timeline. A saved length that
@@ -5441,6 +5732,8 @@ def _concat_shot_audio(shots, overlap_frames=0, fps=24, overlaps=None):
             np.zeros((channels, leading_samples), dtype=np.float32), output,
         ), axis=1)
     for index, chunk in enumerate(normalized[1:], 1):
+        if check is not None:
+            check()
         gap_samples = max(0, int(round(gaps[index] * sample_rate)))
         if gap_samples > 0:
             silence = np.zeros((channels, gap_samples), dtype=np.float32)
@@ -5463,7 +5756,7 @@ def _concat_shot_audio(shots, overlap_frames=0, fps=24, overlaps=None):
     return output, sample_rate
 
 
-def _project_audio_mix(project, shots, fps=24, overlap_frames=0, overlaps=None):
+def _project_audio_mix(project, shots, fps=24, overlap_frames=0, overlaps=None, check=None):
     """The project-aware timeline audio mix, including muted and unlinked lanes.
 
     A project with track edits is mixed on its actual audio tracks so muted
@@ -5478,9 +5771,12 @@ def _project_audio_mix(project, shots, fps=24, overlap_frames=0, overlaps=None):
             + [_audio_timeline_end(shot) for shot in shots if isinstance(shot, dict)]
             + [0.0]
         )
-        return _mixed_track_audio(project, shots, audio_tracks, total_seconds)
+        return _mixed_track_audio(
+            project, shots, audio_tracks, total_seconds, check=check,
+        )
     return _concat_shot_audio(
         shots, overlap_frames=overlap_frames, fps=fps, overlaps=overlaps,
+        check=check,
     )
 
 
@@ -5678,7 +5974,7 @@ def _audio_latent_time_correlation(audio):
     return _frame_axis_correlation(audio, audio.dim() - 1 if audio.dim() >= 3 else -1)
 
 
-def _decode_audio_waveform(audio_vae, latent):
+def _decode_audio_waveform(audio_vae, latent, ltx=False):
     """One decode attempt: (B, C, samples) waveform or None, plus a note."""
     import math
 
@@ -5697,15 +5993,23 @@ def _decode_audio_waveform(audio_vae, latent):
         waveform = waveform.unsqueeze(0)
     if waveform.dim() != 3:
         return None, "waveform shape %s" % (tuple(waveform.shape),)
+    offset_peak = float(waveform.mean(dim=[1, 2], keepdim=True).abs().max())
+    signal_peak = float((waveform - waveform.mean(dim=[1, 2], keepdim=True)).abs().max())
+    signal_std = float(torch.std(waveform, dim=[1, 2], keepdim=True).max())
+    if ltx:
+        # The LTX 2.5 audio VAE already decodes at waveform scale; applying
+        # the H3 5x-std normalization and DC removal would muffle it.
+        level = _audio_level(waveform)
+        return waveform, "%s dBFS (offset %+.3f, signal %.4f, std %.4f)" % (
+            "-inf" if level <= 0 else "%.1f" % (20.0 * math.log10(level)),
+            offset_peak, signal_peak, signal_std,
+        )
     # H3's audio VAE decodes to an arbitrary scale, and ComfyUI's own
     # VAEDecodeAudio divides it by 5x the clip's standard deviation (never
     # below 1). Without that step the raw decode sits far outside +/-1, so the
     # WAV writer clamps every sample and the clip becomes a flat band of DC.
     # The raw offset, offset-free signal and deviation are measured before that
     # scaling and reported, so a quiet decode can be read without guessing.
-    offset_peak = float(waveform.mean(dim=[1, 2], keepdim=True).abs().max())
-    signal_peak = float((waveform - waveform.mean(dim=[1, 2], keepdim=True)).abs().max())
-    signal_std = float(torch.std(waveform, dim=[1, 2], keepdim=True).max())
     # H3's audio VAE can leave a large offset on the decoded clip. The WAV
     # writer clamps every sample, so an offset that survives the scaling below
     # flattens the whole clip into one constant band: the shot's audio file is
@@ -5750,15 +6054,15 @@ def _decode_audio_latent(audio_vae, sampled, label=""):
         audio = next(
             (
                 stream.detach() for stream in reversed(streams)
-                if stream.dim() == 4 and int(stream.shape[1]) == 32
+                if stream.dim() == 4 and int(stream.shape[1]) in (8, 32)
             ),
             streams[-1].detach(),
         )
-    elif len(shape) == 4 and int(shape[1]) == 32 and callable(
+    elif len(shape) == 4 and int(shape[1]) in (8, 32) and callable(
         getattr(samples, "detach", None)
     ):
-        # A bare H3 audio latent, [B, 32, 2, T], handed over without the AV
-        # wrapper.
+        # A bare H3 [B, 32, 2, T] or LTX [B, 8, T, F] audio latent handed
+        # over without the AV wrapper.
         audio = samples.detach()
     else:
         # A plain video latent used to reach this point: it was unbound along
@@ -5798,7 +6102,10 @@ def _decode_audio_latent(audio_vae, sampled, label=""):
             or 44100
         )
     sample_rate = int(sample_rate)
-    waveform, note = _decode_audio_waveform(audio_vae, audio)
+    audio_ltx = int(audio.shape[1]) == 8
+    waveform, note = _decode_audio_waveform(
+        audio_vae, audio, ltx=audio_ltx,
+    )
     if waveform is None:
         print("[FilmAuteurStudio] audio decode %s: no audio (%s)"
               % (label or "pass", note))
@@ -6168,8 +6475,128 @@ def _conditioning_to_device(value, device):
     return value
 
 
+def _av_latent_streams(value):
+    """Return the video and audio streams of an H3 AV latent.
+
+    An H3 AV latent wraps ``[video, audio]`` in a nested tensor, a list, or
+    two tensors on ``.tensors``. A plain video tensor comes back with no
+    audio stream so older shot latents keep working unchanged.
+    """
+    samples = value.get("samples") if isinstance(value, dict) else value
+    if samples is None:
+        return None, None
+    streams = None
+    if getattr(samples, "is_nested", False):
+        unbind = getattr(samples, "unbind", None)
+        if callable(unbind):
+            try:
+                streams = unbind()
+            except Exception:
+                streams = None
+        if streams is None:
+            streams = getattr(samples, "tensors", None)
+    elif isinstance(samples, (list, tuple)):
+        streams = samples
+    elif hasattr(samples, "tensors"):
+        # Test doubles and wrappers can expose the streams without is_nested.
+        streams = samples.tensors
+    if streams is None:
+        return samples, None
+    try:
+        streams = list(streams)
+    except TypeError:
+        return samples, None
+    if not streams:
+        return None, None
+    audio = None
+    for stream in reversed(streams[1:]):
+        shape = tuple(getattr(stream, "shape", ()) or ())
+        if len(shape) == 4 and int(shape[1]) in (8, 32):
+            audio = stream
+            break
+    if audio is None and len(streams) > 1:
+        candidate = streams[1]
+        shape = tuple(getattr(candidate, "shape", ()) or ())
+        if len(shape) == 4:
+            audio = candidate
+    return streams[0], audio
+
+
+def _audio_latent_from_av(value):
+    """The [B,32,2,T] audio stream of a sampled H3 AV latent, or None."""
+    return _av_latent_streams(value)[1]
+
+
+def _audio_asset_on_cpu(audio):
+    """A decoded audio dict with its waveform moved to CPU for torch.save."""
+    if not isinstance(audio, dict) or audio.get("waveform") is None:
+        return None
+    waveform = audio.get("waveform")
+    if callable(getattr(waveform, "detach", None)):
+        waveform = waveform.detach()
+        if callable(getattr(waveform, "float", None)):
+            waveform = waveform.float()
+        if callable(getattr(waveform, "cpu", None)):
+            waveform = waveform.cpu()
+        if callable(getattr(waveform, "contiguous", None)):
+            waveform = waveform.contiguous()
+    try:
+        rate = int(audio.get("sample_rate") or 0)
+    except (TypeError, ValueError):
+        rate = 0
+    stored = {"waveform": waveform}
+    if rate > 0:
+        stored["sample_rate"] = rate
+    return stored
+
+
+def _audio_latent_window(audio_latent, step_from, step_to, total_steps):
+    """Cut a base audio latent to the same video-latent window the clip shows."""
+    if audio_latent is None:
+        return None
+    shape = tuple(getattr(audio_latent, "shape", ()) or ())
+    if len(shape) != 4:
+        return None
+    if int(step_from) <= 0 and int(step_to) >= int(total_steps):
+        return audio_latent
+    if int(shape[1]) == 8:
+        # LTX audio latent [B, 8, T, F]: slice its time axis proportionally
+        # to the video window.
+        total_audio = int(shape[2])
+        total = max(1, int(total_steps))
+        audio_start = max(0, min(total_audio, int(round(
+            float(step_from) / total * total_audio
+        ))))
+        audio_end = (
+            total_audio if int(step_to) >= total
+            else max(audio_start, min(total_audio, int(round(
+                float(step_to) / total * total_audio
+            ))))
+        )
+        if audio_start >= audio_end:
+            return None
+        return audio_latent[:, :, audio_start:audio_end, :]
+    if int(shape[1]) != 32:
+        return None
+    from .core import frames_to_audio_latents, video_frames_for_latents
+
+    start_frame = video_frames_for_latents(int(step_from))
+    end_frame = video_frames_for_latents(int(step_to))
+    audio_start = frames_to_audio_latents(start_frame)
+    audio_length = frames_to_audio_latents(end_frame - start_frame)
+    total_audio = int(shape[-1])
+    audio_end = (
+        total_audio if int(step_to) >= int(total_steps)
+        else min(total_audio, audio_start + audio_length)
+    )
+    if audio_start >= audio_end:
+        return None
+    return audio_latent[..., audio_start:audio_end]
+
+
 def _save_shot_latent(node_id, latent, category, index, name, project_path="",
-                       created_files=None, span=None, conditioning=None):
+                       created_files=None, span=None, conditioning=None,
+                       av_latent=None, audio=None, architecture=None, fps=None):
     """Save a shot's base H3 video latent beside its rendered clip.
 
     The Timeline's Upscale button would otherwise have to sample H3 again to
@@ -6178,6 +6605,12 @@ def _save_shot_latent(node_id, latent, category, index, name, project_path="",
     CPU so it costs a fraction of the pixels; the finishing pass can then
     resize it with the learned H3 latent upscaler and decode the result once.
     A missing latent only means the pass falls back to the pixel upscale.
+
+    ``av_latent`` is the full sampled AV latent when the caller also has the
+    video stream separately. Its [B,32,2,T] audio stream is stored as
+    ``audio_latent`` and ``audio`` is the decoded original waveform, so a
+    later upscale can hold the same audio the base video was synced to in the
+    joint sampler and mux that original sound as the final track.
 
     ``span`` is the whole material the latent covers. A render samples the
     whole slot even when the shot's trim marks show only a window of it, so
@@ -6198,13 +6631,16 @@ def _save_shot_latent(node_id, latent, category, index, name, project_path="",
         )
     import torch
 
-    samples = latent.get("samples") if isinstance(latent, dict) else latent
+    samples, inline_audio = _av_latent_streams(latent)
+    audio_latent = inline_audio
+    if av_latent is not None:
+        av_video, av_audio = _av_latent_streams(av_latent)
+        if av_audio is not None:
+            audio_latent = av_audio
+        if samples is None:
+            samples = av_video
     if samples is None:
         raise ValueError("no H3 latent was produced for this shot")
-    if getattr(samples, "is_nested", False):
-        samples = samples.unbind()[0]          # video stream of an AV latent
-    elif isinstance(samples, (list, tuple)):
-        samples = samples[0]
     if not hasattr(samples, "detach"):
         raise ValueError("the H3 latent is not a tensor")
     samples = samples.detach()
@@ -6215,6 +6651,19 @@ def _save_shot_latent(node_id, latent, category, index, name, project_path="",
             "a shot latent must be BxCxTxHxW; received %s"
             % (tuple(samples.shape),)
         )
+    stored_audio_latent = None
+    if audio_latent is not None:
+        shape = tuple(getattr(audio_latent, "shape", ()) or ())
+        if (len(shape) == 4 and int(shape[1]) in (8, 32)
+                and int(shape[0]) >= 1
+                and callable(getattr(audio_latent, "detach", None))):
+            try:
+                stored_audio_latent = audio_latent.detach().to(
+                    device="cpu", dtype=torch.float16,
+                ).contiguous()
+            except Exception:
+                stored_audio_latent = None
+    stored_audio = _audio_asset_on_cpu(audio)
     directory, subfolder = _output_paths(node_id, category, project_path)
     stem = "%02d_%s" % (int(index), _safe_component(name, "shot"))
     filename = "%s.latent.pt" % stem
@@ -6225,6 +6674,13 @@ def _save_shot_latent(node_id, latent, category, index, name, project_path="",
             prepare([path])
     stored = samples.to(device="cpu", dtype=torch.float16).contiguous()
     payload = {"version": SHOT_LATENT_VERSION, "samples": stored}
+    if architecture:
+        payload["architecture"] = str(architecture)
+    if fps is not None:
+        try:
+            payload["fps"] = float(fps)
+        except (TypeError, ValueError):
+            pass
     if recorded is not None:
         payload["span"] = recorded
     saved_conditioning = (
@@ -6233,6 +6689,10 @@ def _save_shot_latent(node_id, latent, category, index, name, project_path="",
     )
     if saved_conditioning is not None:
         payload["conditioning"] = saved_conditioning
+    if stored_audio_latent is not None:
+        payload["audio_latent"] = stored_audio_latent
+    if stored_audio is not None:
+        payload["audio"] = stored_audio
     torch.save(payload, path)
     record = _asset_record(directory, filename, subfolder)
     return {
@@ -6259,19 +6719,34 @@ def _video_frames_for_latents(latent_frames):
     return video_frames_for_latents(int(latent_frames))
 
 
-def _shot_latent_geometry(shot, total, fps=None):
+def _shot_latent_geometry(shot, total, fps=None, architecture=None):
     """The pixel frames a clip shows and the latent steps that hold them.
 
     Trim marks are seconds of the saved source; H3's own frame rate names
     the first and last pixel frame still on screen (the project fps only
     encodes the finished segment). H3's latent time axis packs frames
     unevenly, so the steps are found with the same grid H3 decodes with,
-    not by scaling the latent's frame count by the trim fraction.
+    not by scaling the latent's frame count by the trim fraction. LTX 2.5
+    uses its own 8n+1 video grid and the render's frame rate.
     """
     plan = _shot_edge_plan(shot)
     media = plan["media"]
     if media <= 0 or total < 2:
         return None
+    if architecture == "ltx_2_5":
+        from . import ltx_film
+
+        rate = float(fps or 24.0)
+        covered = ltx_film.ltx_video_frames_for_latents(total)
+        first = max(0, int(round(plan["trim_in"] * rate)))
+        last = min(
+            covered,
+            max(first + 1, int(round((media - plan["trim_out"]) * rate))),
+        )
+        geometry = ltx_film.ltx_latent_step_geometry(total, first, last)
+        if geometry is None:
+            return None
+        return geometry
     rate = _h3_render_fps()
     first = max(0, int(round(plan["trim_in"] * rate)))
     last = min(
@@ -6332,12 +6807,27 @@ def _load_shot_latent_window(shot, fps=None):
         print("[FilmAuteurStudio] ignored a saved latent that is not BxCxTxHxW: %s" % path)
         return None
     saved_conditioning = payload.get("conditioning") if isinstance(payload, dict) else None
+    saved_audio = payload.get("audio") if isinstance(payload, dict) else None
+    saved_audio_latent = payload.get("audio_latent") if isinstance(payload, dict) else None
+    saved_architecture = (
+        payload.get("architecture") if isinstance(payload, dict) else None
+    )
+    saved_fps = payload.get("fps") if isinstance(payload, dict) else None
+    if saved_fps is None:
+        saved_fps = fps
+    if saved_architecture is None:
+        saved_architecture = "minimax_h3"
     if _shot_latent_is_whole(span):
         return {
             "samples": samples, "conditioning": saved_conditioning,
+            "audio_latent": saved_audio_latent, "audio": saved_audio,
+            "architecture": saved_architecture, "source_fps": saved_fps,
             "first": None, "last": None, "base": None,
         }
-    geometry = _shot_latent_geometry(shot, int(samples.shape[2]))
+    geometry = _shot_latent_geometry(
+        shot, int(samples.shape[2]), fps=saved_fps,
+        architecture=saved_architecture,
+    )
     if geometry is None:
         print(
             "[FilmAuteurStudio] ignored the saved latent %s: its window for "
@@ -6348,6 +6838,13 @@ def _load_shot_latent_window(shot, fps=None):
     return {
         "samples": samples[:, :, geometry["step_from"]:geometry["step_to"]],
         "conditioning": saved_conditioning,
+        "audio_latent": _audio_latent_window(
+            saved_audio_latent, geometry["step_from"], geometry["step_to"],
+            int(samples.shape[2]),
+        ),
+        "audio": saved_audio,
+        "architecture": saved_architecture,
+        "source_fps": saved_fps,
         "first": geometry["first"],
         "last": geometry["last"],
         "base": geometry["base"],
@@ -6385,6 +6882,25 @@ def _load_shot_conditioning(shot):
     if not isinstance(payload, dict):
         return None
     return payload.get("conditioning")
+
+
+def _load_shot_saved_audio(shot):
+    """The decoded original audio stream stored beside a shot's latent, or None."""
+    file = str((shot or {}).get("latent_file") or "")
+    if not file:
+        return None
+    path = _asset_path({"file": file})
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        import torch
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        return None
+    audio = payload.get("audio") if isinstance(payload, dict) else None
+    if isinstance(audio, dict) and audio.get("waveform") is not None:
+        return audio
+    return None
 
 
 def _decode_video_latent(vae, latent):
@@ -7402,7 +7918,9 @@ def _upscale_images(images, positive, model, vae, settings, *,
                     enable_dlss5=True, enable_face_detailer=True,
                     enable_colorfx=False, reference_face=None, face_mask=None,
                     upscale_model=None, label="image", upscale_mode=None,
-                    apply_upscale_mode=False):
+                    apply_upscale_mode=False, audio_latent=None,
+                    architecture=None, h3_helper_model=None,
+                    h3_helper_vae=None, h3_helper_positive=None):
     """Run an image batch through the H3 Upscale, face, DLSS and Color FX stages.
 
     The shot renderer and the still generators share this so the settings have
@@ -7446,6 +7964,35 @@ def _upscale_images(images, positive, model, vae, settings, *,
                "running the pixel pass only" if mode == "both" else "skipping the upscale")
         )
         mode = "pixel" if mode == "both" else "off"
+    # The selected latent-upscale checkpoint decides the resizer architecture,
+    # independently of the video model that rendered the shot. An LTX
+    # checkpoint runs the LTX spatial resizer; an H3 checkpoint keeps the
+    # existing H3 path unchanged (routed to the H3 helper when the shot was
+    # rendered by LTX).
+    from . import ltx_film
+    latent_family = (
+        ltx_film.model_family_from_name(latent_model)
+        if has_latent_model else ltx_film.FAMILY_UNKNOWN
+    )
+    ltx_latent_path = use_latent and latent_family == ltx_film.FAMILY_LTX
+    if ltx_latent_path:
+        latent_shape = tuple(getattr(latent, "shape", ()) or ())
+        if len(latent_shape) >= 2 and int(latent_shape[1]) == 24:
+            raise RuntimeError(
+                "[FilmAuteurStudio] %s upscale: the selected latent upscale model "
+                "%s is an LTX model, but the shot latent is an H3 latent; select "
+                "an H3 latent upscale model for H3 shots" % (label, latent_model)
+            )
+    elif (use_latent and architecture == ltx_film.FAMILY_LTX
+          and latent_family == ltx_film.FAMILY_H3):
+        latent_shape = tuple(getattr(latent, "shape", ()) or ())
+        if len(latent_shape) >= 2 and int(latent_shape[1]) != 24:
+            raise RuntimeError(
+                "[FilmAuteurStudio] %s upscale: the selected H3 latent upscale "
+                "model %s cannot resize this LTX shot latent. Select an LTX latent "
+                "upscale model (H3 or LTX), or render at least one shot pass with an "
+                "H3 helper model available" % (label, latent_model)
+            )
     # The pixel upscale model is a shot setting; the reference and storyboard
     # chains keep their own fixed pass.
     pixel_model = pixel_model if apply_upscale_mode else "None"
@@ -7456,14 +8003,63 @@ def _upscale_images(images, positive, model, vae, settings, *,
         else model
     )
 
+    def run_ltx_latent(images_in, latent_in):
+        """Resize an LTX video latent with the selected LTX upscale model."""
+        import math
+
+        shape = tuple(getattr(images_in, "shape", ()) or ())
+        src_h = int(shape[1]) if len(shape) >= 3 else int(latent_in.shape[-2]) * 32
+        src_w = int(shape[2]) if len(shape) >= 3 else int(latent_in.shape[-1]) * 32
+        budget = max(1.0, float(scale_megapixels) * 1024.0 * 1024.0)
+        factor = max(1.0, math.sqrt(budget / max(1.0, float(src_h * src_w))))
+        target_h = max(src_h, int(round(src_h * factor)))
+        target_w = max(src_w, int(round(src_w * factor)))
+        target_lat_h = max(int(latent_in.shape[-2]), int(math.ceil(target_h / 32.0)))
+        target_lat_w = max(int(latent_in.shape[-1]), int(math.ceil(target_w / 32.0)))
+        upscaled = ltx_film.upscale_ltx_latent(
+            latent_in, model_name=latent_model,
+            target_lat_h=target_lat_h, target_lat_w=target_lat_w, vae=vae,
+        )
+        decoded = _decode_video_latent(vae, upscaled)
+        print(
+            "[FilmAuteurStudio] %s LTX latent upscale: %s, latent %dx%d -> %dx%d"
+            % (label, latent_model, int(latent_in.shape[-2]),
+               int(latent_in.shape[-1]), target_lat_h, target_lat_w)
+        )
+        return decoded
+
+    # When the main video model is LTX, H3-only chains (H3 latent upscale,
+    # tile diffusion, face detailer) run on the H3 helper model when one exists.
+    engine_model = model
+    if (architecture == ltx_film.FAMILY_LTX
+            and h3_helper_model is not None):
+        engine_model = h3_helper_model
+        if mode in ("latent", "both") and not ltx_latent_path:
+            upscale_pass_model = h3_helper_model
+
+    helper_engine_active = (
+        architecture == ltx_film.FAMILY_LTX and h3_helper_model is not None
+    )
+    engine_positive = (
+        h3_helper_positive
+        if helper_engine_active and h3_helper_positive is not None
+        else positive
+    )
+    engine_vae = (
+        h3_helper_vae
+        if helper_engine_active and h3_helper_vae is not None
+        else vae
+    )
+
     def run(engine_mode, engine_image, engine_latent=None, pixel_pass_model="None",
             dlss=None, face=None, color=None):
         result = H3UpscaleEngine().upscale(
-            model=upscale_pass_model if engine_mode == "latent" else model,
-            positive=positive,
-            vae=vae,
+            model=upscale_pass_model if engine_mode == "latent" else engine_model,
+            positive=engine_positive,
+            vae=engine_vae,
             image=engine_image,
             latent=engine_latent,
+            audio_latent=audio_latent,
             h3_upscale_mode=engine_mode,
             upscale_model=pixel_pass_model,
             latent_upscale_model=latent_model if engine_mode == "latent" else "None",
@@ -7536,17 +8132,24 @@ def _upscale_images(images, positive, model, vae, settings, *,
     if mode == "both":
         # Both: the learned latent resize first, then a second pass with the
         # pixel upscale, and only then the face, DLSS and Color FX stages.
-        latent_frames = run(
-            "latent", images, engine_latent=latent,
-            dlss=False, face=False, color=False,
-        )
+        if ltx_latent_path:
+            latent_frames = run_ltx_latent(images, latent)
+        else:
+            latent_frames = run(
+                "latent", images, engine_latent=latent,
+                dlss=False, face=False, color=False,
+            )
         pixel_frames = run(
             "pixel", latent_frames, pixel_pass_model=pixel_model,
             dlss=False, face=False, color=False,
         )
         polished = run("off", pixel_frames)
     elif mode == "latent":
-        polished = run("latent", images, engine_latent=latent)
+        if ltx_latent_path:
+            latent_frames = run_ltx_latent(images, latent)
+            polished = run("off", latent_frames)
+        else:
+            polished = run("latent", images, engine_latent=latent)
     elif mode == "pixel":
         polished = run("pixel", images, pixel_pass_model=pixel_model)
     else:
@@ -10239,6 +10842,35 @@ def _shot_prompt(text, local_index):
     if selected is None:
         return text
     target = numbers[selected]
+
+    def audio_sections():
+        """Keep this shot's soundscape if nodes_film is unavailable (tests)."""
+        try:
+            from .film_auteur_studio_plan import _tagged_soundscapes
+        except Exception:
+            return []
+        sound = _tagged_soundscapes(text).get(target)
+        if not sound:
+            return []
+        parts = ["overall_soundscape:\n" + sound]
+        header = re.search(
+            r"(?im)^[ \t]*non_diegetic_music[ \t]*:[ \t]*", text
+        )
+        if header:
+            body = text[header.end():]
+            stop = re.search(
+                r"(?im)^[ \t]*(?:subject_definitions|summary|"
+                r"retention_analysis|detailed_description|"
+                r"integrated_multimodal_description|overall_soundscape)[ \t]*:",
+                body,
+            )
+            if stop:
+                body = body[:stop.start()]
+            body = body.strip()
+            if body:
+                parts.append("non_diegetic_music:\n" + body)
+        return parts
+
     if numbers.count(target) == 1:
         try:
             from .nodes_film import _prompt_for_shot
@@ -10256,7 +10888,16 @@ def _shot_prompt(text, local_index):
     # dropped just because two shots share a number.
     end = headers[selected + 1].start() if selected + 1 < len(headers) else len(text)
     preamble = text[:headers[0].start()].strip()
-    shot = text[headers[selected].start():end].strip()
+    shot_block = text[headers[selected].start():end]
+    trailing = re.search(
+        r"(?im)^[ \t]*(?:subject_definitions|summary|retention_analysis|"
+        r"detailed_description|integrated_multimodal_description|"
+        r"overall_soundscape|non_diegetic_music)[ \t]*:",
+        shot_block,
+    )
+    if trailing:
+        shot_block = shot_block[:trailing.start()]
+    shot = shot_block.strip()
     local_text = (chr(10) * 2).join(part for part in (preamble, shot) if part)
     try:
         from .nodes_film import _prompt_for_shot
@@ -10264,7 +10905,9 @@ def _shot_prompt(text, local_index):
             local_text, target, _CURRENT_SHOT_BEATS.get(),
         )
     except Exception:
-        local_prompt = local_text
+        local_prompt = "\n\n".join(
+            part for part in [local_text.strip()] + audio_sections() if part
+        )
     return local_prompt
 
 
@@ -10770,8 +11413,18 @@ def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_video
                    cross_shot_video_reference=None, cross_shot_video_audio=None,
                    cross_shot_stills=None,
                    chain_video_latent=None, chain_audio_latent=None,
-                   chain_tail_fallback=None):
-    """One H3 video pass for one planned shot."""
+                   chain_tail_fallback=None, architecture=None, fps=24.0):
+    """One video pass for one planned shot: LTX 2.5 or the existing H3 engine."""
+    if str(architecture or "").lower() in ("ltx", "ltx_2_5", "ltx-2.5"):
+        return _run_ltx_shot_pass(
+            model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+            prompt=prompt, mode=mode, refs=refs, ref_videos=ref_videos,
+            ref_audios=ref_audios, keyframe=keyframe, seed=seed, steps=steps,
+            sampler_name=sampler_name, scheduler=scheduler, denoise=denoise,
+            aspect_ratio=aspect_ratio, megapixels=megapixels,
+            length_seconds=length_seconds, audio_drive=audio_drive,
+            drive_audio=drive_audio, fps=fps,
+        )
     from .nodes_film import H3FilmEngine
     transition_mode = _h3_transition_mode(transition_mode)
     (window_frames, overlap_frames, window_frames_mode,
@@ -10891,6 +11544,61 @@ def _run_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs, ref_video
     return frames, positives[0], sampled[0]["samples"].tensors[0], sampled[0]
 
 
+def _run_ltx_shot_pass(*, model, clip, vae, audio_vae, prompt, mode, refs,
+                       ref_videos, ref_audios, keyframe, seed, steps,
+                       sampler_name, scheduler, denoise, aspect_ratio, megapixels,
+                       length_seconds, audio_drive=False, drive_audio=None,
+                       fps=24.0, architecture=None):
+    """One LTX 2.5 joint video+audio pass for one planned shot.
+
+    Prompt text is untouched (the studio's H3 prompt criteria still apply).
+    The LTX conditioner receives the keyframe as its first-frame guide and the
+    drive audio, when present, as its locked audio stream. Other H3-only
+    references are named in the log and do not enter this pass.
+    """
+    import math
+
+    from . import ltx_film
+    from .nodes_film import aspect_megapixel_size
+
+    if refs is not None or ref_videos is not None or ref_audios is not None:
+        print(
+            "[FilmAuteurStudio] LTX 2.5 shot: reference pictures/videos/audios "
+            "are sent only through the keyframe and prompt; continuing the "
+            "shot's described action."
+        )
+    width, height = aspect_megapixel_size(str(aspect_ratio), float(megapixels))
+    raw_frames = max(1, int(math.ceil(
+        max(0.1, float(length_seconds)) * float(fps or 24.0)
+    )))
+    aligned_frames = ltx_film.align_ltx_frames(raw_frames)
+    image = keyframe
+    try:
+        if image is not None and int(image.shape[0]) > 1:
+            image = image[:1]
+    except Exception:
+        pass
+    locked_audio = drive_audio if bool(audio_drive) and drive_audio else None
+    result = ltx_film.run_ltx_shot(
+        model=model, clip=clip, video_vae=vae, audio_vae=audio_vae,
+        prompt=prompt,
+        width=int(width), height=int(height),
+        aligned_frames=int(aligned_frames),
+        fps=float(fps or 24.0),
+        seed=int(seed), steps=int(steps),
+        sampler_name=str(sampler_name or "euler"),
+        scheduler=str(scheduler or "simple"),
+        denoise=float(denoise),
+        image=image,
+        drive_audio=locked_audio,
+        generate_audio=audio_vae is not None,
+    )
+    frames = _decode_video_latent(vae, result["video_latent"])
+    return (
+        frames, result["positive"], result["video_latent"], result["sampled"],
+    )
+
+
 class ShotGuardError(RuntimeError):
     """Raised before an unsafe shot reaches H3 sampling."""
 
@@ -10899,22 +11607,28 @@ class ContinuityGuardError(RuntimeError):
     """Raised when a multi-shot render has no continuity protection armed."""
 
 
-def _guard_shot_memory(shot, settings):
+def _guard_shot_memory(shot, settings, architecture=None, fps=None):
     """Catch a shot that cannot fit the current output budget before sampling.
 
     The H3 sliding sampler still allocates the full-shot latent and decode, so a
     shot longer than one safe window can exhaust memory even though sampling is
     windowed. The hard cap is max_shot_frames; when CUDA is available the same
     conservative per-pixel estimate used by the H3 upscaler is also consulted.
+    LTX 2.5 uses its own 8n+1 frame grid and the project frame rate.
     """
     if not bool(settings.get("shot_guard", False)):
         return
     import math
 
-    fps = 24.0  # H3FilmEngine converts length_seconds at its fixed 24 fps.
+    is_ltx = str(architecture or "").lower() in ("ltx", "ltx_2_5", "ltx-2.5")
+    fps = float(fps or 24.0) if is_ltx else 24.0
     duration = max(0.0, float(shot.get("duration") or 0.0))
-    frames = max(5, int(math.ceil(duration * fps)))
-    cap = max(22, int(settings.get("max_shot_frames", 362) or 362))
+    frames = max(1 if is_ltx else 5, int(math.ceil(duration * fps)))
+    if is_ltx:
+        from . import ltx_film
+        frames = ltx_film.align_ltx_frames(frames)
+    cap = max(1 if is_ltx else 22,
+              int(settings.get("max_shot_frames", 362) or 362))
     budget = cap
     try:
         import torch
@@ -13007,7 +13721,7 @@ def _auto_mode(assets, project_path=""):
 def _ensure_mode_assets(*, node_id, project, values, assets, mode, model,
                         image_model=None, location_model=None, clip, vae, audio_vae,
                         image_vae=None, seed, steps, sampler_name, scheduler,
-                        aspect_ratio, megapixels, settings):
+                        aspect_ratio, megapixels, settings, model_info=None):
     """Fill the asset sets required by the Render tab's mode before a render."""
     project_path = project.get("project_path") or ""
     requested = str(mode or "auto").strip().lower()
@@ -13046,6 +13760,7 @@ def _ensure_mode_assets(*, node_id, project, values, assets, mode, model,
         force_references=False, force_storyboards=False,
         seed=seed, steps=steps, sampler_name=sampler_name, scheduler=scheduler,
         aspect_ratio=aspect_ratio, megapixels=megapixels, settings=settings,
+        model_info=model_info,
     )
 
 
@@ -13277,9 +13992,10 @@ def _shot_edge_plan(shot, media=None):
     return {"media": media, "trim_in": trim_in, "trim_out": trim_out}
 
 
-#: The version of the shot latent file this pack writes. Version 2 records the
-#: exact material the latent covers; a version 1 file predates that record.
-SHOT_LATENT_VERSION = 2
+#: The version of the shot latent file this pack writes. Version 3 also stores
+#: the base sampler's audio latent and decoded original audio stream; version 2
+#: records the exact material the latent covers; a version 1 file predates that.
+SHOT_LATENT_VERSION = 3
 
 
 def _shot_latent_span(shot, media=None):
@@ -13872,6 +14588,16 @@ _EXTENSION_DROPPED_SECTIONS = frozenset((
     "summary", "detailed_description", "overall_soundscape",
     "non_diegetic_music",
 ))
+_EXTENSION_NO_MUSIC_VALUES = frozenset((
+    "", "n/a", "na", "none", "null", "silent", "silence", "no music",
+    "no non-diegetic music", "no score",
+))
+
+
+def _extension_music_requested(value):
+    """True when a non_diegetic_music section asks for actual music."""
+    text = " ".join(str(value or "").split()).strip(" .;:-").casefold()
+    return bool(text) and text not in _EXTENSION_NO_MUSIC_VALUES
 
 
 def _extension_guidance(prompt):
@@ -13884,9 +14610,11 @@ def _extension_guidance(prompt):
     soundscape or music section are dropped. A bare action prompt has no shared
     guidance to keep, so it is dropped whole.
 
-    Returns ``(text, had_soundscape, had_music)``; the flags let the caller
-    replace a dropped soundscape with a continuation instruction instead of
-    leaving the audio section silent.
+    Returns ``(text, had_soundscape, had_music)``. ``had_music`` is true only
+    when the dropped ``non_diegetic_music`` section contains real music, not
+    ``N/A`` or another empty marker. The flags let the caller replace a dropped
+    soundscape with a continuation instruction that keeps only diegetic sound
+    when no music was requested.
     """
     text = str(prompt or "").replace(HARD_CUT_NOTE, "").strip()
     if not text:
@@ -13909,7 +14637,8 @@ def _extension_guidance(prompt):
     in_shot = False
     dropping = False
     had_soundscape = False
-    had_music = False
+    in_music = False
+    music_lines = []
     for line in lines:
         header = _PROMPT_SECTION_HEADER_RE.match(line)
         if header:
@@ -13918,7 +14647,11 @@ def _extension_guidance(prompt):
             in_shot = False
             dropping = name in _EXTENSION_DROPPED_SECTIONS
             had_soundscape = had_soundscape or name == "overall_soundscape"
-            had_music = had_music or name == "non_diegetic_music"
+            in_music = name == "non_diegetic_music"
+            if in_music:
+                inline_music = line[header.end():].strip()
+                if inline_music:
+                    music_lines.append(inline_music)
             if dropping:
                 continue
             inline = _EXTENSION_SHOT_INLINE_RE.search(line, header.end())
@@ -13937,8 +14670,11 @@ def _extension_guidance(prompt):
                 kept.append(prefix)
             in_shot = True
             dropping = False
+            in_music = False
             continue
         if in_shot or dropping:
+            if dropping and in_music and line.strip():
+                music_lines.append(line.strip())
             continue
         # The palette chart is not identity or style guidance: its definition
         # describes a swatch row, which a sparse continuation prompt can render
@@ -13953,6 +14689,7 @@ def _extension_guidance(prompt):
                 continue
         kept.append(line)
     shared = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    had_music = _extension_music_requested("\n".join(music_lines))
     return shared, had_soundscape, had_music
 
 
@@ -13979,15 +14716,24 @@ def _extension_instruction(prompt, direction, seconds):
             "repeat an earlier beat, jump past the pinned edge into the take, "
             "cut, or change the cast, wardrobe, set, camera or light." % seconds
         )
-        soundscape = (
-            "overall_soundscape:\nKeep the ambience, room tone and music that "
-            "lead into the pinned edge; carry any voice already speaking "
-            "toward its first visible frame without restarting the dialogue."
-        )
-        music = (
-            "non_diegetic_music:\nKeep the music bed that leads into the "
-            "pinned edge; do not restart the cue."
-        )
+        if had_music:
+            soundscape = (
+                "overall_soundscape:\nKeep the ambience, room tone and music that "
+                "lead into the pinned edge; carry any voice already speaking "
+                "toward its first visible frame without restarting the dialogue."
+            )
+            music = (
+                "non_diegetic_music:\nKeep the music bed that leads into the "
+                "pinned edge; do not restart the cue."
+            )
+        else:
+            soundscape = (
+                "overall_soundscape:\nDiegetic sounds only. Keep the room tone and "
+                "ambience that lead into the pinned edge; carry any voice already "
+                "speaking toward its first visible frame without restarting the "
+                "dialogue."
+            )
+            music = "non_diegetic_music:\nN/A"
     else:
         parts.append(
             "Continuation pass only: this is not a new shot and must not "
@@ -14001,19 +14747,28 @@ def _extension_instruction(prompt, direction, seconds):
             "repeat an earlier beat, replay anything before the pinned edge, "
             "cut, or change the cast, wardrobe, set, camera or light." % seconds
         )
-        soundscape = (
-            "overall_soundscape:\nContinue the ambience, room tone and music "
-            "already in progress at the pinned edge; carry any voice that is "
-            "already speaking into the continuation without restarting the "
-            "dialogue."
-        )
-        music = (
-            "non_diegetic_music:\nContinue the music bed already playing; do "
-            "not restart the cue."
-        )
+        if had_music:
+            soundscape = (
+                "overall_soundscape:\nContinue the ambience, room tone and music "
+                "already in progress at the pinned edge; carry any voice that is "
+                "already speaking into the continuation without restarting the "
+                "dialogue."
+            )
+            music = (
+                "non_diegetic_music:\nContinue the music bed already playing; do "
+                "not restart the cue."
+            )
+        else:
+            soundscape = (
+                "overall_soundscape:\nDiegetic sounds only. Continue the room tone "
+                "and ambience already in progress at the pinned edge; carry any "
+                "voice that is already speaking into the continuation without "
+                "restarting the dialogue."
+            )
+            music = "non_diegetic_music:\nN/A"
     if had_soundscape:
         parts.append(soundscape)
-    if had_music:
+    if had_music or had_soundscape:
         parts.append(music)
     return "\n\n".join(parts)
 
@@ -14332,7 +15087,7 @@ def _load_segment_tail_audio(asset, seconds, end_seconds=None):
 
 def _render_single_shot(*, node_id, project, values, assets, shot_id, model,
                         upscale_model=None, clip, vae, audio_vae, settings,
-                        force_full=False, controlnet_patch=None):
+                        force_full=False, controlnet_patch=None, model_info=None):
     """Render one shot on its own, either extending it or replacing it.
 
     ``force_full`` is the Timeline's Regenerate button: it rebuilds the whole
@@ -14367,7 +15122,7 @@ def _render_single_shot(*, node_id, project, values, assets, shot_id, model,
         node_id=node_id, project=project, values=values, assets=assets,
         model=model, upscale_model=upscale_model, clip=clip, vae=vae,
         audio_vae=audio_vae, settings=settings, only_shot=shot_id,
-        controlnet_patch=controlnet_patch,
+        controlnet_patch=controlnet_patch, model_info=model_info,
     )
 
 
@@ -14376,7 +15131,7 @@ def _apply_shot_extension(
         model, upscale_model, clip, vae, audio_vae, refs, ref_videos, ref_audios,
         head, tail, seed, full_digest, project_path, base_w, base_h,
         context_frames, controlnet_patch=None, reference_face=None, face_mask=None,
-        face_detailer=False):
+        face_detailer=False, model_info=None):
     """Generate the seconds a clip's edge gained and splice them onto its media.
 
     The clip's own visible edge is pinned as the first frame of a tail pass (or
@@ -14390,6 +15145,38 @@ def _apply_shot_extension(
     import shutil
     import torch
 
+    from . import ltx_film
+    info = model_info if isinstance(model_info, dict) else {}
+    architecture = info.get("architecture") or ltx_film.FAMILY_H3
+    h3_helper = info.get("h3_helper_model")
+    helper_clip = clip
+    helper_vae = vae
+    helper_audio_vae = audio_vae
+    latent_model = str(settings.get("latent_upscale_model") or "None").strip()
+    latent_family = (
+        ltx_film.model_family_from_name(latent_model)
+        if latent_model.casefold() not in ("", "none") else ltx_film.FAMILY_UNKNOWN
+    )
+    upscale_mode = str(settings.get("upscale_mode") or "Latent").strip().lower()
+    if (architecture == ltx_film.FAMILY_LTX
+            and upscale_mode in ("latent", "both")
+            and latent_family == ltx_film.FAMILY_H3):
+        if h3_helper is None:
+            raise RuntimeError(
+                "[FilmAuteurStudio] shot %s extension uses the H3 latent "
+                "upscale model %s, which needs an H3 helper model while the "
+                "video model is LTX 2.5. Select an H3 model in Image Model "
+                "(H3 only) (Models tab) or select an LTX latent upscale model."
+                % (shot.get("id"), latent_model)
+            )
+        architecture = ltx_film.FAMILY_H3
+        model = info.get("h3_helper_shot_model") or h3_helper
+        upscale_model = info.get("h3_helper_upscale_model") or model
+        _helper_model, helper_clip, helper_vae, helper_audio_vae = (
+            _studio_h3_helper_resources(
+                info, "shot %s extension" % shot.get("id"), audio=True,
+            )
+        )
     plan = _shot_edge_plan(shot)
     visible_end = max(0.0, plan["media"] - plan["trim_out"])
     new_frames = {}
@@ -14401,6 +15188,7 @@ def _apply_shot_extension(
     for direction, seconds in (("head", head), ("tail", tail)):
         if seconds <= 0.0005:
             continue
+        tail_audio_raw = None
         if direction == "head":
             previous = _cross_shot_source(shots, position)
             if previous is None:
@@ -14454,15 +15242,13 @@ def _apply_shot_extension(
                         "reference: %s" % (shot.get("id"), error)
                     )
             reference_audio = None
-            if (audio_vae is not None
-                    and bool(settings.get("voice_continuity", True))):
+            if bool(settings.get("voice_continuity", True)):
                 try:
-                    tail_audio = _load_segment_tail_audio(
+                    tail_audio_raw = _load_segment_tail_audio(
                         {"file": shot.get("audio_file") or shot.get("segment")},
                         int(context_frames) / float(_h3_render_fps()),
                         end_seconds=visible_end,
                     )
-                    reference_audio = _encode_tail_audio(audio_vae, tail_audio)
                 except Exception as error:
                     print(
                         "[FilmAuteurStudio] shot %s extension has no voice "
@@ -14481,27 +15267,73 @@ def _apply_shot_extension(
             "[FilmAuteurStudio] shot %s: %s extension of %.2fs continues the "
             "take's own edge" % (shot.get("id"), direction, seconds)
         )
-        _guard_shot_memory({**shot, "duration": seconds}, settings)
-        last_prompt = _extension_instruction(shot_prompt, direction, seconds)
-        # This pass conditions on its own shorter length, so its control video
-        # is built on that same H3 frame count instead of the whole shot's.
+        pass_architecture = architecture
         pass_model = model
+        pass_clip = helper_clip
+        pass_vae = helper_vae
+        pass_audio_vae = helper_audio_vae
         if controlnet_patch is not None:
             control_video = _shot_control_frames(
                 shot, settings, base_w, base_h,
                 seconds=seconds + _EXTENSION_OVERLAP_SECONDS,
             )
             if control_video is not None:
+                if pass_architecture == ltx_film.FAMILY_LTX:
+                    if h3_helper is None:
+                        raise RuntimeError(
+                            "[FilmAuteurStudio] shot %s %s extension uses "
+                            "ControlNet, which needs an H3 helper model while "
+                            "the video model is LTX 2.5. Select an H3 model in "
+                            "Image Model (H3 only) under Models, or set ControlNet to "
+                            "none." % (shot.get("id"), direction)
+                        )
+                    pass_architecture = ltx_film.FAMILY_H3
+                    pass_model = info.get("h3_helper_shot_model") or h3_helper
+                    _helper_model, pass_clip, pass_vae, pass_audio_vae = (
+                        _studio_h3_helper_resources(
+                            info,
+                            "shot %s %s extension ControlNet pass"
+                            % (shot.get("id"), direction),
+                            audio=True,
+                        )
+                    )
                 pass_model = _apply_shot_controlnet(
-                    model, controlnet_patch, vae, control_video, settings,
+                    pass_model, controlnet_patch, pass_vae, control_video, settings,
                 )
                 print(
                     "[FilmAuteurStudio] shot %s %s extension: %d-frame "
-                    "blocking control video"
-                    % (shot.get("id"), direction, int(control_video.shape[0]))
+                    "blocking control video (%s)"
+                    % (shot.get("id"), direction, int(control_video.shape[0]),
+                       pass_architecture)
                 )
+        if pass_architecture == ltx_film.FAMILY_LTX:
+            pass_upscale_model = upscale_model
+        else:
+            pass_upscale_model = (
+                (info.get("h3_helper_upscale_model") or pass_model)
+                if info.get("architecture") == ltx_film.FAMILY_LTX
+                else upscale_model
+            )
+        if tail_audio_raw is not None and pass_audio_vae is not None:
+            try:
+                reference_audio = _encode_tail_audio(
+                    pass_audio_vae, tail_audio_raw,
+                )
+            except Exception as error:
+                print(
+                    "[FilmAuteurStudio] shot %s extension has no voice "
+                    "continuation: %s" % (shot.get("id"), error)
+                )
+        _guard_shot_memory(
+            {**shot, "duration": seconds}, settings,
+            architecture=pass_architecture, fps=fps,
+        )
+        last_prompt = _extension_instruction(shot_prompt, direction, seconds)
+        # This pass conditions on its own shorter length, so its control video
+        # is built on that same H3 frame count instead of the whole shot's.
         shot_result = _run_shot_pass(
-            model=pass_model, clip=clip, vae=vae, audio_vae=audio_vae,
+            model=pass_model, clip=pass_clip, vae=pass_vae,
+            audio_vae=pass_audio_vae,
             prompt=last_prompt,
             mode=mode, refs=refs, ref_videos=ref_videos,
             ref_audios=ref_audios, keyframe=keyframe,
@@ -14527,16 +15359,17 @@ def _apply_shot_extension(
             audio_drive=False,
             drive_audio=None,
             story_beats="",
+            architecture=pass_architecture, fps=fps,
         )
         if len(shot_result) == 4:
             frames, positive, latent, sampled = shot_result
         else:
             frames, positive, latent = shot_result
             sampled = None
-        if sampled is not None and audio_vae is not None:
+        if sampled is not None and pass_audio_vae is not None:
             try:
                 new_audio[direction] = _decode_audio_latent(
-                    audio_vae, sampled,
+                    pass_audio_vae, sampled,
                     label="shot %s %s extension" % (shot.get("id"), direction),
                 )
             except Exception as error:
@@ -14544,9 +15377,37 @@ def _apply_shot_extension(
                     "[FilmAuteurStudio] shot %s %s extension audio decode "
                     "failed: %s" % (shot.get("id"), direction, error)
                 )
+        polish_vae = polish_positive = None
+        if (pass_architecture == ltx_film.FAMILY_LTX
+                and h3_helper is not None):
+            selected_upscale_mode = str(
+                settings.get("upscale_mode") or "Latent"
+            ).strip().lower()
+            if (face_detailer
+                    or selected_upscale_mode in ("pixel", "both")):
+                _helper_model, polish_clip, polish_vae, _polish_audio = (
+                    _studio_h3_helper_resources(
+                        info,
+                        "shot %s %s extension face and upscale polish"
+                        % (shot.get("id"), direction),
+                        audio=False,
+                    )
+                )
+                polish_positive = _helper_text_conditioning(
+                    polish_clip, shot,
+                    device=_conditioning_device(_helper_model, polish_vae),
+                )
+                if not polish_positive:
+                    raise RuntimeError(
+                        "shot %s %s extension cannot run its H3 helper "
+                        "polish without usable H3 conditioning from its "
+                        "prompt; select an H3 CLIP in H3 Helper Clip under "
+                        "Models and build that prompt"
+                        % (shot.get("id"), direction)
+                    )
         frames = _upscale_images(
-            frames, positive, model, vae, settings, latent=latent,
-            upscale_model=upscale_model,
+            frames, positive, pass_model, pass_vae, settings, latent=latent,
+            upscale_model=pass_upscale_model,
             scale_megapixels=float(
                 settings.get("scale_to_megapixels", 1.4) or 1.4
             ),
@@ -14560,8 +15421,18 @@ def _apply_shot_extension(
             face_mask=face_mask,
             label="shot %s %s extension" % (shot.get("id"), direction),
             apply_upscale_mode=True,
+            architecture=pass_architecture,
+            h3_helper_model=(
+                h3_helper
+                if (info.get("architecture") == ltx_film.FAMILY_LTX
+                    and pass_architecture == ltx_film.FAMILY_LTX)
+                else None
+            ),
+            h3_helper_vae=polish_vae,
+            h3_helper_positive=polish_positive,
         )
-        frames = _retime_h3_frames(frames, _h3_render_fps(), fps)
+        if pass_architecture != ltx_film.FAMILY_LTX:
+            frames = _retime_h3_frames(frames, _h3_render_fps(), fps)
         new_frames[direction] = frames
         keyframe = reference = None
     combined = _splice_extension_frames(
@@ -14720,9 +15591,10 @@ def _bake_shot_audio(node_id, project, target, shot_id, audio, plan,
     """Cut and save a clip's sound to the picture window it bakes."""
     window_seconds = visible
     if isinstance(latent_info, dict) and latent_info.get("first") is not None:
+        source_rate = latent_info.get("source_fps") or _h3_render_fps()
         window_seconds = max(
             0.0, float(latent_info["last"] - latent_info["first"]),
-        ) / _h3_render_fps()
+        ) / float(source_rate)
     window_audio = _shot_audio_window(audio, plan, window_seconds)
     window_audio_asset = _save_audio_asset(
         node_id, window_audio, "segments",
@@ -14885,9 +15757,34 @@ def _shot_finish_conditioning(clip, target, conditioning=None, device=None):
     return _conditioning_to_device(result, device)
 
 
+def _helper_text_conditioning(clip, target, device=None):
+    """H3 text conditioning for a helper pass from a shot's saved prompt."""
+    if clip is None:
+        return None
+    prompt = str(
+        (target or {}).get("conditioning_prompt")
+        or (target or {}).get("preview_prompt")
+        or (target or {}).get("prompt")
+        or ""
+    )
+    if not prompt.strip():
+        return None
+    try:
+        result = clip.encode_from_tokens_scheduled(clip.tokenize(prompt))
+    except Exception as error:
+        print(
+            "[FilmAuteurStudio] shot %s could not build its helper "
+            "conditioning: %s" % ((target or {}).get("id"), error)
+        )
+        return None
+    if not result:
+        return None
+    return _conditioning_to_device(result, device)
+
+
 def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
                       model=None, vae=None, clip=None,
-                      reference_face=None, face_mask=None):
+                      reference_face=None, face_mask=None, model_info=None):
     """Run one finishing pass over a clip that is already rendered.
 
     Upscale ignores the Upscale Mode widget: with a latent upscale model and a
@@ -14903,6 +15800,10 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
     the pass's flag so the Timeline can stop offering that button.
     """
     settings = settings if isinstance(settings, dict) else {}
+    from . import ltx_film
+    info = model_info if isinstance(model_info, dict) else {}
+    main_architecture = info.get("architecture") or ltx_film.FAMILY_H3
+    h3_helper = info.get("h3_helper_model")
     shot_id = str(shot_id or "").strip()
     target = next(
         (shot for shot in (project.get("shots") or [])
@@ -14947,8 +15848,16 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
 
     try:
         # Keep the clip's own sound: the WAV is the project's copy, and the
-        # MP4 is what the monitor and the export hear.
-        audio, audio_source = _load_shot_sound(target, shot_id)
+        # MP4 is what the monitor and the export hear. A sampled base latent
+        # also carries the original audio stream as a fallback.
+        try:
+            audio, audio_source = _load_shot_sound(target, shot_id)
+        except RuntimeError:
+            saved_audio = _load_shot_saved_audio(target)
+            if not (isinstance(saved_audio, dict)
+                    and saved_audio.get("waveform") is not None):
+                raise
+            audio, audio_source = saved_audio, "latent"
         if kind == "dlss":
             reason = _dlss5_unavailable(settings.get("runtime_dir"))
             if reason:
@@ -14960,18 +15869,39 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
         elif kind == "face":
             # The Face tab supplies every setting; the pass does not resize
             # the frames, so the clip keeps the size it already has.
-            if model is None or vae is None:
+            face_model = model
+            face_clip = clip
+            face_vae = vae
+            if main_architecture == ltx_film.FAMILY_LTX:
+                if h3_helper is None:
+                    raise RuntimeError(
+                        "[FilmAuteurStudio] the face detailer needs an H3 helper "
+                        "model when the video model is LTX 2.5. Select an H3 "
+                        "model in Image Model (H3 only) under the Models tab."
+                    )
+                face_model, face_clip, face_vae, _face_audio = (
+                    _studio_h3_helper_resources(
+                        info, "the face detailer", audio=False,
+                    )
+                )
+            if face_model is None or face_vae is None:
                 raise RuntimeError(
                     "the face detailer needs the video model and VAE from the "
                     "Models tab"
                 )
-            saved_conditioning = None
-            if target.get("conditioning_file") or target.get("latent_file"):
-                saved_conditioning = _load_shot_conditioning(target)
-            positive = _shot_finish_conditioning(
-                clip, target, saved_conditioning,
-                device=_conditioning_device(model, vae),
-            )
+            if main_architecture == ltx_film.FAMILY_LTX:
+                positive = _helper_text_conditioning(
+                    face_clip, target,
+                    device=_conditioning_device(face_model, face_vae),
+                )
+            else:
+                saved_conditioning = None
+                if target.get("conditioning_file") or target.get("latent_file"):
+                    saved_conditioning = _load_shot_conditioning(target)
+                positive = _shot_finish_conditioning(
+                    clip, target, saved_conditioning,
+                    device=_conditioning_device(model, vae),
+                )
             if not positive:
                 raise RuntimeError(
                     "shot %s cannot run the face detailer without usable H3 "
@@ -14979,7 +15909,7 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
                     "model under Models and build that prompt" % shot_id
                 )
             frames = _upscale_images(
-                frames, positive, model, vae, settings,
+                frames, positive, face_model, face_vae, settings,
                 scale_megapixels=configured_scale,
                 dlss_mode=DLSS_UPSCALING_LABELS[0],
                 enable_dlss5=False,
@@ -14989,6 +15919,17 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
                 face_mask=face_mask,
                 upscale_mode="off",
                 label="shot %s face detailer" % shot_id,
+                architecture=main_architecture,
+                h3_helper_model=(
+                    h3_helper
+                    if main_architecture == ltx_film.FAMILY_LTX else None
+                ),
+                h3_helper_vae=(
+                    face_vae if main_architecture == ltx_film.FAMILY_LTX else None
+                ),
+                h3_helper_positive=(
+                    positive if main_architecture == ltx_film.FAMILY_LTX else None
+                ),
             )
             applied = {"face_detailed": True}
         else:
@@ -14999,10 +15940,43 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
                 vae is not None and model is not None
                 and latent_model.casefold() not in ("", "none")
             )
+            latent_family = (
+                ltx_film.model_family_from_name(latent_model)
+                if latent_model.casefold() not in ("", "none")
+                else ltx_film.FAMILY_UNKNOWN
+            )
+            if (latent_wanted
+                    and main_architecture == ltx_film.FAMILY_LTX
+                    and latent_family == ltx_film.FAMILY_H3
+                    and h3_helper is None):
+                raise RuntimeError(
+                    "[FilmAuteurStudio] shot %s upscale selected the H3 latent "
+                    "upscale model %s, which needs an H3 helper model while the "
+                    "video model is LTX 2.5. Select an H3 model in Image Model "
+                    "(H3 only) (Models tab) or select an LTX latent upscale model."
+                    % (shot_id, latent_model)
+                )
             latent_info = (
-                _load_shot_latent_window(target) if latent_wanted else None
+                _load_shot_latent_window(target, fps=fps)
+                if latent_wanted else None
             )
             latent = latent_info["samples"] if latent_info is not None else None
+            audio_latent = (
+                latent_info.get("audio_latent")
+                if isinstance(latent_info, dict) else None
+            )
+            if audio is None:
+                saved_audio = (
+                    latent_info.get("audio") if isinstance(latent_info, dict)
+                    else None
+                )
+                if not (isinstance(saved_audio, dict)
+                        and saved_audio.get("waveform") is not None):
+                    saved_audio = _load_shot_saved_audio(target)
+                if (isinstance(saved_audio, dict)
+                        and saved_audio.get("waveform") is not None):
+                    audio = saved_audio
+                    audio_source = "latent"
             # The base render's own conditioning carries its reference and
             # keyframe payload; use it as saved, and rebuild text only for
             # an older shot that has nothing stored with its latent.
@@ -15083,20 +16057,73 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
             }
             if latent is not None:
                 upscale_options["latent"] = latent
+                if audio_latent is not None:
+                    upscale_options["audio_latent"] = audio_latent
+            helper_vae_arg = None
+            helper_positive_arg = None
+            if (main_architecture == ltx_film.FAMILY_LTX
+                    and h3_helper is not None):
+                needs_h3_helper_stage = (
+                    latent_family == ltx_film.FAMILY_H3 or latent is None
+                )
+                if needs_h3_helper_stage:
+                    _helper_model, helper_clip, helper_vae_arg, _helper_audio = (
+                        _studio_h3_helper_resources(
+                            info, "shot %s upscale" % shot_id, audio=False,
+                        )
+                    )
+                    saved_arch = (
+                        latent_info.get("architecture")
+                        if isinstance(latent_info, dict) else None
+                    )
+                    if (latent is not None
+                            and saved_arch == ltx_film.FAMILY_H3):
+                        helper_positive_arg = _shot_finish_conditioning(
+                            helper_clip, target, saved_conditioning,
+                            device=_conditioning_device(
+                                _helper_model, helper_vae_arg,
+                            ),
+                        )
+                    else:
+                        helper_positive_arg = _helper_text_conditioning(
+                            helper_clip, target,
+                            device=_conditioning_device(
+                                _helper_model, helper_vae_arg,
+                            ),
+                        )
+                    if not helper_positive_arg and configured_denoise > 0.0:
+                        raise RuntimeError(
+                            "shot %s cannot run its H3 helper upscale at "
+                            "denoise %.2f without usable H3 conditioning "
+                            "from its prompt; select an H3 CLIP in H3 Helper "
+                            "Clip under Models and build that prompt"
+                            % (shot_id, configured_denoise)
+                        )
             frames = _upscale_images(
                 frames, positive, model, vae, upscale_settings,
+                architecture=main_architecture,
+                h3_helper_model=(
+                    h3_helper
+                    if main_architecture == ltx_film.FAMILY_LTX else None
+                ),
+                h3_helper_vae=helper_vae_arg,
+                h3_helper_positive=helper_positive_arg,
                 **upscale_options
             )
             # The upscale rebuilds the frames without the face pass, so the
             # Timeline offers the face detailer again afterwards.
             applied = {"upscaled": True, "face_detailed": False}
         if baked_window:
-            # The latent was cut on H3 step edges, so the decode also holds
-            # the frames just outside the trim window. Drop them, then retime
-            # the H3 frames onto the project's rate, so the saved clip's
-            # duration matches the window its sound and source carry.
+            # The latent was cut on its own step edges, so the decode also
+            # holds the frames just outside the trim window. Drop them, then
+            # retime the decoded frames onto the project's rate, so the saved
+            # clip's duration matches the window its sound and source carry.
             frames = _crop_baked_shot_frames(frames, latent_info, shot_id)
-            frames = _retime_h3_frames(frames, _h3_render_fps(), fps)
+            source_rate = (
+                latent_info.get("source_fps")
+                if isinstance(latent_info, dict) else None
+            ) or _h3_render_fps()
+            frames = _retime_h3_frames(frames, source_rate, fps)
         asset = _save_video_asset(
             node_id, frames, "segments", int(target.get("index") or 1), shot_id,
             fps=fps,
@@ -15105,10 +16132,12 @@ def _postprocess_shot(*, node_id, project, shot_id, settings, kind,
             audio=window_audio if baked_window else audio,
             created_files=files,
         )
-        if not baked_window and audio is not None and audio_source == "segment":
+        if (not baked_window and audio is not None
+                and audio_source in ("segment", "latent")):
             # The project WAV was missing or unreadable, so the pass took the
-            # sound from the segment. Write the project's own copy back out;
-            # the export and waveform read it instead of the MP4.
+            # original sound from the segment or the saved base audio stream.
+            # Write the project's own copy back out; the export and waveform
+            # read it instead of the MP4.
             recovered_audio_asset = _save_audio_asset(
                 node_id, audio, "segments", int(target.get("index") or 1),
                 "%s_audio" % shot_id,
@@ -15637,7 +16666,8 @@ def _load_cross_shot_tail_stills(*, shot, context_source, context_frames,
 
 def _render_shots(*, node_id, project, values, assets, model, upscale_model=None,
                   clip, vae, audio_vae, settings, only_shot=None,
-                  preview=False, ignore_stop=False, controlnet_patch=None):
+                  preview=False, ignore_stop=False, controlnet_patch=None,
+                  model_info=None):
     """Render every dirty shot with the polished references and storyboard keyframes.
 
     When ``only_shot`` is set, other clips are left untouched (and rendered ones
@@ -15659,6 +16689,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     import torch
 
     settings = settings if isinstance(settings, dict) else {}
+    from . import ltx_film
+    info = model_info if isinstance(model_info, dict) else {}
+    main_architecture = info.get("architecture") or ltx_film.FAMILY_H3
+    h3_helper = info.get("h3_helper_model")
     if not ignore_stop and _interrupted():
         print("[FilmAuteurStudio] shot render interrupted before continuity checks")
         return "[]"
@@ -15689,6 +16723,54 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
     # The dedicated upscale model is optional; the primary model remains the
     # fallback for every pass that is not the shot's latent upscale.
     upscale_model = model if upscale_model is None else upscale_model
+    # The selected latent-upscale checkpoint decides the resizer path. When an
+    # LTX 2.5 run selects an H3 latent upscale model, the whole shot pass is
+    # routed to the H3 helper (so its saved latent is H3-compatible); without a
+    # helper the run stops with a clear message before sampling.
+    shot_architecture_default = main_architecture
+    shot_model_default = model
+    shot_upscale_default = upscale_model
+    if main_architecture == ltx_film.FAMILY_LTX:
+        selected_latent_model = str(
+            settings.get("latent_upscale_model") or "None"
+        ).strip()
+        selected_latent_family = (
+            ltx_film.model_family_from_name(selected_latent_model)
+            if selected_latent_model.casefold() not in ("", "none")
+            else ltx_film.FAMILY_UNKNOWN
+        )
+        selected_upscale_mode = str(
+            settings.get("upscale_mode") or "Latent"
+        ).strip().lower()
+        if (selected_upscale_mode in ("latent", "both")
+                and selected_latent_family == ltx_film.FAMILY_H3):
+            if h3_helper is None:
+                if not preview:
+                    raise RuntimeError(
+                        "[FilmAuteurStudio] the selected H3 latent upscale "
+                        "model %s needs an H3 helper model while the video "
+                        "model is LTX 2.5. Select an H3 model in Image Model "
+                        "(H3 only) (Models tab) or select an LTX latent upscale "
+                        "model." % selected_latent_model
+                    )
+            else:
+                shot_architecture_default = ltx_film.FAMILY_H3
+                shot_model_default = (
+                    info.get("h3_helper_shot_model") or h3_helper
+                )
+                shot_upscale_default = (
+                    info.get("h3_helper_upscale_model") or shot_model_default
+                )
+                if not preview:
+                    _studio_h3_helper_resources(
+                        info, "the selected H3 latent upscale shot pass",
+                        audio=True,
+                    )
+                    print(
+                        "[FilmAuteurStudio] shot pass routed to the H3 helper "
+                        "model for the selected H3 latent upscale model %s "
+                        "(video model is LTX 2.5)." % selected_latent_model
+                    )
     shots = project.get("shots") or []
     if not shots:
         return "[]"
@@ -15902,10 +16984,11 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         chain_frames = 0
         chain_video = chain_audio = None
         chain_hash = ""
-        if _chain_allowed(
-                context_source=context_source, shot=shot,
-                position=shot_position, scene_breaks=scene_breaks,
-                settings=settings, shots=shots):
+        if (shot_architecture_default == ltx_film.FAMILY_H3
+                and _chain_allowed(
+                    context_source=context_source, shot=shot,
+                    position=shot_position, scene_breaks=scene_breaks,
+                    settings=settings, shots=shots)):
             chain_frames = _chain_frames_setting(settings)
             try:
                 chain_video = _chain_video_tail(
@@ -15962,11 +17045,19 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 chain_video = chain_audio = None
                 chain_hash = ""
         elif (context_source is not None
+              and shot_architecture_default == ltx_film.FAMILY_H3
               and bool(settings.get("latent_continuation", True))):
             print(
                 "[FilmAuteurStudio] shot %s renders as a cut: place, time or "
                 "camera starts a new setup instead of continuing shot %s"
                 % (shot.get("id"), context_source.get("id"))
+            )
+        elif (context_source is not None
+              and bool(settings.get("latent_continuation", True))):
+            print(
+                "[FilmAuteurStudio] shot %s: LTX 2.5 renders from its own "
+                "prompt/keyframe; H3 latent continuation is not used"
+                % shot.get("id")
             )
             _debug_bundle_log(
                 debug_dir,
@@ -16142,7 +17233,8 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             print("[FilmAuteurStudio] character voice references: %d" % len(ref_audios))
         tail_frames = tail_audio = tail_stills = None
         chain_tail_fallback = None
-        if context_source is not None and context_on:
+        if (context_source is not None and context_on
+                and shot_architecture_default == ltx_film.FAMILY_H3):
             if not chain_frames:
                 if hard_cut:
                     _debug_bundle_log(
@@ -16195,7 +17287,12 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         # The Blocking previz's depth pass is this shot's ControlNet control
         # video. It is built only when a patch is chosen, and every shot gets
         # its own pass, so editing one shot's blocking never moves another's.
-        shot_model = model
+        shot_model = shot_model_default
+        shot_upscale_model = shot_upscale_default
+        shot_architecture = shot_architecture_default
+        shot_clip = clip
+        shot_vae = vae
+        shot_audio_vae = audio_vae
         if controlnet_patch is not None and not extension_ready:
             # The whole-shot pass uses shot_seconds, so the control video does
             # too. An extension pass gets its own shorter control video below.
@@ -16203,8 +17300,34 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 shot, settings, base_w, base_h, seconds=shot_seconds,
             )
             if control_video is not None:
+                if shot_architecture == ltx_film.FAMILY_LTX:
+                    if h3_helper is None:
+                        raise RuntimeError(
+                            "[FilmAuteurStudio] shot %s uses ControlNet, which "
+                            "needs an H3 helper model while the video model is "
+                            "LTX 2.5. Select an H3 model in Image Model (H3 only) "
+                            "under the Models tab, or set ControlNet to none."
+                            % shot.get("id")
+                        )
+                    shot_architecture = ltx_film.FAMILY_H3
+                    shot_model = info.get("h3_helper_shot_model") or h3_helper
+                    shot_upscale_model = (
+                        info.get("h3_helper_upscale_model") or shot_model
+                    )
+                    _helper_model, shot_clip, shot_vae, shot_audio_vae = (
+                        _studio_h3_helper_resources(
+                            info,
+                            "shot %s ControlNet pass" % shot.get("id"),
+                            audio=True,
+                        )
+                    )
+                    print(
+                        "[FilmAuteurStudio] shot %s routed to the H3 helper "
+                        "model for ControlNet (video model is LTX 2.5)."
+                        % shot.get("id")
+                    )
                 shot_model = _apply_shot_controlnet(
-                    model, controlnet_patch, vae, control_video, settings,
+                    shot_model, controlnet_patch, shot_vae, control_video, settings,
                 )
                 print(
                     "[FilmAuteurStudio] shot %s: %d-frame blocking control video"
@@ -16232,8 +17355,8 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 entry = _apply_shot_extension(
                     node_id=node_id, project=project, shot=shot, shots=shots,
                     position=shot_position, shot_prompt=shot_prompt,
-                    settings=settings, fps=fps, model=model,
-                    upscale_model=upscale_model, clip=clip, vae=vae,
+                    settings=settings, fps=fps, model=shot_model_default,
+                    upscale_model=shot_upscale_default, clip=clip, vae=vae,
                     audio_vae=audio_vae, refs=refs, ref_videos=ref_videos,
                     ref_audios=ref_audios, head=extension_head,
                     tail=extension_tail, seed=shot_seed,
@@ -16244,6 +17367,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                     reference_face=values.get("reference_face"),
                     face_mask=values.get("face_mask"),
                     face_detailer=face_detailer,
+                    model_info=model_info,
                 )
                 if face_detailer:
                     shot["face_detailed"] = True
@@ -16285,9 +17409,19 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
         _publish_project(node_id, project)
         frames = positive = latent = sampled = shot_audio = None
         try:
-            _guard_shot_memory(shot, settings)
+            _guard_shot_memory(
+                shot, settings, architecture=shot_architecture, fps=fps,
+            )
+            if (main_architecture == ltx_film.FAMILY_LTX
+                    and shot_architecture != ltx_film.FAMILY_LTX):
+                _helper_model, shot_clip, shot_vae, shot_audio_vae = (
+                    _studio_h3_helper_resources(
+                        info, "shot %s" % shot.get("id"), audio=True,
+                    )
+                )
             shot_result = _run_shot_pass(
-                model=shot_model, clip=clip, vae=vae, audio_vae=audio_vae,
+                model=shot_model, clip=shot_clip, vae=shot_vae,
+                audio_vae=shot_audio_vae,
                 prompt=shot_prompt, mode=mode, refs=refs, ref_videos=ref_videos,
                 ref_audios=ref_audios, keyframe=keyframe, seed=shot_seed,
                 steps=int(settings.get("steps", 20) or 20),
@@ -16321,15 +17455,20 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                     if audio_drive else None
                 ),
                 story_beats=shot_beats,
+                architecture=shot_architecture, fps=fps,
             )
             if len(shot_result) == 4:
                 frames, positive, latent, sampled = shot_result
             else:
                 frames, positive, latent = shot_result
                 sampled = None
-            if sampled is not None and isinstance(sampled, dict):
+            if (sampled is not None and isinstance(sampled, dict)
+                    and shot_architecture == ltx_film.FAMILY_H3):
                 live_av_latent = sampled.get("samples")
                 live_av_shot = shot.get("id")
+            elif shot_architecture != ltx_film.FAMILY_H3:
+                live_av_latent = None
+                live_av_shot = ""
             # Keep the sampler's own video latent for the shot: the
             # Timeline's Upscale button can then resize it with a latent
             # upscale model and decode once, instead of sampling H3 again for
@@ -16340,6 +17479,14 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             # window of it, so the Finishing pass can slice the same latent
             # to that window. A cut shares the latent of the render it came
             # from.
+            shot_audio = None
+            if shot_audio_vae is not None and sampled is not None:
+                try:
+                    shot_audio = _decode_audio_latent(
+                        shot_audio_vae, sampled, label="shot %s" % shot.get("id"),
+                    )
+                except Exception as error:
+                    print("[FilmAuteurStudio] shot %s audio decode failed: %s" % (shot.get("id"), error))
             latent_asset = None
             if latent is not None:
                 try:
@@ -16352,6 +17499,10 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                             "trim_out": 0.0,
                         },
                         conditioning=positive,
+                        av_latent=sampled,
+                        audio=shot_audio,
+                        architecture=shot_architecture,
+                        fps=fps,
                     )
                     _register_shot_latent(assets, shot, latent_asset)
                     print(
@@ -16364,17 +17515,37 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                         "Timeline's Upscale will reprocess the saved frames: %s"
                         % (shot.get("id"), error)
                     )
-            shot_audio = None
-            if audio_vae is not None and sampled is not None:
-                try:
-                    shot_audio = _decode_audio_latent(
-                        audio_vae, sampled, label="shot %s" % shot.get("id"),
+            polish_vae = polish_positive = None
+            if (main_architecture == ltx_film.FAMILY_LTX
+                    and shot_architecture == ltx_film.FAMILY_LTX
+                    and h3_helper is not None):
+                selected_upscale_mode = str(
+                    settings.get("upscale_mode") or "Latent"
+                ).strip().lower()
+                if (face_detailer
+                        or selected_upscale_mode in ("pixel", "both")):
+                    _helper_model, polish_clip, polish_vae, _polish_audio = (
+                        _studio_h3_helper_resources(
+                            info,
+                            "shot %s face and upscale polish" % shot.get("id"),
+                            audio=False,
+                        )
                     )
-                except Exception as error:
-                    print("[FilmAuteurStudio] shot %s audio decode failed: %s" % (shot.get("id"), error))
+                    polish_positive = _helper_text_conditioning(
+                        polish_clip, shot,
+                        device=_conditioning_device(_helper_model, polish_vae),
+                    )
+                    if not polish_positive:
+                        raise RuntimeError(
+                            "shot %s cannot run its H3 helper polish without "
+                            "usable H3 conditioning from its prompt; select an "
+                            "H3 CLIP model under Models and build that prompt"
+                            % shot.get("id")
+                        )
             frames = _upscale_images(
-                frames, positive, model, vae, settings, latent=latent,
-                upscale_model=upscale_model,
+                frames, positive, shot_model, shot_vae, settings, latent=latent,
+                audio_latent=_audio_latent_from_av(sampled),
+                upscale_model=shot_upscale_model,
                 scale_megapixels=float(settings.get("scale_to_megapixels", 1.4) or 1.4),
                 dlss_mode=str(settings.get("upscaling_mode")
                               or DLSS_UPSCALING_LABELS[0]),
@@ -16385,8 +17556,18 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
                 face_mask=values.get("face_mask"),
                 label="shot %s" % shot.get("id"),
                 apply_upscale_mode=True,
+                architecture=shot_architecture,
+                h3_helper_model=(
+                    h3_helper
+                    if (main_architecture == ltx_film.FAMILY_LTX
+                        and shot_architecture == ltx_film.FAMILY_LTX)
+                    else None
+                ),
+                h3_helper_vae=polish_vae,
+                h3_helper_positive=polish_positive,
             )
-            frames = _retime_h3_frames(frames, _h3_render_fps(), fps)
+            if shot_architecture != ltx_film.FAMILY_LTX:
+                frames = _retime_h3_frames(frames, _h3_render_fps(), fps)
             asset = _save_video_asset(
                 node_id, frames, "segments", int(shot.get("index") or 1), shot.get("id"),
                 fps=fps, crf=int(settings.get("segment_crf", 16) or 16),
@@ -16404,6 +17585,7 @@ def _render_shots(*, node_id, project, values, assets, model, upscale_model=None
             shot["frame"] = asset["url"]
             shot["hash"] = full_digest
             shot["error"] = None
+            shot["architecture"] = shot_architecture
             if latent_asset is not None:
                 shot["latent_file"] = latent_asset["file"]
                 if positive is not None:
@@ -17270,7 +18452,7 @@ def _morph_preview_seek(container, stream, seconds):
     return frame
 
 
-def _morph_preview_handle(spec):
+def _morph_preview_handle(spec, preview_height=None):
     """Decode one frozen handle with its clip's grade and opacity.
 
     The browser freezes the frame at ``source_time`` and sends that time in
@@ -17305,7 +18487,9 @@ def _morph_preview_handle(spec):
             "cannot read the held frame at %.3fs: %s" % (seconds, error)
         ) from error
     array = _color_fx_frame(array, spec.get("color_fx"))
-    array = _shot_effects_frame(array, spec.get("effects"), 0)
+    array = _shot_effects_frame(
+        array, spec.get("effects"), 0, preview_height=preview_height,
+    )
     opacity = _morph_preview_opacity(spec.get("opacity"))
     if opacity < 0.999:
         array = _blend_frame(np.zeros_like(array), array, opacity)
@@ -17377,8 +18561,9 @@ def _morph_preview_payload(body):
     except (TypeError, ValueError, OverflowError):
         count = 12
     count = max(1, count)
-    first = _morph_preview_handle(body.get("left"))
-    second = _morph_preview_handle(body.get("right"))
+    preview_height = _preview_reference_height(body)
+    first = _morph_preview_handle(body.get("left"), preview_height)
+    second = _morph_preview_handle(body.get("right"), preview_height)
     regions = None
     face_flows = None
     faces = _morph_faces(first, second)
@@ -17536,48 +18721,310 @@ def _multitrack_transition_warning(project, settings=None):
 _COLOR_FX_LUMA = None
 
 
-def _color_fx_frame(array, fx):
+def _overlay_blend(base, top):
+    """CSS ``mix-blend-mode: overlay`` on normalized float channels."""
+    import numpy as np
+
+    base = np.clip(base, 0.0, 1.0).astype(np.float32, copy=False)
+    top = np.clip(top, 0.0, 1.0).astype(np.float32, copy=False)
+    low = 2.0 * base * top
+    high = 1.0 - 2.0 * (1.0 - base) * (1.0 - top)
+    return np.where(base <= 0.5, low, high).astype(np.float32)
+
+
+def _soft_light_blend(base, top):
+    """CSS ``mix-blend-mode: soft-light`` on normalized float channels."""
+    import numpy as np
+
+    base = np.clip(base, 0.0, 1.0).astype(np.float32, copy=False)
+    top = np.clip(top, 0.0, 1.0).astype(np.float32, copy=False)
+    low = base - (1.0 - 2.0 * top) * base * (1.0 - base)
+    curve = np.where(
+        base <= 0.25,
+        ((16.0 * base - 12.0) * base + 4.0) * base,
+        np.sqrt(base),
+    )
+    high = base + (2.0 * top - 1.0) * (curve - base)
+    return np.where(top <= 0.5, low, high).astype(np.float32)
+
+
+_COLOR_FX_OWN_WASH = object()
+
+
+def _tint_wash_layers(layers):
+    """Combine temperature and tint controls into one soft-light wash.
+
+    Mirrors the monitor's ``tintWash``: each layer contributes its temperature
+    and tint amounts scaled by strength, the colour targets are mixed by
+    weight, and one rounded RGB colour is painted at
+    ``min(0.55, weight * 0.35)`` opacity.
+    """
+    import math
+
+    import numpy as np
+
+    totals = [0.0, 0.0, 0.0]
+    weight = 0.0
+    for fx, scale in layers:
+        values = normalize_color_fx(fx)
+        factor = float(scale)
+        temperature = float(values["temperature"]) * factor
+        if abs(temperature) > 0.001:
+            target = (
+                (255.0, 168.0, 72.0)
+                if temperature > 0 else (72.0, 156.0, 255.0)
+            )
+            amount = abs(temperature)
+            for channel in range(3):
+                totals[channel] += target[channel] * amount
+            weight += amount
+        tint = float(values["tint"]) * factor
+        if abs(tint) > 0.001:
+            target = (
+                (255.0, 72.0, 190.0)
+                if tint > 0 else (72.0, 255.0, 140.0)
+            )
+            amount = abs(tint)
+            for channel in range(3):
+                totals[channel] += target[channel] * amount
+            weight += amount
+    if weight <= 0.001:
+        return None, 0.0
+    color = np.array(
+        [math.floor(total / weight + 0.5) / 255.0 for total in totals],
+        dtype=np.float32,
+    )
+    return color, min(0.55, weight * 0.35)
+
+
+def _combined_tint_wash(clip_fx=None, adjustment=None, include_clip=True):
+    """One wash for a clip and an adjustment layer, like the monitor."""
+    layers = []
+    if include_clip:
+        layers.append((clip_fx, 1.0))
+    if adjustment is not None:
+        layers.append((adjustment[0], adjustment[1]))
+    return _tint_wash_layers(layers)
+
+
+def _apply_tint_wash_frame(array, wash):
+    """Apply one soft-light wash to an RGB uint8 frame."""
+    if wash is None or wash[0] is None:
+        return array
+    return _color_fx_frame(array, None, tint_wash=wash)
+
+
+#: Cached 256-entry colour lookup tables for grades without saturation.
+#: Exposure, contrast and the tint wash are all per-channel functions of an
+#: 8-bit input value, so a lookup gives the same pixels far faster than
+#: rebuilding several full-frame float arrays on every frame.
+_COLOR_FX_LUT_CACHE: dict = {}
+#: Pixels per row strip for float effects. A strip of this size keeps every
+#: temporary array in processor cache at 3584x1536 instead of streaming whole
+#: frames to memory and back on each operation.
+_FRAME_STRIP_PIXELS = 131072
+
+
+def _color_fx_saturated_frame(array, values, color, opacity):
+    """Float32 Color FX with saturation, evaluated in row strips.
+
+    Saturation mixes the three channels, so it cannot use the per-channel
+    8-bit lookup table. This runs the same preview formula in strips and reuses
+    each strip's buffers. The wash uses the scalar channel branches directly
+    instead of evaluating both soft-light branches for every pixel.
+    """
+    import numpy as np
+
+    global _COLOR_FX_LUMA
+    if _COLOR_FX_LUMA is None:
+        _COLOR_FX_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    source = np.asarray(array)
+    height, width = source.shape[:2]
+    if height < 1 or width < 1:
+        return np.empty(source.shape, dtype=np.uint8)
+    out = np.empty(source.shape, dtype=np.uint8)
+    exposure = values["exposure"]
+    contrast = values["contrast"]
+    saturation = values["saturation"]
+    gain = np.float32(1.0 + saturation)
+    luma_weights = _COLOR_FX_LUMA
+    strip_rows = max(1, min(height, _FRAME_STRIP_PIXELS // max(1, width)))
+    for y0 in range(0, height, strip_rows):
+        y1 = min(height, y0 + strip_rows)
+        work = (
+            np.asarray(source[y0:y1], dtype=np.float32) / np.float32(255.0)
+        )
+        if abs(exposure) > 1e-6:
+            work *= np.float32(2.0 ** exposure)
+        if abs(contrast) > 1e-6:
+            work -= np.float32(0.5)
+            work *= np.float32(1.0 + contrast)
+            work += np.float32(0.5)
+        luma = (
+            work[..., 0] * luma_weights[0]
+            + work[..., 1] * luma_weights[1]
+            + work[..., 2] * luma_weights[2]
+        )
+        for channel in range(3):
+            work[..., channel] = (
+                luma + (work[..., channel] - luma) * gain
+            )
+        if color is not None:
+            np.clip(work, 0.0, 1.0, out=work)
+            for channel in range(3):
+                base = np.ascontiguousarray(work[..., channel])
+                top = np.float32(color[channel])
+                if top <= 0.5:
+                    blended = base - (
+                        (np.float32(1.0) - np.float32(2.0) * top)
+                        * base * (np.float32(1.0) - base)
+                    )
+                else:
+                    curve = np.where(
+                        base <= np.float32(0.25),
+                        (
+                            (np.float32(16.0) * base - np.float32(12.0))
+                            * base + np.float32(4.0)
+                        ) * base,
+                        np.sqrt(base),
+                    )
+                    blended = base + (
+                        (np.float32(2.0) * top - np.float32(1.0))
+                        * (curve - base)
+                    )
+                work[..., channel] = base + (
+                    blended - base
+                ) * np.float32(opacity)
+        np.clip(work, 0.0, 1.0, out=work)
+        work *= np.float32(255.0)
+        np.rint(work, out=work)
+        out[y0:y1] = work
+    return out
+
+
+def _color_fx_frame(array, fx, tint_wash=_COLOR_FX_OWN_WASH):
     """One clip's Color FX applied to an RGB uint8 frame.
 
-    Exposure is in stops, contrast and saturation are -1..1 around neutral, and
-    temperature and tint shift the red/blue and green channels the way a colour
-    balance wheel does. Every control at zero returns the frame untouched.
+    Exposure is in stops, contrast and saturation are -1..1 around neutral.
+    Temperature and tint are a soft-light colour wash, the same blend the
+    monitor's tint layer paints over the video. When ``tint_wash`` is given
+    explicitly, that wash replaces ``fx``'s own tint; ``None`` applies the
+    grade only. Every control at zero returns the frame untouched.
     """
     import numpy as np
 
     values = normalize_color_fx(fx)
-    if not any(abs(amount) > 1e-6 for amount in values.values()):
-        return array
-    global _COLOR_FX_LUMA
-    if _COLOR_FX_LUMA is None:
-        _COLOR_FX_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
-    work = np.asarray(array, dtype=np.float32) / 255.0
-    exposure = values["exposure"]
-    if abs(exposure) > 1e-6:
-        work = work * np.float32(2.0 ** exposure)
-    contrast = values["contrast"]
-    if abs(contrast) > 1e-6:
-        work = (work - 0.5) * np.float32(1.0 + contrast) + 0.5
+    if tint_wash is _COLOR_FX_OWN_WASH:
+        if not any(abs(amount) > 1e-6 for amount in values.values()):
+            return array
+        wash = _tint_wash_layers(((fx, 1.0),))
+    else:
+        wash = tint_wash
+        has_grade = any(
+            abs(values[key]) > 1e-6
+            for key in ("exposure", "contrast", "saturation")
+        )
+        if not has_grade and (wash is None or wash[0] is None):
+            return array
+    color = None if wash is None or wash[0] is None else wash[0]
+    opacity = 0.0 if wash is None or wash[0] is None else float(wash[1])
     saturation = values["saturation"]
-    if abs(saturation) > 1e-6:
-        luma = (work * _COLOR_FX_LUMA).sum(axis=-1, keepdims=True)
-        work = luma + (work - luma) * np.float32(1.0 + saturation)
-    temperature = values["temperature"]
-    tint = values["tint"]
-    if abs(temperature) > 1e-6 or abs(tint) > 1e-6:
-        gains = np.array([
-            1.0 + 0.22 * temperature + 0.10 * tint,
-            1.0 - 0.20 * tint,
-            1.0 - 0.22 * temperature + 0.10 * tint,
-        ], dtype=np.float32)
-        work = work * gains
-    return (np.clip(work, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+    if abs(saturation) <= 1e-6:
+        color_key = None if color is None else tuple(
+            float(channel) for channel in color
+        )
+        key = (
+            float(values["exposure"]), float(values["contrast"]),
+            color_key, opacity,
+        )
+        luts = _COLOR_FX_LUT_CACHE.get(key)
+        if luts is None:
+            ramp = np.arange(256, dtype=np.float32) / np.float32(255.0)
+            luts = np.empty((3, 256), dtype=np.uint8)
+            for channel in range(3):
+                work = ramp.copy()
+                exposure = values["exposure"]
+                if abs(exposure) > 1e-6:
+                    work = work * np.float32(2.0 ** exposure)
+                contrast = values["contrast"]
+                if abs(contrast) > 1e-6:
+                    work = (
+                        (work - np.float32(0.5))
+                        * np.float32(1.0 + contrast)
+                        + np.float32(0.5)
+                    )
+                if color is not None:
+                    work = np.clip(work, 0.0, 1.0)
+                    blended = _soft_light_blend(
+                        work, np.float32(color[channel]),
+                    )
+                    work = work + (blended - work) * np.float32(opacity)
+                luts[channel] = np.clip(
+                    (np.clip(work, 0.0, 1.0) * np.float32(255.0)).round(),
+                    0.0, 255.0,
+                ).astype(np.uint8)
+            if len(_COLOR_FX_LUT_CACHE) > 32:
+                _COLOR_FX_LUT_CACHE.clear()
+            _COLOR_FX_LUT_CACHE[key] = luts
+        graded = np.empty(array.shape, dtype=np.uint8)
+        graded[..., 0] = luts[0][array[..., 0]]
+        graded[..., 1] = luts[1][array[..., 1]]
+        graded[..., 2] = luts[2][array[..., 2]]
+        return graded
+    # A non-zero saturation value bypasses the 1D lookup table because each
+    # output channel depends on all three input channels. The strip helper
+    # below keeps the same preview formula, but with cache-sized buffers.
+    return _color_fx_saturated_frame(array, values, color, opacity)
 
 
-#: Cached rounded falloff masks and pixel grids, so one export does not rebuild
-#: the same ramp for every frame of a clip.
+#: Cached rounded falloff masks, so one export does not rebuild the same ramp
+#: for every frame of a clip.
 _SHOT_EFFECT_RAMP_CACHE: dict = {}
-_SHOT_EFFECT_GRID_CACHE: dict = {}
+#: Cached full-frame shade maps for effects whose shape and amount stay fixed
+#: across a clip (vignette and CRT scan lines).
+_SHOT_EFFECT_SHADE_CACHE: dict = {}
+#: Cached border rectangles used by edge blur, or None for a full-frame blur.
+_EDGE_BLUR_PLAN_CACHE: dict = {}
+#: Height of the timeline monitor picture in CSS pixels. Fixed-size monitor
+#: details (the 1px scratch, the 3px CRT period) scale from this height.
+_MONITOR_PREVIEW_HEIGHT = 200.0
+
+
+def _preview_reference_height(settings):
+    """Height of the monitor picture the browser exported from, in CSS px."""
+    value = (settings or {}).get("monitor_preview_height")
+    try:
+        height = float(value)
+    except (TypeError, ValueError):
+        return _MONITOR_PREVIEW_HEIGHT
+    if not math.isfinite(height) or height < 32.0:
+        return _MONITOR_PREVIEW_HEIGHT
+    return min(height, 10000.0)
+
+
+def _preview_scaled_px(preview_pixels, height, preview_height=None):
+    """Convert a monitor CSS-pixel length to export pixels.
+
+    The browser reports the rendered monitor picture height, so a preview
+    shown large and a preview shown small bake the same relative effect size.
+    """
+    reference = (
+        _MONITOR_PREVIEW_HEIGHT
+        if preview_height is None or float(preview_height) <= 0.0
+        else float(preview_height)
+    )
+    return float(preview_pixels) * float(height) / reference
+
+
+def _cached_effect_shade(key, build):
+    """Return a shade map shared by frames with the same effect settings."""
+    cached = _SHOT_EFFECT_SHADE_CACHE.get(key)
+    if cached is None:
+        cached = build()
+        if len(_SHOT_EFFECT_SHADE_CACHE) > 16:
+            _SHOT_EFFECT_SHADE_CACHE.clear()
+        _SHOT_EFFECT_SHADE_CACHE[key] = cached
+    return cached
 
 
 def _rounded_edge_ramp(height, width, start):
@@ -17617,103 +19064,260 @@ def _effect_rng(frame_index, salt):
 
 
 def _effect_grain(array, amount, frame_index):
-    """Black-and-white grain: one monochrome noise field over every channel."""
+    """Black-and-white film grain, blended the way the monitor paints it.
+
+    The preview's grain is a monochrome overlay layer at opacity
+    ``0.18 + 0.55 * amount``, so its strength follows the picture's own
+    luminance and stays subtle in dark scenes instead of adding a constant
+    bright noise field on top of every pixel. Each export pixel gets its own
+    grain sample: the noise is drawn at the frame's native resolution, never
+    built on a coarse grid and stretched with interpolation.
+    """
     import numpy as np
 
-    noise = _effect_rng(frame_index, 0x9E37).standard_normal(array.shape[:2])
-    return np.asarray(array, dtype=np.float32) + (
-        noise.astype(np.float32)[:, :, None] * np.float32(amount * 46.0)
-    )
+    source = np.asarray(array)
+    height, width = source.shape[:2]
+    if height < 1 or width < 1:
+        return array
+    out = np.empty(source.shape, dtype=np.float32)
+    noise_source = _effect_rng(frame_index, 0x9E37)
+    opacity = np.float32(0.18 + 0.55 * float(amount))
+    # Process horizontal strips. The row-major noise stream is identical to
+    # one full draw, but each strip's buffers stay in cache.
+    strip_rows = max(1, min(height, _FRAME_STRIP_PIXELS // max(1, width)))
+    for y0 in range(0, height, strip_rows):
+        y1 = min(height, y0 + strip_rows)
+        noise = noise_source.standard_normal((y1 - y0, width)).astype(
+            np.float32, copy=False,
+        )
+        top = np.clip(np.float32(0.5) + noise * np.float32(0.10), 0.0, 1.0)
+        # CSS overlay with a grey top layer simplifies to one gain per pixel:
+        # dark pixels scale by (1 + k), bright pixels move by (255 - value) * k.
+        k = ((top - np.float32(0.5)) * np.float32(2.0) * opacity)[:, :, None]
+        base = np.asarray(source[y0:y1], dtype=np.float32)
+        delta = np.subtract(np.float32(255.0), base)
+        np.minimum(base, delta, out=delta)
+        delta *= k
+        np.add(base, delta, out=out[y0:y1])
+    return out
 
 
-#: Scan-line lanes travel across the frame. Every line runs on its own period
-#: and direction, so the comb streams left and right and its lines enter and
-#: leave the edges instead of holding still like one repeating gradient.
-_SCAN_LINE_PERIOD = 1.7
-_SCAN_LINE_PERIOD_SPAN = 0.6
-_SCAN_LINE_PERIOD_STEPS = 7
-_SCAN_LINE_GOLDEN = 0.6180339887498949
+#: Film-scratch lanes. Each lane runs its own cycle: a scratch appears at a
+#: random point inside the frame, travels randomly left or right at its own
+#: speed, fades out inside the frame, and the next run lands somewhere else.
+_SCAN_LINE_PERIOD_MIN = 2.0
+_SCAN_LINE_PERIOD_SPAN = 1.8
+
+
+def _scratch_unit(lane, cycle, stream):
+    """A reproducible number in [0, 1) for one lane, cycle and draw."""
+    value = (
+        int(lane) * 0x9E3779B1
+        + int(cycle) * 0x85EBCA6B
+        + int(stream) * 0xC2B2AE35
+        + 0x5F356495
+    ) & 0xFFFFFFFF
+    value = ((value ^ (value >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
+    value = ((value ^ (value >> 15)) * 0x846CA68B) & 0xFFFFFFFF
+    value ^= value >> 16
+    return (value & 0xFFFFFFFF) / 4294967296.0
 
 
 def _scan_line_lanes(count):
-    """One lane per scan line: alternating direction, speed and start point."""
+    """One lane per scratch: its own cycle period and starting phase."""
     lanes = []
     for index in range(max(0, int(round(float(count))))):
-        period = _SCAN_LINE_PERIOD + (
-            _SCAN_LINE_PERIOD_SPAN * ((index * 5) % _SCAN_LINE_PERIOD_STEPS)
-            / (_SCAN_LINE_PERIOD_STEPS - 1)
-        )
-        lanes.append((
-            period,
-            index % 2 == 1,
-            ((index + 0.5) * _SCAN_LINE_GOLDEN) % 1.0,
-        ))
+        period = _SCAN_LINE_PERIOD_MIN + _SCAN_LINE_PERIOD_SPAN * _scratch_unit(index, 0, 9)
+        phase = _scratch_unit(index, 0, 10) * period
+        lanes.append((period, phase))
     return lanes
 
 
-def _scan_line_columns(width, count, frame_index, fps=24):
-    """Where each lane's line sits this frame, or None once it leaves the frame.
+def _scan_line_run(index, cycle):
+    """One scratch run: direction, start point and travel inside the frame."""
+    direction = -1.0 if _scratch_unit(index, cycle, 0) < 0.5 else 1.0
+    travel = 0.15 + 0.45 * _scratch_unit(index, cycle, 1)
+    room = max(0.01, 0.92 - travel)
+    if direction > 0:
+        start = 0.04 + room * _scratch_unit(index, cycle, 2)
+    else:
+        start = 0.04 + travel + room * _scratch_unit(index, cycle, 2)
+    return direction, start, travel
 
-    A lane sweeps from just outside one edge to just outside the other, so a
-    line is briefly off the picture, then comes back on the opposite side.
-    """
+
+def _scan_line_runs(width, count, frame_index, fps=24):
+    """One scratch run per lane this frame: (column, fade) or None."""
     width = max(0, int(width))
     seconds = max(0, int(frame_index)) / max(1.0, float(fps))
-    columns = []
-    for period, reverse, start in _scan_line_lanes(count):
-        travel = seconds / period
-        fraction = (start - travel if reverse else start + travel) % 1.0
-        position = -0.02 + 1.04 * fraction
+    runs = []
+    for index, (period, phase) in enumerate(_scan_line_lanes(count)):
+        local_time = seconds + phase
+        cycle = int(local_time // period)
+        offset = local_time - cycle * period
+        active = period * (0.45 + 0.4 * _scratch_unit(index, cycle, 3))
+        if offset > active:
+            runs.append(None)
+            continue
+        direction, start, travel = _scan_line_run(index, cycle)
+        position = start + direction * travel * (offset / active)
         column = int(round(position * max(0, width - 1)))
-        columns.append(column if 0 <= column < width else None)
-    return columns
+        if not (0 <= column < width):
+            runs.append(None)
+            continue
+        # The monitor fades each line in over 4% of its run and out over 14%.
+        progress = offset / active
+        fade = min(1.0, progress / 0.04, (1.0 - progress) / 0.14)
+        runs.append((column, max(0.0, min(1.0, fade))))
+    return runs
 
 
-def _effect_scan_lines(array, count, frame_index, fps=24):
-    """Thin vertical scan lines streaming left and right across the frame."""
+def _scan_line_columns(width, count, frame_index, fps=24):
+    """Where each lane's scratch sits this frame, or None while it is gone.
+
+    A scratch appears inside the frame, moves at its own speed and fades out
+    at a random point inside the frame; it never wraps from one edge to the
+    other. Between runs the lane is hidden.
+    """
+    return [
+        None if run is None else run[0]
+        for run in _scan_line_runs(width, count, frame_index, fps)
+    ]
+
+
+def _effect_scan_lines(array, count, frame_index, fps=24,
+                       preview_height=None):
+    """Thin vertical film scratches: white soft-light lines with a fade."""
     import numpy as np
 
-    width = array.shape[1]
+    width = array.shape[1] if len(array.shape) > 1 else 0
     lines = int(round(float(count)))
     if lines <= 0 or width <= 0:
         return array
     lines = min(lines, width)
-    positions = sorted({
-        column
-        for column in _scan_line_columns(width, lines, frame_index, fps)
-        if column is not None
-    })
-    if not positions:
+    height = array.shape[0] if len(array.shape) > 1 else 0
+    if height <= 0:
         return array
-    work = np.asarray(array, dtype=np.float32).copy()
-    work[:, positions, :] = work[:, positions, :] * np.float32(0.55) + np.float32(26.0)
-    return work
+    # The monitor draws a 1px scratch. Widen it with the frame height so a
+    # 1080p export shows the same relative line width as the 200px preview.
+    thickness = max(1, int(round(
+        _preview_scaled_px(1.0, height, preview_height)
+    )))
+    alphas = {}
+    for run in _scan_line_runs(width, lines, frame_index, fps):
+        if run is None:
+            continue
+        column, fade = run
+        alpha = 0.42 * float(fade)
+        if alpha <= 1e-4:
+            continue
+        start = column - (thickness - 1) // 2
+        for target in range(start, start + thickness):
+            if 0 <= target < width:
+                alphas[target] = 1.0 - (
+                    (1.0 - alphas.get(target, 0.0)) * (1.0 - alpha)
+                )
+    if not alphas:
+        return array
+    out = np.array(array, copy=True)
+    integral = np.issubdtype(out.dtype, np.integer)
+    for column, alpha in alphas.items():
+        column_view = out[:, column:column + 1, :]
+        base = column_view.astype(np.float32) / 255.0
+        soft = _soft_light_blend(base, np.float32(1.0))
+        work = base + (soft - base) * np.float32(alpha)
+        values = np.clip(work, 0.0, 1.0) * 255.0
+        if integral:
+            column_view[...] = values.round().astype(np.uint8)
+        else:
+            column_view[...] = values
+    return out
 
 
-def _effect_gate_weave(array, amount, frame_index, fps=24):
-    """The frame shunting side to side, as far and as fast as the slider says.
-
-    The slider sets both the travel and the wobble rate: a little is a slow
-    drift, a lot is the rapid jitter of a worn projector gate. A random shove
-    on top keeps the motion from reading as a clean loop.
-    """
-    import math
-
+def _effect_crt_scan_lines(array, amount, frame_index=0,
+                           preview_height=None):
+    """Horizontal dark lines and a corner shade, like a CRT screen's raster."""
     import numpy as np
 
     height, width = array.shape[:2]
-    amplitude = max(1.0, width * 0.012) * float(amount)
-    seconds = max(0, int(frame_index)) / max(1.0, float(fps))
-    rate = 1.0 + 7.0 * float(amount)
-    rng = _effect_rng(frame_index, 0x2C1D)
-    wave = math.sin(2.0 * math.pi * rate * seconds)
-    shove = 0.6 * wave + 0.4 * float(rng.uniform(-1.0, 1.0))
-    dx = int(round(amplitude * shove))
-    dy = int(round(amplitude * 0.3 * (
-        0.5 * math.cos(2.0 * math.pi * rate * seconds)
-        + 0.5 * float(rng.uniform(-1.0, 1.0))
+    value = max(0.0, min(1.0, float(amount)))
+    if value <= 1e-6 or height <= 0 or width <= 0:
+        return array
+    # The monitor's repeating gradient is one dark row per three CSS pixels at
+    # 200px height. Scale that 3px period with the frame height so the lines
+    # read at the same density in a 1080p export.
+    period = max(3, int(round(
+        _preview_scaled_px(3.0, height, preview_height)
     )))
-    if dx == 0 and dy == 0:
+    def build_shade():
+        rows = np.arange(height)
+        dark_rows = (rows % period) < max(1, int(round(period / 3.0)))
+        line_alpha = np.where(
+            dark_rows, np.float32(0.55 * value), np.float32(0.0),
+        )
+        # Its radial shade starts at 48% of the way to the corner and reaches
+        # 55% black there; both parts share the layer's amount opacity.
+        ramp = _rounded_edge_ramp(height, width, 0.52)
+        edge_alpha = ramp * np.float32(0.55 * value)
+        combined = np.float32(1.0) - (
+            (np.float32(1.0) - line_alpha[:, None])
+            * (np.float32(1.0) - edge_alpha)
+        )
+        return (np.float32(1.0) - combined)[:, :, None]
+    shade = _cached_effect_shade(
+        ("crt", height, width, value, period), build_shade,
+    )
+    return np.asarray(array, dtype=np.float32) * shade
+
+
+#: The monitor's gate-weave keyframes: (horizontal in weave widths, vertical
+#: in 1px monitor steps). The CSS animation holds at the first stop, jumps a
+#: quarter of the way to the next stop four times, then moves to that stop.
+_GATE_WEAVE_STEPS = (
+    (0.0, 0.0), (-1.0, 0.0), (1.0, 1.0),
+    (-0.5, -1.0), (1.0, 0.0), (0.0, 0.0),
+)
+
+
+def _gate_weave_offset(amount, frame_index, fps, height, preview_height=None):
+    """The preview's gate-weave offset in export pixels for one frame."""
+    import math
+
+    value = max(0.0, min(1.0, float(amount)))
+    duration = max(0.05, 0.85 - 0.55 * value)
+    seconds = max(0, int(frame_index)) / max(1.0, float(fps))
+    progress = (seconds / duration) % 1.0
+    scaled = progress * 5.0
+    segment = min(4, int(scaled))
+    local = scaled - segment
+    step = math.floor(local * 4.0) / 4.0
+    (x0, y0), (x1, y1) = (
+        _GATE_WEAVE_STEPS[segment], _GATE_WEAVE_STEPS[segment + 1],
+    )
+    x_units = x0 + (x1 - x0) * step
+    y_units = y0 + (y1 - y0) * step
+    dx = int(round(_preview_scaled_px(
+        x_units * (1.0 + 9.0 * value), height, preview_height,
+    )))
+    dy = int(round(_preview_scaled_px(
+        y_units, height, preview_height,
+    )))
+    return dx, dy
+
+
+def _effect_gate_weave(array, amount, frame_index, fps=24,
+                       preview_height=None):
+    """The frame shunting across its gate, at the monitor's travel and timing.
+
+    The picture moves by an integer pixel copy, never by interpolation, and
+    leaves black where it moves away from the frame edge.
+    """
+    import numpy as np
+
+    height, width = array.shape[:2]
+    dx, dy = _gate_weave_offset(
+        amount, frame_index, fps, height, preview_height,
+    )
+    if (dx == 0 and dy == 0) or height < 1 or width < 1:
         return array
     shifted = np.zeros_like(array)
     src_x0, src_x1 = max(0, -dx), min(width, width - dx)
@@ -17725,48 +19329,141 @@ def _effect_gate_weave(array, amount, frame_index, fps=24):
     return shifted
 
 
-def _effect_aberration(array, amount):
-    """Colour fringing: red pulled outward from centre, blue pulled inward."""
+def _effect_aberration(array, amount, preview_height=None):
+    """Colour fringing: red shifted right and blue shifted left, green still.
+
+    This matches the monitor's feOffset colour filter. The export copies the
+    channel at an integer pixel offset scaled from the monitor size, so it does
+    not stretch or resample the picture.
+    """
     import numpy as np
 
     height, width = array.shape[:2]
-    grid = _SHOT_EFFECT_GRID_CACHE.get((height, width))
-    if grid is None:
-        ys, xs = np.mgrid[0:height, 0:width]
-        grid = (xs.astype(np.float32), ys.astype(np.float32))
-        if len(_SHOT_EFFECT_GRID_CACHE) > 8:
-            _SHOT_EFFECT_GRID_CACHE.clear()
-        _SHOT_EFFECT_GRID_CACHE[(height, width)] = grid
-    xs, ys = grid
-    cx = (width - 1) / 2.0
-    cy = (height - 1) / 2.0
+    value = max(0.0, min(1.0, float(amount)))
+    if height < 1 or width < 2 or value <= 1e-6:
+        return array
+    preview_spread = max(1, int(round(12.0 * value)))
+    shift = max(1, int(round(
+        _preview_scaled_px(preview_spread, height, preview_height)
+    )))
+    shift = min(shift, width - 1)
     out = np.array(array, copy=True)
-    spread = 0.02 * float(amount)
-    for channel, scale in ((0, 1.0 + spread), (2, 1.0 - spread)):
-        sx = np.clip(np.rint(cx + (xs - cx) / scale), 0, width - 1).astype(np.int32)
-        sy = np.clip(np.rint(cy + (ys - cy) / scale), 0, height - 1).astype(np.int32)
-        out[:, :, channel] = array[sy, sx, channel]
+    out[:, :shift, 0] = 0
+    out[:, shift:, 0] = array[:, :width - shift, 0]
+    out[:, width - shift:, 2] = 0
+    out[:, :width - shift, 2] = array[:, shift:, 2]
     return out
 
 
-def _effect_edge_blur(array, amount):
+def _edge_blur_radius(amount, height, preview_height=None):
+    """Gaussian radius in export pixels, scaled from the monitor's blur."""
+    return max(1.0, _preview_scaled_px(
+        2.0 + 10.0 * float(amount), height, preview_height,
+    ))
+
+
+def _edge_blur_plan(height, width, amount, radius):
+    """Rectangles for the non-zero border falloff, or None for a full blur.
+
+    Each rectangle is blurred from a crop with enough margin to match the
+    full-frame blur exactly. The plan picks the band height with the least
+    total crop area. When covering the border needs as many pixels as the
+    whole frame, the caller keeps the full-frame blur.
+    """
+    import numpy as np
+
+    height = max(1, int(height))
+    width = max(1, int(width))
+    key = (height, width, round(float(amount), 3), float(radius))
+    if key in _EDGE_BLUR_PLAN_CACHE:
+        return _EDGE_BLUR_PLAN_CACHE[key]
+    ramp = _rounded_edge_ramp(height, width, amount)
+    margin = int(math.ceil(3.0 * float(radius))) + 1
+    mask = ramp > 0
+    full_pixels = height * width
+    best_rects = None
+    best_total = None
+    band_choices = sorted({
+        max(1, min(height, int(round(height * fraction))))
+        for fraction in (0.125, 1.0 / 6.0, 0.25, 1.0 / 3.0, 0.5)
+    })
+    for band_rows in band_choices:
+        rects = []
+        total = 0
+        for y0 in range(0, height, band_rows):
+            y1 = min(height, y0 + band_rows)
+            cols = np.flatnonzero(mask[y0:y1].any(axis=0))
+            if cols.size == 0:
+                continue
+            breaks = np.flatnonzero(np.diff(cols) > 1) + 1
+            starts = np.concatenate(([0], breaks))
+            ends = np.concatenate((breaks - 1, [cols.size - 1]))
+            for start, end in zip(starts, ends):
+                x0 = int(cols[start])
+                x1 = int(cols[end]) + 1
+                cy0 = max(0, y0 - margin)
+                cy1 = min(height, y1 + margin)
+                cx0 = max(0, x0 - margin)
+                cx1 = min(width, x1 + margin)
+                total += (cy1 - cy0) * (cx1 - cx0)
+                rects.append((y0, y1, x0, x1, cy0, cy1, cx0, cx1))
+        if best_total is None or total < best_total:
+            best_total = total
+            best_rects = rects
+    plan = (
+        best_rects
+        if best_rects is not None and best_total < full_pixels
+        else None
+    )
+    if len(_EDGE_BLUR_PLAN_CACHE) > 16:
+        _EDGE_BLUR_PLAN_CACHE.clear()
+    _EDGE_BLUR_PLAN_CACHE[key] = plan
+    return plan
+
+
+def _effect_edge_blur(array, amount, preview_height=None):
     """A blur that tapers from the rounded border in to where the slider starts."""
     import numpy as np
     from PIL import Image, ImageFilter
 
     height, width = array.shape[:2]
-    ramp = _rounded_edge_ramp(height, width, amount)[:, :, None]
-    radius = max(1.0, (2.0 + 12.0 * float(amount)) * min(height, width) / 720.0)
-    blurred = np.asarray(
-        Image.fromarray(
-            np.ascontiguousarray(array).astype(np.uint8, copy=False)
-        ).filter(ImageFilter.GaussianBlur(radius=radius)),
-        dtype=np.uint8,
-    )
-    return (
-        np.asarray(array, dtype=np.float32) * (1.0 - ramp)
-        + blurred.astype(np.float32) * ramp
-    )
+    ramp = _rounded_edge_ramp(height, width, amount)
+    radius = _edge_blur_radius(amount, height, preview_height)
+    plan = _edge_blur_plan(height, width, amount, radius)
+    if plan is None:
+        ramp_view = ramp[:, :, None]
+        blurred = np.asarray(
+            Image.fromarray(
+                np.ascontiguousarray(array).astype(np.uint8, copy=False)
+            ).filter(ImageFilter.GaussianBlur(radius=radius)),
+            dtype=np.uint8,
+        )
+        return (
+            np.asarray(array, dtype=np.float32) * (1.0 - ramp_view)
+            + blurred.astype(np.float32) * ramp_view
+        )
+    out = np.asarray(array, dtype=np.float32).copy()
+    for y0, y1, x0, x1, cy0, cy1, cx0, cx1 in plan:
+        crop = (
+            np.ascontiguousarray(array[cy0:cy1, cx0:cx1])
+            .astype(np.uint8, copy=False)
+        )
+        blurred = np.asarray(
+            Image.fromarray(crop).filter(
+                ImageFilter.GaussianBlur(radius=radius)
+            ),
+            dtype=np.uint8,
+        )
+        sub = blurred[
+            y0 - cy0:y1 - cy0,
+            x0 - cx0:x1 - cx0,
+        ]
+        region = ramp[y0:y1, x0:x1, None]
+        base = np.asarray(array[y0:y1, x0:x1], dtype=np.float32)
+        out[y0:y1, x0:x1] = (
+            base * (1.0 - region) + sub.astype(np.float32) * region
+        )
+    return out
 
 
 def _effect_vignette(array, amount):
@@ -17774,17 +19471,23 @@ def _effect_vignette(array, amount):
     import numpy as np
 
     height, width = array.shape[:2]
-    ramp = _rounded_edge_ramp(height, width, amount)[:, :, None]
-    shade = 1.0 - ramp * np.float32(0.25 + 0.73 * float(amount))
+    value = float(amount)
+    def build_shade():
+        ramp = _rounded_edge_ramp(height, width, value)
+        return (1.0 - ramp * np.float32(0.30 + 0.68 * value))[:, :, None]
+    shade = _cached_effect_shade(
+        ("vignette", height, width, value), build_shade,
+    )
     return np.asarray(array, dtype=np.float32) * shade
 
 
-def _shot_effects_frame(array, effects, frame_index=0, fps=24):
+def _shot_effects_frame(array, effects, frame_index=0, fps=24,
+                        preview_height=None):
     """One clip's optical effects on top of its grade.
 
-    Grain, scan lines, gate weave, colour fringing, edge blur and vignette are
-    baked into the clip's frames here, in the same order the monitor previews
-    them. Every control at zero returns the frame untouched.
+    Grain, film scratches, CRT scan lines, gate weave, colour fringing, edge
+    blur and vignette are baked into the clip's frames here, in the same order
+    the monitor previews them. Every control at zero returns the frame untouched.
     """
     import numpy as np
 
@@ -17793,18 +19496,34 @@ def _shot_effects_frame(array, effects, frame_index=0, fps=24):
         return array
     index = max(0, int(frame_index))
     work = np.asarray(array)
-    if values["gate_weave"] > 1e-6:
-        work = _effect_gate_weave(work, values["gate_weave"], index, fps)
     if values["aberration"] > 1e-6:
-        work = _effect_aberration(work, values["aberration"])
+        work = _effect_aberration(
+            work, values["aberration"], preview_height=preview_height,
+        )
     if values["edge_blur"] > 1e-6:
-        work = _effect_edge_blur(work, values["edge_blur"])
+        work = _effect_edge_blur(
+            work, values["edge_blur"], preview_height=preview_height,
+        )
     if values["vignette"] > 1e-6:
         work = _effect_vignette(work, values["vignette"])
     if values["grain"] > 1e-6:
         work = _effect_grain(work, values["grain"], index)
     if values["scan_lines"] > 0.5:
-        work = _effect_scan_lines(work, values["scan_lines"], index, fps)
+        work = _effect_scan_lines(
+            work, values["scan_lines"], index, fps,
+            preview_height=preview_height,
+        )
+    if values["crt_scan_lines"] > 1e-6:
+        work = _effect_crt_scan_lines(
+            work, values["crt_scan_lines"], index,
+            preview_height=preview_height,
+        )
+    # The preview weaves the whole composited stack, effects included.
+    if values["gate_weave"] > 1e-6:
+        work = _effect_gate_weave(
+            work, values["gate_weave"], index, fps,
+            preview_height=preview_height,
+        )
     return np.clip(np.asarray(work, dtype=np.float32), 0.0, 255.0).round().astype(np.uint8)
 
 
@@ -17823,36 +19542,94 @@ def _blend_frame(base, top, opacity):
     ).round().clip(0, 255).astype(np.uint8)
 
 
-def _composite_clip(canvas, array, shot, frame_index=0, fps=24):
+def _composite_clip(canvas, array, shot, frame_index=0, fps=24,
+                    tint_wash=_COLOR_FX_OWN_WASH, preview_height=None):
     """One clip graded on its own, then laid over the tracks below it.
 
     ``canvas`` is what the lower tracks composited to, or None when there is
     nothing under this clip yet. Each clip carries its own Color FX, optical
     effects and opacity, so grading happens before the blend and the lower
-    frames are never touched by this clip's controls.
+    frames are never touched by this clip's controls. A ``tint_wash`` passed in
+    replaces the clip's own tint wash with one combined wash.
     """
-    graded = _color_fx_frame(array, (shot or {}).get("color_fx"))
+    graded = _color_fx_frame(
+        array, (shot or {}).get("color_fx"), tint_wash=tint_wash,
+    )
     graded = _shot_effects_frame(
         graded, (shot or {}).get("effects"), frame_index, fps,
+        preview_height=preview_height,
     )
     if canvas is None:
         return graded
     return _blend_frame(canvas, graded, shot_opacity(shot))
 
 
-def _adjustment_frame(array, adjustment, frame_index=0, fps=24):
+def _scaled_adjustment_effects(effects, strength):
+    """Dial each optical effect the way the monitor dials the layer.
+
+    Strength scales every control first. Then the preview's layer thresholds
+    apply: an effect at or below 0.001 stays off, and the scratch count uses
+    JavaScript's half-up rounding.
+    """
+    import math
+
+    scale = max(0.0, min(1.0, float(strength)))
+    values = {
+        key: float(amount) * scale
+        for key, amount in normalize_shot_effects(effects).items()
+    }
+    values["scan_lines"] = float(math.floor(values["scan_lines"] + 0.5))
+    for key in (
+        "grain", "crt_scan_lines", "gate_weave", "aberration",
+        "edge_blur", "vignette",
+    ):
+        if values[key] <= 0.001:
+            values[key] = 0.0
+    return values
+
+
+def _adjustment_frame(array, adjustment, frame_index=0, fps=24,
+                      include_tint=True, preview_height=None):
     """The adjustment layer's grade and effects, dialled in by its strength.
 
     The layer sits above every video track, so both passes run on the frame the
-    tracks below composited to. Its strength blends that whole result back
-    toward the untouched composite, dialling the effects with the grade.
+    tracks below composited to. Like the monitor, strength scales each grade
+    control and each effect amount before it is applied; it is not a linear
+    blend of the finished frame. When ``include_tint`` is false, the layer's
+    tint was already painted in a combined clip-plus-adjustment wash.
     """
     grade, strength, effects = adjustment
-    graded = _color_fx_frame(array, grade)
-    graded = _shot_effects_frame(graded, effects, frame_index, fps)
-    if strength >= 0.999:
-        return graded
-    return _blend_frame(array, graded, strength)
+    scale = max(0.0, min(1.0, float(strength)))
+    if scale <= 0.0:
+        return array
+    scaled_grade = {
+        key: float(amount) * scale
+        for key, amount in normalize_color_fx(grade).items()
+    }
+    # The monitor skips grade controls at or below its 0.001 threshold.
+    if abs(2.0 ** scaled_grade["exposure"] - 1.0) <= 0.001:
+        scaled_grade["exposure"] = 0.0
+    for key in ("contrast", "saturation"):
+        if abs(scaled_grade[key]) <= 0.001:
+            scaled_grade[key] = 0.0
+    wash = None
+    if include_tint:
+        wash = _tint_wash_layers(((grade, scale),))
+        if wash[0] is None:
+            wash = None
+    graded = array
+    if wash is not None:
+        # The monitor paints the tint layer below the adjustment grade filter.
+        graded = _apply_tint_wash_frame(graded, wash)
+    grade_only = dict(scaled_grade)
+    grade_only["temperature"] = 0.0
+    grade_only["tint"] = 0.0
+    graded = _color_fx_frame(graded, grade_only)
+    scaled_effects = _scaled_adjustment_effects(effects, scale)
+    return _shot_effects_frame(
+        graded, scaled_effects, frame_index, fps,
+        preview_height=preview_height,
+    )
 
 
 def _track_picture_stream(track_shots, total_frames, fps, width, height):
@@ -17865,33 +19642,49 @@ def _track_picture_stream(track_shots, total_frames, fps, width, height):
     import av
     import numpy as np
 
-    rendered = [
-        shot for shot in sorted(track_shots, key=lambda item: float(item.get("start") or 0.0))
-        if not shot.get("video_deleted")
-        and shot.get("status") == "rendered" and _asset_exists({"file": shot.get("segment")})
-    ]
+    candidates = []
+    for order, shot in enumerate(track_shots or []):
+        if not isinstance(shot, dict):
+            continue
+        if shot.get("covered_by") or shot.get("video_deleted"):
+            continue
+        if shot.get("status") != "rendered" or not _asset_exists({"file": shot.get("segment")}):
+            continue
+        start, duration = _shot_timeline_span(shot)
+        if duration <= 1e-6:
+            continue
+        candidates.append((start, order, shot, start + duration))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    rendered = [(shot, end) for _start, _order, shot, end in candidates]
     blank = np.zeros((height, width, 3), dtype=np.uint8)
 
     def source_frames(path):
         with av.open(path) as source:
             for frame in source.decode(video=0):
+                _check_export_interrupted()
                 if frame.width != width or frame.height != height:
                     frame = frame.reformat(width=width, height=height, format="rgb24")
-                yield np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+                # Own the pixels: PyAV buffers are reused by the next decode,
+                # while a background export worker may still read this frame.
+                yield np.array(
+                    frame.to_ndarray(format="rgb24"),
+                    dtype=np.uint8, order="C", copy=True,
+                )
 
     index = 0
     current = None
     frames = None
     for frame_index in range(total_frames):
         time = frame_index / max(1.0, float(fps))
-        while index < len(rendered) and time >= float(rendered[index].get("end") or 0.0) - 0.0005:
+        while index < len(rendered) and time >= rendered[index][1] - 0.0005:
             index += 1
             current = None
             frames = None
         shot = None
         if index < len(rendered):
-            candidate = rendered[index]
-            if time >= float(candidate.get("start") or 0.0) - 0.0005:
+            candidate = rendered[index][0]
+            start, _duration = _shot_timeline_span(candidate)
+            if time >= start - 0.0005:
                 shot = candidate
         if shot is None:
             yield blank.copy(), False, None
@@ -17903,11 +19696,14 @@ def _track_picture_stream(track_shots, total_frames, fps, width, height):
         try:
             frame = next(frames) if frames is not None else blank.copy()
         except StopIteration:
-            frame = blank.copy()
+            # A row whose media ended before its slot is empty picture, not an
+            # opaque black clip hiding the tracks underneath it.
+            yield blank.copy(), False, None
+            continue
         yield frame, True, shot
 
 
-def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
+def _mixed_track_audio(project, shots, audio_tracks, total_seconds, check=None):
     """Mix every shot on its assigned audio track at its absolute timeline start."""
     import numpy as np
 
@@ -17915,6 +19711,8 @@ def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
     rate = 0
     muted_tracks = _track_index_set(project, "muted_audio_tracks", audio_tracks)
     for track_index in range(audio_tracks):
+        if check is not None:
+            check()
         if track_index in muted_tracks:
             per_track.append(([], [], 0))
             continue
@@ -17924,7 +19722,7 @@ def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
             and _shot_track(shot, "audio_track", audio_tracks) == track_index
             and _audio_timing_shot(shot) is not None
         ]
-        chunks, sample_rate = _shot_audio_arrays(track_shots)
+        chunks, sample_rate = _shot_audio_arrays(track_shots, check=check)
         if sample_rate:
             rate = max(rate, int(sample_rate))
         per_track.append((track_shots, chunks, int(sample_rate or 0)))
@@ -17941,6 +19739,8 @@ def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
         if not sample_rate:
             continue
         for shot, chunk in zip(track_shots, chunks):
+            if check is not None:
+                check()
             if chunk is None or chunk.shape[1] < 1:
                 continue
             timing = _audio_timing_shot(shot)
@@ -17964,6 +19764,40 @@ def _mixed_track_audio(project, shots, audio_tracks, total_seconds):
     return np.clip(master, -1.0, 1.0), rate
 
 
+def _export_worker_count(width, height):
+    """How many background frame workers fit beside the encoder.
+
+    One CPU core stays free for libx264 and the main encode loop. Very large
+    frames get fewer workers so the render-ahead buffers stay bounded.
+    """
+    cpu_count = os.cpu_count() or 1
+    frame_bytes = max(1, int(width)) * max(1, int(height)) * 3
+    memory_cap = max(1, (1024 * 1024 * 1024) // max(1, frame_bytes * 10))
+    return max(1, min(8, max(1, cpu_count - 1), memory_cap))
+
+
+class _ExportFramePipeline:
+    """Prepare frames on worker threads and hand them to the encoder in order."""
+
+    def __init__(self, executor, limit, encode):
+        self._executor = executor
+        self._limit = max(1, int(limit))
+        self._encode = encode
+        self._pending = deque()
+
+    def submit(self, work, *args):
+        self._pending.append(self._executor.submit(work, *args))
+        while len(self._pending) >= self._limit:
+            self._emit_next()
+
+    def _emit_next(self):
+        self._encode(self._pending.popleft().result())
+
+    def finish(self):
+        while self._pending:
+            self._emit_next()
+
+
 def _export_multitrack(node_id, project, assets, settings, shots):
     """Composite video tracks and mix audio tracks into one MP4."""
     import av
@@ -17971,6 +19805,7 @@ def _export_multitrack(node_id, project, assets, settings, shots):
     from fractions import Fraction
     from PIL import Image
 
+    _check_export_interrupted()
     video_tracks, audio_tracks = _project_track_counts(project)
     transition_warning = _multitrack_transition_warning(project, settings)
     if transition_warning:
@@ -17983,24 +19818,38 @@ def _export_multitrack(node_id, project, assets, settings, shots):
         raise RuntimeError("the first rendered shot has no decodable video frame size")
     width, height = width + (width % 2), height + (height % 2)
     fps = int(settings.get("fps") or project.get("fps") or 24)
+    preview_height = _preview_reference_height(settings)
     total_seconds = max(
-        [float(shot.get("end") or 0.0) for shot in shots]
-        + [_audio_timeline_end(shot) for shot in shots]
+        [_shot_timeline_end(shot) for shot in shots if not shot.get("video_deleted")]
+        + [float(_audio_timeline_end(shot) or 0.0) for shot in shots]
         + [0.0]
     )
     total_frames = max(1, int(round(total_seconds * fps)))
-    directory, subfolder = _output_paths(node_id, "exports", project.get("project_path") or "")
-    filename = "final_%s.mp4" % int(time.time() * 1000)
-    output_path = os.path.join(directory, filename)
-    audio_waveform, audio_rate = _mixed_track_audio(
-        project, shots, audio_tracks, total_seconds,
-    )
-    _refresh_audio_waveform(
-        assets, shots, prepared=(audio_waveform, audio_rate), project=project,
-    )
-    container = av.open(output_path, mode="w")
+    progress = _export_progress_reporter(node_id)
+    progress(0, total_frames, "preparing", "Mixing audio tracks...", force=True)
+    try:
+        _check_export_interrupted()
+        audio_waveform, audio_rate = _mixed_track_audio(
+            project, shots, audio_tracks, total_seconds,
+            check=_check_export_interrupted,
+        )
+        _check_export_interrupted()
+        _refresh_audio_waveform(
+            assets, shots, prepared=(audio_waveform, audio_rate), project=project,
+        )
+        _check_export_interrupted()
+        directory, subfolder = _output_paths(
+            node_id, "exports", project.get("project_path") or "",
+        )
+        filename = "final_%s.mp4" % int(time.time() * 1000)
+        output_path = os.path.join(directory, filename)
+        container = av.open(output_path, mode="w")
+    except BaseException:
+        _publish_export_progress(node_id, None)
+        raise
     frame_count = 0
     audio_stream = None
+    executor = None
     try:
         video_stream = container.add_stream("libx264", rate=Fraction(fps, 1))
         video_stream.width = width
@@ -18012,14 +19861,70 @@ def _export_multitrack(node_id, project, assets, settings, shots):
             layout = "mono" if channels == 1 else "stereo"
             audio_stream = container.add_stream("aac", rate=audio_rate, layout=layout)
 
-        def emit_frame(array):
+        def encode_frame(array):
             nonlocal frame_count
+            _check_export_interrupted()
             frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(array), format="rgb24")
             frame.pts = frame_count
             frame_count += 1
             for packet in video_stream.encode(frame):
                 container.mux(packet)
+            progress(
+                frame_count, max(total_frames, frame_count), "encoding",
+                force=frame_count == 1 or frame_count >= total_frames,
+            )
 
+        def prepare_frame(frame_index, active_clips, adjustment, fill):
+            canvas = None
+            combined = (
+                adjustment is not None and bool(active_clips)
+                and _combined_tint_wash(
+                    active_clips[-1][1].get("color_fx"),
+                )[0] is not None
+                and _combined_tint_wash(None, adjustment)[0] is not None
+            )
+            pending_wash = None
+            for position, (array, shot) in enumerate(active_clips):
+                is_top = position == len(active_clips) - 1
+                if is_top and combined:
+                    wash = _combined_tint_wash(shot.get("color_fx"), adjustment)
+                    if shot_opacity(shot) >= 0.999:
+                        canvas = _composite_clip(
+                            canvas, array, shot, frame_index, fps,
+                            tint_wash=wash, preview_height=preview_height,
+                        )
+                    else:
+                        canvas = _composite_clip(
+                            canvas, array, shot, frame_index, fps,
+                            tint_wash=None, preview_height=preview_height,
+                        )
+                        pending_wash = wash
+                else:
+                    # Each clip's grade and effects run on its own frame, then
+                    # it is laid over everything below it at its own opacity.
+                    # The adjustment layer sits above every track.
+                    canvas = _composite_clip(
+                        canvas, array, shot, frame_index, fps,
+                        preview_height=preview_height,
+                    )
+            if pending_wash is not None and canvas is not None:
+                canvas = _apply_tint_wash_frame(canvas, pending_wash)
+            if adjustment is not None and canvas is not None:
+                canvas = _adjustment_frame(
+                    canvas, adjustment, frame_index, fps,
+                    include_tint=not combined, preview_height=preview_height,
+                )
+            return canvas if canvas is not None else fill
+
+        from concurrent.futures import ThreadPoolExecutor
+        worker_count = _export_worker_count(width, height)
+        executor = ThreadPoolExecutor(
+            max_workers=worker_count, thread_name_prefix="film-export",
+        )
+        pipeline = _ExportFramePipeline(
+            executor, worker_count + 1, encode_frame,
+        )
+        progress(0, total_frames, "encoding", force=True)
         hidden_video = _track_index_set(project, "hidden_video_tracks", video_tracks)
         streams = []
         for track_index in range(video_tracks):
@@ -18027,37 +19932,39 @@ def _export_multitrack(node_id, project, assets, settings, shots):
                 continue
             track_shots = [
                 shot for shot in shots
-                if isinstance(shot, dict) and not shot.get("video_deleted")
+                if isinstance(shot, dict) and not shot.get("covered_by")
+                and not shot.get("video_deleted")
                 and _shot_track(shot, "video_track", video_tracks) == track_index
             ]
             streams.append(_track_picture_stream(track_shots, total_frames, fps, width, height))
         blank = np.zeros((height, width, 3), dtype=np.uint8)
         for _frame_index in range(total_frames):
-            canvas = None
-            for stream in streams:
-                array, active, shot = next(stream)
-                if not active or shot is None:
-                    continue
-                # Each clip is graded on its own, then laid over everything
-                # below it at its own opacity. The adjustment layer is not in
-                # these streams: it grades the composite, above every track.
-                canvas = _composite_clip(canvas, array, shot, _frame_index, fps)
+            _check_export_interrupted()
             adjustment = adjustment_at(
                 project, _frame_index / max(1.0, float(fps)),
             )
-            if adjustment is not None and canvas is not None:
-                canvas = _adjustment_frame(canvas, adjustment, _frame_index, fps)
-            emit_frame(canvas if canvas is not None else blank)
+            active_clips = []
+            for stream in streams:
+                array, is_active, shot = next(stream)
+                if is_active and shot is not None:
+                    active_clips.append((array, shot))
+            pipeline.submit(
+                prepare_frame, _frame_index, active_clips, adjustment, blank,
+            )
+        pipeline.finish()
+        _check_export_interrupted()
         for packet in video_stream.encode():
             container.mux(packet)
         if frame_count < 1:
             raise RuntimeError("the rendered shots contain no video frames")
         if audio_stream is not None:
+            progress(frame_count, max(total_frames, frame_count), "muxing", "Muxing audio...", force=True)
             channels = min(2, int(audio_waveform.shape[0]))
             layout = "mono" if channels == 1 else "stereo"
             pcm = np.clip(audio_waveform[:channels].T, -1.0, 1.0)
             pcm = (pcm * 32767.0).round().astype(np.int16)
             for offset in range(0, pcm.shape[0], 1024):
+                _check_export_interrupted()
                 chunk = pcm[offset:offset + 1024].reshape(1, -1)
                 audio_frame = av.AudioFrame.from_ndarray(chunk, format="s16", layout=layout)
                 audio_frame.sample_rate = audio_rate
@@ -18067,7 +19974,12 @@ def _export_multitrack(node_id, project, assets, settings, shots):
                     container.mux(packet)
             for packet in audio_stream.encode():
                 container.mux(packet)
-    except Exception:
+        _check_export_interrupted()
+        progress(frame_count, max(total_frames, frame_count), "finalizing", "Finishing export...", force=True)
+    except BaseException:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        _publish_export_progress(node_id, None)
         container.close()
         try:
             os.remove(output_path)
@@ -18075,6 +19987,8 @@ def _export_multitrack(node_id, project, assets, settings, shots):
             pass
         raise
     else:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         container.close()
     poster_name = "final_%s.jpg" % int(time.time() * 1000)
     try:
@@ -18101,6 +20015,7 @@ def _export_multitrack(node_id, project, assets, settings, shots):
     }
     if transition_warning:
         asset["warning"] = MULTITRACK_TRANSITION_WARNING
+    progress(frame_count, frame_count, "done", "Export complete", force=True)
     assets["export"] = asset
     return asset
 
@@ -18112,16 +20027,15 @@ def _export_project(node_id, project, assets, settings):
     from fractions import Fraction
     from PIL import Image
 
+    _check_export_interrupted()
     all_shots = project.get("shots") or []
     if not all_shots:
         raise RuntimeError("there are no shots to export")
     # A partial film is still exportable: one finished shot is enough. Shots
-    # that have not rendered yet are left out instead of blocking the export.
-    shots = [
-        shot for shot in all_shots
-        if shot.get("status") == "rendered"
-        and _asset_exists({"file": shot.get("segment")})
-    ]
+    # that have not rendered yet, were removed, or sit hidden under a scene
+    # lead row are left out. The list is sorted by its timeline start, so the
+    # exported picture and audio follow the final clip order and closed gaps.
+    shots = _timeline_export_shots(all_shots, project)
     if not shots:
         raise RuntimeError("render at least one shot before exporting")
     if (_multitrack_export(project) and _used_multitrack_export(project)) \
@@ -18135,11 +20049,9 @@ def _export_project(node_id, project, assets, settings):
         raise RuntimeError("the first shot has no decodable video frame size")
     width, height = width + (width % 2), height + (height % 2)
     fps = int(settings.get("fps") or project.get("fps") or 24)
-    directory, subfolder = _output_paths(node_id, "exports", project.get("project_path") or "")
-    filename = "final_%s.mp4" % int(time.time() * 1000)
-    output_path = os.path.join(directory, filename)
-    container = av.open(output_path, mode="w")
-    frame_count = 0
+    preview_height = _preview_reference_height(settings)
+    total_frames = _export_expected_frames(project, shots, fps)
+    progress = _export_progress_reporter(node_id)
     adjustments = project.get("adjustments") or []
     # Effect transitions are per cut and live on the project. The H3
     # transition_mode is a separate shot-render setting and never changes the
@@ -18155,14 +20067,35 @@ def _export_project(node_id, project, assets, settings):
         else 0
         for mode in transition_modes
     ]
-    audio_waveform, audio_rate = _concat_shot_audio(
-        shots, fps=fps, overlaps=overlaps,
-    )
-    # The lane follows the timeline, so its waveform keeps the empty space and
-    # leaves out the export's dissolves; only the muxed audio is crossfaded.
-    lane_audio = _project_audio_mix(project, shots, fps=fps)
-    _refresh_audio_waveform(assets, shots, prepared=lane_audio, project=project)
+    progress(0, total_frames, "preparing", "Preparing audio...", force=True)
+    try:
+        _check_export_interrupted()
+        audio_waveform, audio_rate = _concat_shot_audio(
+            shots, fps=fps, overlaps=overlaps,
+            check=_check_export_interrupted,
+        )
+        _check_export_interrupted()
+        # The lane follows the timeline, so its waveform keeps the empty space and
+        # leaves out the export's dissolves; only the muxed audio is crossfaded.
+        lane_audio = _project_audio_mix(
+            project, shots, fps=fps, check=_check_export_interrupted,
+        )
+        _check_export_interrupted()
+        _refresh_audio_waveform(assets, shots, prepared=lane_audio, project=project)
+        _check_export_interrupted()
+        directory, subfolder = _output_paths(
+            node_id, "exports", project.get("project_path") or "",
+        )
+        filename = "final_%s.mp4" % int(time.time() * 1000)
+        output_path = os.path.join(directory, filename)
+        container = av.open(output_path, mode="w")
+    except BaseException:
+        _publish_export_progress(node_id, None)
+        raise
+    frame_count = 0
     audio_stream = None
+    executor = None
+    progress(0, total_frames, "encoding", force=True)
     try:
         video_stream = container.add_stream("libx264", rate=Fraction(fps, 1))
         video_stream.width = width
@@ -18174,45 +20107,174 @@ def _export_project(node_id, project, assets, settings):
             layout = "mono" if channels == 1 else "stereo"
             audio_stream = container.add_stream("aac", rate=audio_rate, layout=layout)
 
-        def emit_frame(array):
+        def encode_frame(array):
             nonlocal frame_count
-            # The adjustment layer sits above every video track, so it grades
-            # whatever the joined timeline has composited to at this moment.
-            if adjustments:
-                adjustment = adjustment_at(
-                    project, frame_count / max(1.0, float(fps)),
-                )
-                if adjustment is not None:
-                    array = _adjustment_frame(array, adjustment, frame_count, fps)
+            _check_export_interrupted()
             frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(array), format="rgb24")
             frame.pts = frame_count
             frame_count += 1
             for packet in video_stream.encode(frame):
                 container.mux(packet)
+            progress(
+                frame_count, max(total_frames, frame_count), "encoding",
+                force=frame_count == 1 or frame_count >= total_frames,
+            )
+
+        def finish_frame(record, output_index):
+            array, tints, morph, _handle = record
+            # The adjustment layer sits above every video track, so it grades
+            # whatever the joined timeline has composited to at this moment.
+            # The clip tint combines with it at this same emitted-frame time.
+            adjustment = (
+                adjustment_at(
+                    project, output_index / max(1.0, float(fps)),
+                )
+                if adjustments else None
+            )
+            if morph:
+                # Morph frames already carry each clip's own tint. Only the
+                # adjustment layer's wash goes on top, as in the preview.
+                if adjustment is not None:
+                    wash = _tint_wash_layers(((adjustment[0], adjustment[1]),))
+                    array = _apply_tint_wash_frame(array, wash)
+                    array = _adjustment_frame(
+                        array, adjustment, output_index, fps,
+                        include_tint=False, preview_height=preview_height,
+                    )
+            else:
+                layers = list(tints)
+                if adjustment is not None:
+                    layers.append((adjustment[0], adjustment[1]))
+                wash = _tint_wash_layers(layers)
+                array = _apply_tint_wash_frame(array, wash)
+                if adjustment is not None:
+                    array = _adjustment_frame(
+                        array, adjustment, output_index, fps,
+                        include_tint=False, preview_height=preview_height,
+                    )
+            return array
+
+        from concurrent.futures import ThreadPoolExecutor
+        worker_count = _export_worker_count(width, height)
+        executor = ThreadPoolExecutor(
+            max_workers=worker_count, thread_name_prefix="film-export",
+        )
+        pipeline = _ExportFramePipeline(
+            executor, worker_count + 1, encode_frame,
+        )
+        submitted = 0
+
+        def emit_frame(record):
+            nonlocal submitted
+            _check_export_interrupted()
+            output_index = submitted
+            submitted += 1
+            pipeline.submit(finish_frame, record, output_index)
 
         def source_frames(path):
             with av.open(path) as source:
                 for frame in source.decode(video=0):
+                    _check_export_interrupted()
                     if frame.width != width or frame.height != height:
                         frame = frame.reformat(width=width, height=height, format="rgb24")
-                    yield np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+                    # Own the pixels: PyAV buffers are reused by the next decode,
+                    # while a background export worker may still read this frame.
+                    yield np.array(
+                        frame.to_ndarray(format="rgb24"),
+                        dtype=np.uint8, order="C", copy=True,
+                    )
 
-        def segment_frames(path, shot):
+        def segment_frames(path, shot, keep_morph_handle=False):
             opacity = shot_opacity(shot)
-            for index, array in enumerate(_trimmed_segment_frames(source_frames(path), shot, fps)):
-                array = _color_fx_frame(array, shot.get("color_fx"))
-                array = _shot_effects_frame(array, shot.get("effects"), index, fps)
+            shot_fx = shot.get("color_fx")
+            effects = shot.get("effects")
+
+            def process(raw, index, handle):
+                array = _color_fx_frame(raw, shot_fx, tint_wash=None)
+                array = _shot_effects_frame(
+                    array, effects, index, fps,
+                    preview_height=preview_height,
+                )
                 if opacity < 0.999:
                     # A single-track export has nothing below the clip, so its
                     # opacity fades it toward the same black the gaps use.
                     array = _blend_frame(np.zeros_like(array), array, opacity)
-                yield array
+                # The clip's tint travels with the frame so finish_frame can
+                # combine it with the adjustment layer at the output time.
+                return array, ((shot_fx, 1.0),), False, handle
+
+            pending_frames = deque()
+            frame_window = max(1, worker_count)
+
+            def drain():
+                return pending_frames.popleft().result()
+
+            for index, raw in enumerate(
+                _trimmed_segment_frames(source_frames(path), shot, fps)
+            ):
+                _check_export_interrupted()
+                # A morph handle matches the monitor's frozen handle: clip
+                # grade and tint first, then clip effects and opacity.
+                handle = (
+                    (raw.copy(), shot_fx, effects, opacity, index)
+                    if keep_morph_handle else None
+                )
+                pending_frames.append(
+                    executor.submit(process, raw, index, handle)
+                )
+                if len(pending_frames) >= frame_window:
+                    yield drain()
+            while pending_frames:
+                yield drain()
 
         def blend_frames(first, second, alpha):
             return (
                 first.astype(np.float32) * (1.0 - alpha)
                 + second.astype(np.float32) * alpha
             ).round().clip(0, 255).astype(np.uint8)
+
+        def blend_records(first, second, alpha):
+            first_array, first_tints, first_morph, _first_handle = first
+            second_array, second_tints, second_morph, _second_handle = second
+            tints = [
+                (fx, weight * (1.0 - alpha)) for fx, weight in first_tints
+            ] + [
+                (fx, weight * alpha) for fx, weight in second_tints
+            ]
+            return (
+                blend_frames(first_array, second_array, alpha),
+                tuple(tints),
+                first_morph or second_morph,
+                None,
+            )
+
+        def blend_record_color(record, color, amount):
+            array, tints, morph, _handle = record
+            mixed = blend_frames(array, color, amount)
+            faded = tuple(
+                (fx, weight * (1.0 - amount)) for fx, weight in tints
+            )
+            return mixed, faded, morph, None
+
+        def morph_input_tint(record):
+            # The preview's morph handles carry each clip's own grade, tint,
+            # effects and opacity. Bake only that here; the adjustment wash
+            # stays separate.
+            array, tints, _morph, handle = record
+            if handle is not None:
+                raw, shot_fx, effects, opacity, index = handle
+                handle_array = _color_fx_frame(raw, shot_fx)
+                handle_array = _shot_effects_frame(
+                    handle_array, effects, index, fps,
+                    preview_height=preview_height,
+                )
+                if opacity < 0.999:
+                    handle_array = _blend_frame(
+                        np.zeros_like(handle_array), handle_array, opacity,
+                    )
+                return handle_array
+            wash = _tint_wash_layers(tints)
+            return _apply_tint_wash_frame(array, wash)
 
         # Gaps only: the effect transitions are per cut now.
         join_steps = _export_join_steps(shots, fps)
@@ -18221,12 +20283,12 @@ def _export_project(node_id, project, assets, settings):
         dip_color = np.empty((height, width, 3), dtype=np.uint8)
         dip_color[...] = dip_rgb
 
-        def blank_frame():
+        def blank_record():
             # Empty space on the timeline is black of exactly the same length.
             nonlocal blank
             if blank is None:
                 blank = np.zeros((height, width, 3), dtype=np.uint8)
-            return blank.copy()
+            return blank.copy(), (), False, None
 
         # Mixed transitions share one pass: each shot knows how it joins the
         # previous clip and how it hands frames to the next. A dissolve or
@@ -18235,7 +20297,6 @@ def _export_project(node_id, project, assets, settings):
         pending = []
         for index, shot in enumerate(shots):
             path = _asset_path({"file": shot.get("segment")})
-            frames = segment_frames(path, shot)
             step = join_steps[index]
             mode_in = (
                 transition_modes[index - 1]
@@ -18245,6 +20306,12 @@ def _export_project(node_id, project, assets, settings):
                 transition_modes[index]
                 if index + 1 < len(shots)
                 and join_steps[index + 1]["gap_frames"] <= 0 else None
+            )
+            frames = segment_frames(
+                path, shot,
+                keep_morph_handle=(
+                    mode_in == "morph cut" or mode_out == "morph cut"
+                ),
             )
             if mode_in == "morph cut" and pending:
                 # The two clips are frozen at the edges of the transition:
@@ -18263,12 +20330,15 @@ def _export_project(node_id, project, assets, settings):
                 if not head:
                     emit_frame(anchor)
                 else:
+                    # The preview's morph handles carry each clip's own tint;
+                    # the adjustment wash is painted on the morph frames later.
                     # The monitor preview asks for this same series, so the
                     # frozen handles and every morph frame are shared.
                     for array in _morph_transition_frames(
-                        anchor, head[-1], len(head),
+                        morph_input_tint(anchor), morph_input_tint(head[-1]),
+                        len(head),
                     ):
-                        emit_frame(array)
+                        emit_frame((array, (), True, None))
             elif mode_in == "cross dissolve" and pending:
                 head = []
                 for _ in range(overlap_frames):
@@ -18279,23 +20349,23 @@ def _export_project(node_id, project, assets, settings):
                 count = min(len(pending), len(head))
                 for position in range(count):
                     alpha = (position + 1) / (count + 1)
-                    emit_frame(blend_frames(
+                    emit_frame(blend_records(
                         pending[position], head[position], alpha,
                     ))
-                for array in pending[count:]:
-                    emit_frame(array)
-                for array in head[count:]:
-                    emit_frame(array)
+                for record in pending[count:]:
+                    emit_frame(record)
+                for record in head[count:]:
+                    emit_frame(record)
                 pending = []
             else:
                 # A held tail only crosses into a touching dissolve/morph.
                 # Everything else is emitted as it is, then the empty space
                 # before this clip is filled with black frames of its length.
-                for array in pending:
-                    emit_frame(array)
+                for record in pending:
+                    emit_frame(record)
                 pending = []
                 for _ in range(step["gap_frames"]):
-                    emit_frame(blank_frame())
+                    emit_frame(blank_record())
                 if mode_in == "dip to color":
                     head = []
                     for _ in range(overlap_frames):
@@ -18303,46 +20373,52 @@ def _export_project(node_id, project, assets, settings):
                             head.append(next(frames))
                         except StopIteration:
                             break
-                    for position, array in enumerate(head):
+                    for position, record in enumerate(head):
                         alpha = position / max(1, len(head) - 1)
-                        emit_frame(blend_frames(dip_color, array, alpha))
+                        emit_frame(blend_record_color(
+                            record, dip_color, 1.0 - alpha,
+                        ))
             if mode_out in ("cross dissolve", "morph cut"):
                 # Both effects hold their outgoing tail for the overlap; the
                 # next clip consumes its own head, so the film shortens by
                 # exactly one transition. A morph uses the held edges rather
                 # than blending corresponding tail/head frames.
                 tail = []
-                for array in frames:
-                    tail.append(array)
+                for record in frames:
+                    tail.append(record)
                     if len(tail) > overlap_frames:
                         emit_frame(tail.pop(0))
                 pending = tail
             elif mode_out == "dip to color":
                 tail = []
-                for array in frames:
-                    tail.append(array)
+                for record in frames:
+                    tail.append(record)
                     if len(tail) > overlap_frames:
                         emit_frame(tail.pop(0))
-                for position, array in enumerate(tail):
+                for position, record in enumerate(tail):
                     alpha = (position + 1) / max(1, len(tail))
-                    emit_frame(blend_frames(array, dip_color, alpha))
+                    emit_frame(blend_record_color(record, dip_color, alpha))
                 pending = []
             else:
-                for array in frames:
-                    emit_frame(array)
+                for record in frames:
+                    emit_frame(record)
                 pending = []
-        for array in pending:
-            emit_frame(array)
+        for record in pending:
+            emit_frame(record)
+        pipeline.finish()
+        _check_export_interrupted()
         for packet in video_stream.encode():
             container.mux(packet)
         if frame_count < 1:
             raise RuntimeError("the rendered shots contain no video frames")
         if audio_stream is not None:
+            progress(frame_count, max(total_frames, frame_count), "muxing", "Muxing audio...", force=True)
             channels = min(2, int(audio_waveform.shape[0]))
             layout = "mono" if channels == 1 else "stereo"
             pcm = np.clip(audio_waveform[:channels].T, -1.0, 1.0)
             pcm = (pcm * 32767.0).round().astype(np.int16)
             for offset in range(0, pcm.shape[0], 1024):
+                _check_export_interrupted()
                 chunk = pcm[offset:offset + 1024].reshape(1, -1)
                 audio_frame = av.AudioFrame.from_ndarray(chunk, format="s16", layout=layout)
                 audio_frame.sample_rate = audio_rate
@@ -18352,7 +20428,12 @@ def _export_project(node_id, project, assets, settings):
                     container.mux(packet)
             for packet in audio_stream.encode():
                 container.mux(packet)
-    except Exception:
+        _check_export_interrupted()
+        progress(frame_count, max(total_frames, frame_count), "finalizing", "Finishing export...", force=True)
+    except BaseException:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        _publish_export_progress(node_id, None)
         container.close()
         try:
             os.remove(output_path)
@@ -18360,6 +20441,8 @@ def _export_project(node_id, project, assets, settings):
             pass
         raise
     else:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         container.close()
     poster_name = "final_%s.jpg" % int(time.time() * 1000)
     try:
@@ -18384,6 +20467,7 @@ def _export_project(node_id, project, assets, settings):
         "height": height,
         "audio": audio_stream is not None,
     }
+    progress(frame_count, frame_count, "done", "Export complete", force=True)
     assets["export"] = asset
     return asset
 
@@ -19306,7 +21390,7 @@ def _revert_asset(*, project, values, assets, target):
 def _regenerate_asset(*, node_id, project, values, assets, target, model,
                       image_model=None, location_model=None, clip, vae, audio_vae,
                       image_vae=None, seed, steps, sampler_name, scheduler,
-                      aspect_ratio, megapixels, settings=None):
+                      aspect_ratio, megapixels, settings=None, model_info=None):
     """Rebuild one generated still (or location reference) with a new seed.
 
     ``target`` is ``<asset_key>:<name>``; storyboards use their shot id as the
@@ -19386,6 +21470,7 @@ def _regenerate_asset(*, node_id, project, values, assets, target, model,
                     else (key, name)),
         seed=seed, steps=steps, sampler_name=sampler_name, scheduler=scheduler,
         aspect_ratio=aspect_ratio, megapixels=megapixels, settings=settings,
+        model_info=model_info,
     )
     print("[FilmAuteurStudio] %s regenerated: %s" % (key, name))
 
@@ -19401,7 +21486,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                      force_references=False, force_storyboards=False,
                      regenerate=None,
                      seed, steps, sampler_name, scheduler,
-                     aspect_ratio, megapixels, settings=None):
+                     aspect_ratio, megapixels, settings=None, model_info=None):
     """Generate and cache the internal character, prop, location and storyboard assets.
 
     Each finished asset is published immediately so the editor's reference and
@@ -19422,6 +21507,28 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
     # project whose workflow copy lost the writer's lists.
     values = _fill_missing_lists(values, _recorded_reference_lists(project))
     project_path = project.get("project_path") or ""
+    from . import ltx_film
+    architecture = (
+        (model_info or {}).get("architecture")
+        if isinstance(model_info, dict) else None
+    ) or ltx_film.FAMILY_H3
+    voice_model = model
+    if architecture == ltx_film.FAMILY_LTX:
+        helper = (model_info or {}).get("h3_helper_model")
+        if helper is None:
+            raise RuntimeError(
+                "[FilmAuteurStudio] still and voice generation need an H3 "
+                "helper model when the video model is LTX 2.5. Select an H3 "
+                "model in Image Model (H3 only) under the Models tab, then run again."
+            )
+        helper_model, clip, vae, audio_vae = _studio_h3_helper_resources(
+            model_info, "still and voice generation", audio=True,
+        )
+        voice_model = helper_model
+        image_model = helper_model
+        location_model = (
+            (model_info or {}).get("location_model") or helper_model
+        )
     # Both image sockets connected selects the MiniMax H3 Image graph for
     # stills; either one missing keeps the H3 video image pass below.
     use_h3_image = image_model is not None and image_vae is not None
@@ -19669,7 +21776,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                                 node_id=node_id, asset=reused, old=cached,
                                 entry=entry, index=index, seed=seed, steps=steps,
                                 sampler_name=sampler_name, scheduler=scheduler,
-                                model=model, clip=clip, vae=vae,
+                                model=voice_model, clip=clip, vae=vae,
                                 audio_vae=audio_vae, refs=None,
                                 refs_asset=reused, created_files=created_files,
                                 project_path=project_path,
@@ -19751,7 +21858,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                             node_id=node_id, asset=asset, old=cached, entry=entry,
                             index=index, seed=seed, steps=steps,
                             sampler_name=sampler_name, scheduler=scheduler,
-                            model=model, clip=clip, vae=vae, audio_vae=audio_vae,
+                            model=voice_model, clip=clip, vae=vae, audio_vae=audio_vae,
                             refs=images[:1].detach().cpu(),
                             created_files=created_files,
                             project_path=project_path,
@@ -25764,7 +27871,9 @@ def _studio_model_key(settings):
         name: settings.get(name)
         for name in (
             "video_model", "image_model_file", "h3_clip", "video_vae_file",
-            "image_vae_file", "audio_vae_file", "controlnet_file", "weight_dtype",
+            "image_vae_file", "audio_vae_file", "controlnet_file", "model_type",
+            "h3_helper_clip", "h3_helper_vae_file", "h3_helper_audio_vae_file",
+            "weight_dtype",
             "distribution_mode", "manual_unet_device", "manual_clip_device",
             "manual_vae_device", "model_attention_backend", "turbo_lora",
             "turbo_lora_strength", "upscale_lora", "upscale_lora_strength",
@@ -25789,31 +27898,82 @@ def _resolve_studio_models(settings, with_controlnet=True):
         )
     from .nodes_loaders import TriXopeUniversalLoaderMultiGPU
 
+    from . import ltx_film
+
     loader = TriXopeUniversalLoaderMultiGPU()
-    model, image_model, clip, video_vae, image_vae, audio_vae = loader.load_all(
-        unet_name=video_model,
-        image_unet_name=str(settings.get("image_model_file") or "none"),
-        clip_name1=str(settings.get("h3_clip") or "none"),
-        clip_name2="none",
-        vae_name=str(settings.get("video_vae_file") or "none"),
-        image_vae_name=str(settings.get("image_vae_file") or "none"),
-        audio_vae_name=str(settings.get("audio_vae_file") or "none"),
-        model_type="minimax",
-        distribution_mode=str(settings.get("distribution_mode")
-                             or "Auto: UNet GPU0 / Encoders GPU1"),
-        weight_dtype=str(settings.get("weight_dtype") or "default"),
-        manual_unet_device=str(settings.get("manual_unet_device")
-                               or _default_device_name()),
-        manual_clip_device=str(settings.get("manual_clip_device")
-                               or _default_device_name(secondary=True)),
-        manual_vae_device=str(settings.get("manual_vae_device")
-                              or _default_device_name(secondary=True)),
-        model_attention_backend=str(settings.get("model_attention_backend")
-                                    or "ComfyUI default"),
+    # Model Type can force an architecture. Auto keeps the filename hint for
+    # the loader's clip type; when a file has no family token, the loaded model
+    # itself is inspected and an LTX model is reloaded with the LTX clip type;
+    # unknown models stay on the H3 path.
+    model_type_setting = str(settings.get("model_type") or "Auto").strip()
+    model_type_key = re.sub(r"[^a-z0-9]+", "-", model_type_setting.lower()).strip("-")
+    forced_family = None
+    if model_type_key in ("ltxv", "ltx", "ltx-2-5", "ltx2-5"):
+        forced_family = ltx_film.FAMILY_LTX
+    elif model_type_key in ("minimax-h3", "minimax", "h3"):
+        forced_family = ltx_film.FAMILY_H3
+    if forced_family == ltx_film.FAMILY_LTX:
+        loader_model_type = "ltxv"
+    elif forced_family == ltx_film.FAMILY_H3:
+        loader_model_type = "minimax"
+    else:
+        requested_family = ltx_film.model_family_from_name(video_model)
+        loader_model_type = (
+            "ltxv" if requested_family == ltx_film.FAMILY_LTX else "minimax"
+        )
+    image_model_name = str(settings.get("image_model_file") or "none")
+    clip_name = str(settings.get("h3_clip") or "none")
+    video_vae_name = str(settings.get("video_vae_file") or "none")
+    image_vae_name = str(settings.get("image_vae_file") or "none")
+    audio_vae_name = str(settings.get("audio_vae_file") or "none")
+    distribution_mode = str(settings.get("distribution_mode")
+                            or "Auto: UNet GPU0 / Encoders GPU1")
+    weight_dtype = str(settings.get("weight_dtype") or "default")
+    manual_unet_device = str(settings.get("manual_unet_device")
+                              or _default_device_name())
+    manual_clip_device = str(settings.get("manual_clip_device")
+                              or _default_device_name(secondary=True))
+    manual_vae_device = str(settings.get("manual_vae_device")
+                             or _default_device_name(secondary=True))
+    attention_backend = str(settings.get("model_attention_backend")
+                            or "ComfyUI default")
+
+    def load_all(model_type):
+        return loader.load_all(
+            unet_name=video_model,
+            image_unet_name=image_model_name,
+            clip_name1=clip_name,
+            clip_name2="none",
+            vae_name=video_vae_name,
+            image_vae_name=image_vae_name,
+            audio_vae_name=audio_vae_name,
+            model_type=model_type,
+            distribution_mode=distribution_mode,
+            weight_dtype=weight_dtype,
+            manual_unet_device=manual_unet_device,
+            manual_clip_device=manual_clip_device,
+            manual_vae_device=manual_vae_device,
+            model_attention_backend=attention_backend,
+        )
+
+    model, image_model, clip, video_vae, image_vae, audio_vae = load_all(
+        loader_model_type,
     )
+    architecture = forced_family or ltx_film.resolve_model_family(
+        model, video_model, default=ltx_film.FAMILY_H3,
+    )
+    if (architecture == ltx_film.FAMILY_LTX
+            and loader_model_type != "ltxv"):
+        print(
+            "[FilmAuteurStudio] %s loaded as %s; reloading its encoder with "
+            "the LTX clip type" % (video_model, architecture)
+        )
+        model, image_model, clip, video_vae, image_vae, audio_vae = load_all(
+            "ltxv",
+        )
     if clip is None:
         raise RuntimeError(
-            "[FilmAuteurStudio] choose an H3 CLIP in the Models tab before queueing"
+            "[FilmAuteurStudio] choose an H3 or LTX CLIP in the Models tab before queueing"
         )
     if video_vae is None:
         raise RuntimeError(
@@ -25850,14 +28010,172 @@ def _resolve_studio_models(settings, with_controlnet=True):
         )
     upscale_model = _apply_lora_stack(shot_model, upscale_rows)
     image_rows = _lora_rows(settings.get("image_loras_json"))
+    loaded_image_model = image_model
     if image_rows:
         image_model = _apply_lora_stack(image_model, image_rows)
 
+    clip_architecture = ltx_film.model_family_from_name(
+        clip_name,
+    )
+    if clip_architecture == ltx_film.FAMILY_UNKNOWN:
+        clip_architecture = architecture
+    separate_image = image_model_name not in ("", "none")
+    image_family = (
+        ltx_film.resolve_model_family(
+            loaded_image_model, image_model_name, default=architecture,
+        ) if separate_image else architecture
+    )
+    h3_helper_model = None
+    h3_helper_shot_model = None
+    h3_helper_upscale_model = None
+    if architecture == ltx_film.FAMILY_H3:
+        h3_helper_model = shot_model
+        h3_helper_shot_model = shot_model
+        h3_helper_upscale_model = upscale_model
+    elif separate_image and image_family == ltx_film.FAMILY_H3:
+        # The separate image model is an H3 checkpoint and can serve as this
+        # LTX run's helper for H3-only passes (stills, voices, ControlNet and
+        # H3 latent upscaling). Its image LoRAs were applied to h3_helper_model;
+        # video/upscale variants apply the same LoRA stacks as an H3 run.
+        h3_helper_model = image_model
+        h3_helper_shot_model = _apply_lora_stack(
+            loaded_image_model, base_rows,
+        )
+        h3_helper_upscale_model = _apply_lora_stack(
+            h3_helper_shot_model, upscale_rows,
+        )
+    if architecture == ltx_film.FAMILY_LTX:
+        if h3_helper_model is not None:
+            location_model = _apply_lora_stack(
+                loaded_image_model, location_rows,
+            )
+        else:
+            location_model = None
+    # H3 helper media: H3-only passes run on the helper model, so they need
+    # its H3-compatible CLIP and VAEs instead of the LTX main selections.
+    helper_clip = None
+    helper_vae = None
+    helper_audio_vae = None
+    helper_clip_name = ""
+    helper_vae_label = ""
+    helper_audio_vae_label = ""
+    if architecture == ltx_film.FAMILY_H3:
+        helper_clip = clip
+        helper_vae = video_vae
+        helper_audio_vae = audio_vae
+        helper_clip_name = clip_name
+        helper_vae_label = video_vae_name
+        helper_audio_vae_label = audio_vae_name
+    elif architecture == ltx_film.FAMILY_LTX and h3_helper_model is not None:
+        helper_labels = {
+            "clip": "H3 Helper Clip",
+            "video_vae": "H3 Helper Video VAE",
+            "audio_vae": "H3 Helper Audio VAE",
+        }
+
+        def pick_helper_file(setting, kind, main_name):
+            value = str(settings.get(setting) or "Auto").strip()
+            key = value.casefold()
+            if key == "none":
+                return None
+            if key in ("", "auto"):
+                if (kind != "clip" and main_name not in ("", "none")
+                        and ltx_film.model_family_from_name(main_name)
+                        == ltx_film.FAMILY_H3
+                        and _helper_file_kind_matches(main_name, kind)):
+                    return main_name
+                names = _clip_names() if kind == "clip" else _vae_names()
+                chosen = _auto_h3_helper_file(names, kind)
+                if (chosen is None and main_name not in ("", "none")
+                        and ltx_film.model_family_from_name(main_name)
+                        == ltx_film.FAMILY_H3
+                        and _helper_file_kind_matches(main_name, kind)):
+                    # The main file itself can stand in for the helper slot;
+                    # a clip is still loaded separately with the H3 type
+                    # because the main one was loaded for LTX.
+                    chosen = main_name
+                return chosen
+            if ltx_film.model_family_from_name(value) == ltx_film.FAMILY_LTX:
+                raise RuntimeError(
+                    "[FilmAuteurStudio] %s is an LTX file, but %s needs an "
+                    "H3-compatible file. Choose an H3 file in %s under the "
+                    "Models tab."
+                    % (value, setting, helper_labels[kind])
+                )
+            return value
+
+        helper_clip_name = pick_helper_file(
+            "h3_helper_clip", "clip", clip_name,
+        )
+        helper_vae_label = pick_helper_file(
+            "h3_helper_vae_file", "video_vae", video_vae_name,
+        )
+        helper_audio_vae_label = pick_helper_file(
+            "h3_helper_audio_vae_file", "audio_vae", audio_vae_name,
+        )
+        load_clip_name = helper_clip_name or "none"
+        load_vae_name = "none"
+        load_audio_name = "none"
+        if helper_vae_label:
+            if helper_vae_label == video_vae_name and video_vae is not None:
+                helper_vae = video_vae
+            else:
+                load_vae_name = helper_vae_label
+        if helper_audio_vae_label:
+            if (helper_audio_vae_label == audio_vae_name
+                    and audio_vae is not None):
+                helper_audio_vae = audio_vae
+            else:
+                load_audio_name = helper_audio_vae_label
+        if (load_clip_name != "none" or load_vae_name != "none"
+                or load_audio_name != "none"):
+            load_media = getattr(loader, "load_media", None)
+            if not callable(load_media):
+                raise RuntimeError(
+                    "[FilmAuteurStudio] the installed loader cannot load H3 "
+                    "helper media; update nodes_loaders.py and run again"
+                )
+            loaded_clip, loaded_vae, loaded_audio = load_media(
+                clip_name=load_clip_name,
+                vae_name=load_vae_name,
+                audio_vae_name=load_audio_name,
+                model_type="minimax",
+                unet_name=(image_model_name if separate_image else video_model),
+                distribution_mode=distribution_mode,
+                manual_unet_device=manual_unet_device,
+                manual_clip_device=manual_clip_device,
+                manual_vae_device=manual_vae_device,
+            )
+            if load_clip_name != "none":
+                helper_clip = loaded_clip
+            if load_vae_name != "none":
+                helper_vae = loaded_vae
+            if load_audio_name != "none":
+                helper_audio_vae = loaded_audio
     result = {
         "model": shot_model,
-        "image_model": image_model,
+        "image_model": (
+            h3_helper_model
+            if architecture == ltx_film.FAMILY_LTX and h3_helper_model is not None
+            else image_model
+        ),
         "upscale_model": upscale_model,
         "location_model": location_model,
+        "h3_helper_model": h3_helper_model,
+        "h3_helper_shot_model": h3_helper_shot_model,
+        "h3_helper_upscale_model": h3_helper_upscale_model,
+        "h3_helper_clip": helper_clip,
+        "h3_helper_vae": helper_vae,
+        "h3_helper_audio_vae": helper_audio_vae,
+        "h3_helper_clip_name": helper_clip_name,
+        "h3_helper_vae_name": helper_vae_label,
+        "h3_helper_audio_vae_name": helper_audio_vae_label,
+        "h3_helper_available": h3_helper_model is not None,
+        "architecture": architecture,
+        "clip_architecture": clip_architecture,
+        "image_architecture": image_family,
+        "video_model_name": video_model,
+        "image_model_name": image_model_name,
         "clip": clip,
         "video_vae": video_vae,
         "image_vae": image_vae,
@@ -25870,15 +28188,88 @@ def _resolve_studio_models(settings, with_controlnet=True):
     _MODEL_CACHE.clear()
     _MODEL_CACHE[cache_key] = result
     print(
-        "[FilmAuteurStudio] models loaded: %s%s, %d video LoRA(s), 360 %s, upscale %s"
+        "[FilmAuteurStudio] models loaded: %s%s (%s, clip %s, H3 helper %s), "
+        "%d video LoRA(s), 360 %s, upscale %s"
         % (
             video_model,
-            "" if str(settings.get("image_model_file") or "none") == "none"
-            else " + " + str(settings.get("image_model_file")),
+            "" if image_model_name == "none" else " + " + image_model_name,
+            architecture, clip_architecture,
+            "yes" if h3_helper_model is not None else "no",
             len(base_rows), location_lora, upscale_lora,
         )
     )
     return result
+
+
+def _studio_h3_helper(models, purpose):
+    """The H3 helper for an H3-only pass, or a clear refusal when LTX has none.
+
+    Returns None for an ordinary H3 run (the main model is already H3). For an
+    LTX run it returns the loaded H3 helper model, or raises a message that
+    names the Models-tab field to select one in.
+    """
+    if not isinstance(models, dict):
+        return None
+    try:
+        from . import ltx_film
+        is_ltx = models.get("architecture") == ltx_film.FAMILY_LTX
+    except Exception:
+        is_ltx = False
+    if not is_ltx:
+        return None
+    helper = models.get("h3_helper_model")
+    if helper is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] %s needs an H3 helper model when the video "
+            "model is LTX 2.5. Select an H3 model in Image Model (H3 only) under "
+            "the Models tab, then run again." % purpose
+        )
+    return helper
+
+
+def _studio_h3_helper_resources(models, purpose, *, audio=False):
+    """Return (model, clip, vae, audio_vae) for LTX helper passes.
+
+    Returns None for an ordinary H3 run. For an LTX run it raises a clear
+    message when the helper model or an H3-compatible helper input is missing.
+    """
+    if not isinstance(models, dict):
+        return None
+    try:
+        from . import ltx_film
+        is_ltx = models.get("architecture") == ltx_film.FAMILY_LTX
+    except Exception:
+        is_ltx = False
+    if not is_ltx:
+        return None
+    helper = _studio_h3_helper(models, purpose)
+    clip = models.get("h3_helper_clip")
+    vae = models.get("h3_helper_vae")
+    audio_vae = models.get("h3_helper_audio_vae")
+    if clip is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] %s needs an H3-compatible helper CLIP when "
+            "the video model is LTX 2.5. Select an H3 CLIP in H3 Helper Clip "
+            "under the Models tab, or choose a file whose name includes h3 or "
+            "minimax with H3 Helper Clip on Auto, then run again." % purpose
+        )
+    if vae is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] %s needs an H3-compatible helper VAE when "
+            "the video model is LTX 2.5. Select an H3 Video VAE in H3 Helper "
+            "Video VAE under the Models tab, or choose a file whose name includes "
+            "h3 or minimax with H3 Helper Video VAE on Auto, then run again."
+            % purpose
+        )
+    if audio and audio_vae is None:
+        raise RuntimeError(
+            "[FilmAuteurStudio] %s needs an H3-compatible helper Audio VAE "
+            "when the video model is LTX 2.5. Select an H3 Audio VAE in H3 "
+            "Helper Audio VAE under the Models tab, or choose a file whose name "
+            "includes h3 or minimax with H3 Helper Audio VAE on Auto, then run "
+            "again." % purpose
+        )
+    return helper, clip, vae, audio_vae
 
 
 def _aspect_ratio_only(value):
