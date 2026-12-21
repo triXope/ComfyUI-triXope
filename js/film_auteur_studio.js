@@ -169,6 +169,22 @@ const LABELS = {
   monitor_ram: "Monitor RAM",
   monitor_vram: "Monitor VRAM",
   debug_bundle: "Debug",
+  image_aspect_ratio: "Image Aspect Ratio",
+  image_megapixels: "Image Megapixels",
+  image_steps: "Image Steps",
+  image_scheduler: "Image Scheduler",
+  image_denoise: "Image Denoise",
+  image_sampler_name: "Image Sampler",
+  image_s_noise: "Image S Noise",
+  image_s_noise_end: "Image S Noise End",
+  image_noise_clip_std: "Image Noise Clip Std",
+  image_edit_sampler: "Image Edit Sampler",
+  image_upscaling_mode: "Image Upscaling Mode",
+  image_final_width: "Image Final Width",
+  image_final_height: "Image Final Height",
+  image_padding_color: "Image Padding Color",
+  image_interpolation: "Image Interpolation",
+  h3_image_reference_weight: "Image Reference Weight",
 };
 // The real controls and their help copy read these names from here, so a
 // renamed action cannot leave the instructions describing a button that is gone.
@@ -935,6 +951,14 @@ const WRITE_SETTINGS = [
   "write_characters_json", "write_props_json", "write_locations_json",
 ];
 
+const SAMPLING_IMAGE_SETTINGS = [
+  "image_aspect_ratio", "image_megapixels", "image_steps", "image_sampler_name",
+  "image_scheduler", "image_denoise", "image_s_noise", "image_s_noise_end",
+  "image_noise_clip_std", "image_edit_sampler", "image_upscaling_mode",
+  "image_final_width", "image_final_height", "image_padding_color",
+  "image_interpolation", "h3_image_reference_weight",
+];
+
 const TAB_OF = {};
 function assignTab(tab, names) {
   for (const name of names.split(/\s+/)) TAB_OF[name] = tab;
@@ -943,7 +967,7 @@ assignTab("models", "video_model image_model_file h3_helper_clip h3_helper_vae_f
 assignTab("write", WRITE_SETTINGS.join(" "));
 assignTab("references", "audio_drive audio_drive_mode");
 assignTab("render", "aspect_ratio megapixels mode ref_image_size ref_alpha room_views fps");
-assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity latent_continuation latent_continuation_frames context_windows window_frames overlap_frames transition_mode transition_prompt enforce_cuts");
+assignTab("sampling", "seed control_after_generate steps sampler_name scheduler denoise cross_shot_context cross_shot_context_frames voice_continuity latent_continuation latent_continuation_frames context_windows window_frames overlap_frames transition_mode transition_prompt enforce_cuts " + SAMPLING_IMAGE_SETTINGS.join(" "));
 assignTab("controlnet", "enable_controlnet pose_translation_scale track_targets track_points_per_actor include_background_lock_tracks include_frame0_composition_guides include_canny_edges mask_target mask_grow_px depth_near depth_far canny_low_threshold canny_high_threshold strength start_percent end_percent");
 assignTab("upscale", "upscale_mode latent_upscale_model latent_segment_upscale latent_window_frames latent_overlap_frames pixel_upscale_model scale_to_megapixels tile_width tile_height tile_padding upscale_seed upscale_control_after_generate upscale_steps upscale_sampler_name upscale_scheduler upscale_denoise diffusion_mix edge_protect detail_retention latent_noise_offset redraw_only align_to_source locks_follow_denoise");
 assignTab("face", "enable_face_detailer same_face face_denoise face_padding face_size face_detector face_detector_model face_confidence manual_face_boxes sam3_prompt reference_strength reference_pose_match reference_flow_align face_structure_lock face_chroma_lock face_seamless_blend frontal_only_threshold face_detect_stride identity_guard face_detailer_smart");
@@ -1095,7 +1119,7 @@ const TAB_HELP = {
       "Find cuts scans every rendered clip and splits it at each hard cut.",
       "Right-click a cut where two video clips touch to open the transition menu; both must be rendered before a transition can be chosen.",
       "Choose Crossfade to blend the two clips evenly.",
-      "Choose Dip to color to fade through the colour set by Sampling's Dip color.",
+      "Choose Dip to color to fade through the colour set by Sampling's Dip Color.",
       "Choose Morph cut to freeze the outgoing tail and incoming head, analyse their flow once, and blend every frame between them; a talking head is aligned separately in its own feathered layer.",
       "Choose Remove transition to delete the saved transition at that cut.",
       "Choose Close (or click outside the menu) to leave the cut unchanged.",
@@ -1146,7 +1170,8 @@ const TAB_HELP = {
       "Transition Mode controls how H3 joins windows inside a shot: auto, continue, cut, or prompt.",
       "Transition Prompt is the instruction read when Transition Mode is prompt, and Control After Generate changes the seed after each queued run (fixed, increment, decrement or randomize).",
       "Enforce Cuts adds a hard-cut note to every shot after the first in its section.",
-      "Effect transitions between finished clips are added by right-clicking a cut on the Timeline; Dip color sets the colour a dip fades through.",
+      "Effect transitions between finished clips are added by right-clicking a cut on the Timeline; Dip Color sets the colour a dip fades through.",
+      "The Image section sets how each generated still renders: aspect ratio, megapixels, steps, sampler, scheduler, denoise, S Noise, edit sampler, upscaling mode, final size, padding colour and interpolation.",
     ],
   },
   controlnet: {
@@ -1875,6 +1900,19 @@ function aspectMegapixelSize(aspectRatio, megapixels, multiple = 32) {
   return [width, height];
 }
 
+// H3 Image's Resolution Fix size: 1 MP is 1024x1024 pixels and both sides snap
+// to the H3 32 px grid, matching nodes_film_auteur_studio._resolution_fix_size.
+function imageResolutionFixSize(aspectRatio, megapixels, multiple = 32) {
+  const match = /^\s*(\d+)\s*:\s*(\d+)/.exec(String(aspectRatio || ""));
+  const ratioW = match ? Number(match[1]) : 21;
+  const ratioH = match ? Number(match[2]) : 9;
+  const totalPixels = Math.max(Number(megapixels) || 0, 0.05) * 1024 * 1024;
+  const scale = Math.sqrt(totalPixels / (ratioW * ratioH));
+  const width = Math.max(multiple, Math.round(ratioW * scale / multiple) * multiple);
+  const height = Math.max(multiple, Math.round(ratioH * scale / multiple) * multiple);
+  return [width, height];
+}
+
 // Upscale target size for a megapixel budget, matching
 // nodes_film.scale_to_megapixel_target: search the grid-aligned heights around
 // the source aspect and pick the one with the least aspect and area error.
@@ -1936,6 +1974,14 @@ function controlWidgetValue(node, name, fallback = "") {
 function controlLabelText(node, widgetItem) {
   const base = controlBaseLabel(widgetItem);
   const name = widgetItem?.name;
+  if (name === "image_megapixels") {
+    const imageAspect = String(controlWidgetValue(
+      node, "image_aspect_ratio", "21:9 (Ultrawide)",
+    ));
+    const imageMegapixels = Number(controlWidgetValue(node, "image_megapixels", 48.0)) || 48.0;
+    const [width, height] = imageResolutionFixSize(imageAspect, imageMegapixels);
+    return `${base} (${width} x ${height})`;
+  }
   if (name !== "megapixels" && name !== "scale_to_megapixels" && name !== "upscaling_mode") {
     return base;
   }
@@ -5133,7 +5179,8 @@ function buildControl(node, widgetItem) {
     if (widgetItem.name === "transition_mode") updateHeader(node);
     if (widgetItem.name === "seed" && node._h3t?.paneShots) renderShotsPane(node);
     if (["aspect_ratio", "megapixels", "scale_to_megapixels", "upscale_mode",
-      "latent_upscale_model", "upscaling_mode"].includes(widgetItem.name)) {
+      "latent_upscale_model", "upscaling_mode", "image_aspect_ratio",
+      "image_megapixels"].includes(widgetItem.name)) {
       syncControlLabels(node);
     }
   };
@@ -5174,7 +5221,7 @@ function buildControl(node, widgetItem) {
     read = () => Number(widgetItem.value);
   } else {
     const multiline = Boolean(widgetItem.options?.multiline)
-      || ["prompt_text", "story_beats_text", "transition_prompt", "manual_face_boxes",
+      || ["prompt_text", "story_beats_text", "manual_face_boxes",
         "write_raw_script", "script_override_text"].includes(widgetItem.name);
     input = el(multiline ? "textarea" : "input", multiline ? "h3t-text" : "h3t-input");
     if (widgetItem.name === "write_raw_script" && multiline) input.classList.add("h3t-script-text");
@@ -5191,7 +5238,7 @@ function buildControl(node, widgetItem) {
     read = () => String(widgetItem.value ?? "");
   }
 
-  if (["prompt_text", "story_beats_text", "transition_prompt", "manual_face_boxes"].includes(widgetItem.name)) {
+  if (["prompt_text", "story_beats_text", "manual_face_boxes"].includes(widgetItem.name)) {
     row.classList.add("wide");
   }
   const syncLabel = () => {
@@ -6736,6 +6783,29 @@ async function cancelQueuedTask(node, taskId) {
   return true;
 }
 
+// A dip fades through one colour for the whole film. It is project data,
+// saved with the timeline, not a node setting: an older workflow keeps
+// black when it has no choice saved yet.
+function buildDipColorRow(node) {
+  const colorRow = el("div", "h3t-row");
+  colorRow.dataset.widget = "dip_color";
+  const colorLabel = el("label", "h3t-label", "Dip Color");
+  colorLabel.title = "The colour a dip-to-color transition fades through";
+  const colorInput = el("input", "h3t-input");
+  colorInput.type = "color";
+  const savedColor = String(node._h3t?.project?.dip_color || "").trim();
+  colorInput.value = /^#[0-9a-fA-F]{6}$/.test(savedColor) ? savedColor : "#000000";
+  colorInput.addEventListener("change", () => {
+    if (!node._h3t?.project) return;
+    node._h3t.project.dip_color = colorInput.value;
+    writeProject(node);
+    scheduleDraw(node);
+  });
+  colorRow.appendChild(colorLabel);
+  colorRow.appendChild(colorInput);
+  return colorRow;
+}
+
 function buildPane(node, tabId) {
   if (tabId === "models") return buildModelsPane(node);
   const pane = el("div", "h3t-pane");
@@ -6788,6 +6858,12 @@ function buildPane(node, tabId) {
   }
   const wantsRefs = tabId === "references" || tabId === "storyboards";
   if (wantsRefs) pane.appendChild(buildGenerateBar(node, tabId));
+  const sampling = tabId === "sampling";
+  const samplingImage = new Set(SAMPLING_IMAGE_SETTINGS);
+  const samplingItems = sampling
+    ? new Map((node.widgets || []).map((item) => [item.name, item]))
+    : null;
+  if (sampling) pane.appendChild(el("div", "h3t-section", "Video"));
   const seen = new Set();
   for (const widgetItem of node.widgets || []) {
     if (widgetItem.name === DOM_NAME) continue;
@@ -6795,6 +6871,7 @@ function buildPane(node, tabId) {
     if (widgetItem.type === "converted-widget") continue;
     if (tabId === "references"
         && (widgetItem.name === "audio_drive" || widgetItem.name === "audio_drive_mode")) continue;
+    if (sampling && samplingImage.has(widgetItem.name)) continue;
     if (widgetTab(widgetItem.name) !== tabId) continue;
     if (seen.has(widgetItem.name)) continue;
     seen.add(widgetItem.name);
@@ -6802,6 +6879,24 @@ function buildPane(node, tabId) {
       pane.appendChild(el("div", "h3t-section", SECTION_START[widgetItem.name]));
     }
     pane.appendChild(buildControl(node, widgetItem));
+    if (sampling && widgetItem.name === "enforce_cuts" && !seen.has("dip_color")) {
+      // Dip Color follows Enforce Cuts, right after Overlap Frames in the flow.
+      pane.appendChild(buildDipColorRow(node));
+      seen.add("dip_color");
+    }
+  }
+  if (sampling) {
+    if (!seen.has("dip_color")) {
+      pane.appendChild(buildDipColorRow(node));
+      seen.add("dip_color");
+    }
+    pane.appendChild(el("div", "h3t-section", "Image"));
+    for (const name of SAMPLING_IMAGE_SETTINGS) {
+      const item = samplingItems.get(name);
+      if (!item || widgetTab(name) !== "sampling" || seen.has(name)) continue;
+      seen.add(name);
+      pane.appendChild(buildControl(node, item));
+    }
   }
   if (tabId === "output") {
     const row = pane.querySelector('[data-widget="ntfy_topic"]');
@@ -6851,27 +6946,6 @@ function buildPane(node, tabId) {
     const edgeRow = pane.querySelector('[data-widget="include_canny_edges"]');
     const thresholdRow = pane.querySelector('[data-widget="canny_low_threshold"]');
     if (edgeRow && thresholdRow) pane.insertBefore(edgeRow, thresholdRow);
-  }
-  if (tabId === "sampling") {
-    // A dip fades through one colour for the whole film. It is project data,
-    // saved with the timeline, not a node setting: an older workflow keeps
-    // black when it has no choice saved yet.
-    const colorRow = el("div", "h3t-row");
-    const colorLabel = el("label", "h3t-label", "Dip color");
-    colorLabel.title = "The colour a dip-to-color transition fades through";
-    const colorInput = el("input", "h3t-input");
-    colorInput.type = "color";
-    const savedColor = String(node._h3t?.project?.dip_color || "").trim();
-    colorInput.value = /^#[0-9a-fA-F]{6}$/.test(savedColor) ? savedColor : "#000000";
-    colorInput.addEventListener("change", () => {
-      if (!node._h3t?.project) return;
-      node._h3t.project.dip_color = colorInput.value;
-      writeProject(node);
-      scheduleDraw(node);
-    });
-    colorRow.appendChild(colorLabel);
-    colorRow.appendChild(colorInput);
-    pane.appendChild(colorRow);
   }
   if (wantsRefs) {
     const refs = el("div", "h3t-refs");
@@ -18317,6 +18391,7 @@ export {
   studioErrorBrief,
   setPlayhead,
   SCREENPLAY_SETTINGS,
+  SAMPLING_IMAGE_SETTINGS,
   screenplaySettingsCard,
   setProjectFileState,
   shotAtTime,

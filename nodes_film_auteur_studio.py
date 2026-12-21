@@ -9,9 +9,10 @@ The node is video-only. Characters, props and locations are generated
 internally from the H3 Screenwriter's list outputs. When image_model and
 image_vae are both connected, every internal still (character/prop reference,
 transient location still and storyboard keyframe) is rendered by the MiniMax H3
-Image model with the image graph's settings: 21:9 Resolution Fix at 48 MP, a
-6-step simple schedule, SamplerLCM noise at 1.10 -> 0.90 with no clip, a fresh
-random seed per still, then Resize And Pad to 7392x3168 on white and a 1x
+Image model with the image graph's settings: 21:9 Resolution Fix at 48 MP, an
+8-step simple schedule with the euler sampler (LCM uses SamplerLCM noise at
+1.10 -> 0.90 with no clip), a fresh random seed per still, then Resize And Pad
+to 7392x3168 on white and a 1x
 (DLAA) DLSS5 pass. Without
 both, character/prop references use image_model (falling back to model), are
 upscaled to 4928x2112, then through DLSS5 1.5x to 7392x3168 and the face
@@ -192,21 +193,22 @@ NTFY_TOPIC_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # MiniMax H3 Image still path. It runs only when image_model AND image_vae are
 # both connected; otherwise stills keep using the H3 video image pass above.
 # These are the attached image graph's settings, fixed so a connected image
-# model cannot inherit the shot sampler: Resolution Fix at 48 MP, a 6-step
-# simple schedule, the SamplerLCM noise schedule and a fresh random seed per
+# model cannot inherit the shot sampler: Resolution Fix at 48 MP, an 8-step
+# simple schedule with the euler sampler (LCM uses the SamplerLCM noise
+# schedule) and a fresh random seed per
 # rendered still, then Resize And Pad to the same aspect at the polish chain's
 # pixel budget on white and one 1x (DLAA / native) DLSS5 pass.
 # ``H3_IMAGE_ASPECT`` is only the default: storyboards and locations render at
 # the render's own aspect ratio.
 H3_IMAGE_ASPECT = "21:9 (Ultrawide)"
 H3_IMAGE_MEGAPIXELS = 48.0
-H3_IMAGE_STEPS = 6
+H3_IMAGE_STEPS = 8
 H3_IMAGE_SCHEDULER = "simple"
 H3_IMAGE_DENOISE = 1.0
 H3_IMAGE_SEED = 77
-H3_IMAGE_SAMPLER = "LCM"
+H3_IMAGE_SAMPLER = "euler"
 #: The sampler of one instruction edit. The shipped H3 image-edit template
-#: samples with euler on the same 6-step simple schedule, and an edit must
+#: samples with euler on the same 8-step simple schedule, and an edit must
 #: follow its caption instead of averaging the card, so it asks for that one.
 H3_IMAGE_EDIT_SAMPLER = "euler"
 H3_IMAGE_S_NOISE = 1.10
@@ -263,6 +265,89 @@ H3_IMAGE_PIPELINE_SIGNATURE = "|".join((
     str(H3_IMAGE_FINAL_HEIGHT), H3_IMAGE_PADDING_COLOR,
     H3_IMAGE_INTERPOLATION, H3_IMAGE_UPSCALING_MODE,
 ))
+
+
+def _h3_image_settings(settings=None):
+    """The H3 Image pass settings, with the old hard-coded values as defaults."""
+    settings = settings if isinstance(settings, dict) else {}
+
+    def chosen(key, default):
+        raw = settings.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        return str(raw).strip()
+
+    def number(key, default, cast, low, high):
+        raw = settings.get(key)
+        try:
+            value = cast(default if raw is None or raw == "" else raw)
+        except (TypeError, ValueError):
+            value = cast(default)
+        if isinstance(value, float) and not math.isfinite(value):
+            value = cast(default)
+        return max(cast(low), min(cast(high), value))
+
+    upscaling_choices = list(DLSS_UPSCALING_LABELS) or [H3_IMAGE_UPSCALING_MODE]
+    upscaling = chosen("image_upscaling_mode", upscaling_choices[0])
+    if upscaling not in upscaling_choices:
+        upscaling = upscaling_choices[0]
+    padding = chosen("image_padding_color", H3_IMAGE_PADDING_COLOR).lower()
+    if padding not in ("white", "black", "gray"):
+        padding = H3_IMAGE_PADDING_COLOR
+    interpolation = chosen("image_interpolation", H3_IMAGE_INTERPOLATION).lower()
+    if interpolation not in ("area", "bilinear", "bicubic", "nearest",
+                             "nearest-exact"):
+        interpolation = H3_IMAGE_INTERPOLATION
+    return {
+        "aspect_ratio": chosen("image_aspect_ratio", H3_IMAGE_ASPECT),
+        "megapixels": number("image_megapixels", H3_IMAGE_MEGAPIXELS, float,
+                             0.05, 256.0),
+        "steps": number("image_steps", H3_IMAGE_STEPS, int, 1, 10000),
+        "scheduler": chosen("image_scheduler", H3_IMAGE_SCHEDULER),
+        "denoise": number("image_denoise", H3_IMAGE_DENOISE, float, 0.0, 1.0),
+        "sampler_name": chosen("image_sampler_name", H3_IMAGE_SAMPLER),
+        "s_noise": number("image_s_noise", H3_IMAGE_S_NOISE, float, 0.0, 100.0),
+        "s_noise_end": number("image_s_noise_end", H3_IMAGE_S_NOISE_END, float,
+                              0.0, 100.0),
+        "noise_clip_std": number("image_noise_clip_std",
+                                 H3_IMAGE_NOISE_CLIP_STD, float, 0.0, 100.0),
+        "edit_sampler": chosen("image_edit_sampler", H3_IMAGE_EDIT_SAMPLER),
+        "upscaling_mode": upscaling,
+        "final_width": number("image_final_width", H3_IMAGE_FINAL_WIDTH, int,
+                              64, 32768),
+        "final_height": number("image_final_height", H3_IMAGE_FINAL_HEIGHT, int,
+                               64, 32768),
+        "padding_color": padding,
+        "interpolation": interpolation,
+    }
+
+
+def _h3_image_pipeline_signature(settings=None):
+    """The H3 Image sampling inputs in one cache key.
+
+    With default settings this is the old constant, so stills saved by an
+    earlier run keep matching; any changed choice makes a new key.
+    """
+    values = _h3_image_settings(settings)
+    signature = "|".join((
+        "h3-image-v2", values["aspect_ratio"], str(values["megapixels"]),
+        str(values["steps"]), values["scheduler"], values["sampler_name"],
+        str(values["s_noise"]), str(values["s_noise_end"]),
+        str(values["noise_clip_std"]), str(values["final_width"]),
+        str(values["final_height"]), values["padding_color"],
+        values["interpolation"], values["upscaling_mode"],
+    ))
+    if values["denoise"] != H3_IMAGE_DENOISE:
+        signature += "|denoise=%s" % values["denoise"]
+    weight = None
+    if isinstance(settings, dict):
+        try:
+            weight = float(settings.get("h3_image_reference_weight"))
+        except (TypeError, ValueError):
+            weight = None
+    if weight is not None and weight > 0.0:
+        signature += "|ref_weight=%s" % weight
+    return signature
 
 #: A character reference is one still divided into four panels side by side
 #: (front, side, back, face close-up) with three vertical separators between
@@ -938,7 +1023,7 @@ class FilmAuteurStudio(io.ComfyNode):
                         "finished clips are added by right-clicking a cut on the timeline."
                     ),
                 ),
-                io.String.Input("transition_prompt", default="", multiline=True,
+                io.String.Input("transition_prompt", default="",
                                 tooltip=(
                                     "Read when Transition mode is prompt. Name the join, "
                                     "for example 'crossfade' or 'hard cut'."
@@ -1578,6 +1663,95 @@ class FilmAuteurStudio(io.ComfyNode):
                     max=10000.0, step=0.01, socketless=True,
                     extra_dict={"hidden": True},
                     tooltip="Rendered height of the monitor picture in CSS pixels.",
+                ),
+                # Appended last so no saved workflow's widget values shift.
+                # The Sampling tab's Image section draws them; they replace the
+                # H3 Image graph's hard-coded settings with the same defaults.
+                io.Combo.Input(
+                    "image_aspect_ratio", options=ASPECT_RATIOS,
+                    default=H3_IMAGE_ASPECT,
+                    tooltip="Aspect ratio of H3 Image stills (Resolution Fix).",
+                ),
+                io.Float.Input(
+                    "image_megapixels", default=H3_IMAGE_MEGAPIXELS,
+                    min=0.05, max=256.0, step=0.05,
+                    tooltip="Megapixels of each H3 Image still before Resize And Pad.",
+                ),
+                io.Int.Input(
+                    "image_steps", default=H3_IMAGE_STEPS, min=1, max=1000, step=1,
+                    tooltip="Sampling steps for each H3 Image still.",
+                ),
+                io.Combo.Input(
+                    "image_scheduler", options=_scheduler_names(),
+                    default=H3_IMAGE_SCHEDULER,
+                    tooltip="Scheduler for the H3 Image still schedule.",
+                ),
+                io.Float.Input(
+                    "image_denoise", default=H3_IMAGE_DENOISE,
+                    min=0.0, max=1.0, step=0.01,
+                    tooltip="Denoise strength of each H3 Image still.",
+                ),
+                io.Combo.Input(
+                    "image_sampler_name",
+                    options=[H3_IMAGE_SAMPLER] + [
+                        name for name in _sampler_names()
+                        if str(name).casefold() != H3_IMAGE_SAMPLER.casefold()
+                    ],
+                    default=H3_IMAGE_SAMPLER,
+                    tooltip=(
+                        "Sampler for each H3 Image still. LCM uses SamplerLCM "
+                        "with the S Noise settings."
+                    ),
+                ),
+                io.Float.Input(
+                    "image_s_noise", default=H3_IMAGE_S_NOISE,
+                    min=0.0, max=100.0, step=0.01,
+                    tooltip="SamplerLCM S Noise start for each H3 Image still.",
+                ),
+                io.Float.Input(
+                    "image_s_noise_end", default=H3_IMAGE_S_NOISE_END,
+                    min=0.0, max=100.0, step=0.01,
+                    tooltip="SamplerLCM S Noise end for each H3 Image still.",
+                ),
+                io.Float.Input(
+                    "image_noise_clip_std", default=H3_IMAGE_NOISE_CLIP_STD,
+                    min=0.0, max=100.0, step=0.01,
+                    tooltip=(
+                        "SamplerLCM noise clip standard deviation for each "
+                        "H3 Image still."
+                    ),
+                ),
+                io.Combo.Input(
+                    "image_edit_sampler", options=_sampler_names(),
+                    default=H3_IMAGE_EDIT_SAMPLER,
+                    tooltip="Sampler for an edited character or prop still.",
+                ),
+                io.Combo.Input(
+                    "image_upscaling_mode", options=list(DLSS_UPSCALING_LABELS),
+                    default=H3_IMAGE_UPSCALING_MODE,
+                    tooltip="DLSS5 size selection for the closing image pass.",
+                ),
+                io.Int.Input(
+                    "image_final_width", default=H3_IMAGE_FINAL_WIDTH,
+                    min=64, max=32768, step=32,
+                    tooltip="Target width of each H3 Image still after Resize And Pad.",
+                ),
+                io.Int.Input(
+                    "image_final_height", default=H3_IMAGE_FINAL_HEIGHT,
+                    min=64, max=32768, step=32,
+                    tooltip="Target height of each H3 Image still after Resize And Pad.",
+                ),
+                io.Combo.Input(
+                    "image_padding_color", options=["white", "black", "gray"],
+                    default=H3_IMAGE_PADDING_COLOR,
+                    tooltip="Padding colour around a still that does not fill the target.",
+                ),
+                io.Combo.Input(
+                    "image_interpolation",
+                    options=["area", "bilinear", "bicubic", "nearest",
+                             "nearest-exact"],
+                    default=H3_IMAGE_INTERPOLATION,
+                    tooltip="Interpolation used when Resize And Pad fits the still.",
                 ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo, io.Hidden.unique_id],
@@ -7079,7 +7253,9 @@ def _h3_image_dlss_settings(settings=None):
     """The image graph's DLSS5 group, with its fixed values taking precedence."""
     merged = dict(settings if isinstance(settings, dict) else {})
     merged.update(H3_IMAGE_DLSS_SETTINGS)
-    merged["upscaling_mode"] = DLSS_UPSCALING_LABELS[0]
+    choices = list(DLSS_UPSCALING_LABELS) or [H3_IMAGE_UPSCALING_MODE]
+    mode = str(merged.get("image_upscaling_mode") or choices[0]).strip()
+    merged["upscaling_mode"] = mode if mode in choices else choices[0]
     return merged
 
 
@@ -7200,7 +7376,6 @@ def _dlss5_enhance_images(images, settings=None, use_node_settings=False):
               else _h3_image_dlss_settings(settings))
     upscaling_mode = dlss_upscaling_mode(
         str(values.get("upscaling_mode") or H3_IMAGE_UPSCALING_MODE)
-        if use_node_settings else 1.0
     )
     layout = find_runtime(str(values.get("runtime_dir") or "").strip() or None)
     count, height, width, channels = images.shape
@@ -7508,7 +7683,7 @@ def _sheet_panel_count(images):
 
 
 def _h3_image_digest(*, cached, force, prompt, settings_signature, project_path,
-                     extra="", legacy_signatures=()):
+                     extra="", legacy_signatures=(), pipeline_signature=None):
     """Cache key for one H3 Image still, plus the seed that produced it.
 
     A still that is actually rendered always gets a fresh random seed (the
@@ -7522,9 +7697,11 @@ def _h3_image_digest(*, cached, force, prompt, settings_signature, project_path,
     digest: nothing is rendered again and nothing is re-keyed, so only a newly
     rendered still carries the current key.
     """
+    pipeline = str(pipeline_signature or H3_IMAGE_PIPELINE_SIGNATURE)
+
     def base_for(signature):
         return _hash_text("|".join((
-            str(prompt), H3_IMAGE_PIPELINE_SIGNATURE, str(signature),
+            str(prompt), pipeline, str(signature),
             _hash_text(project_path), str(extra),
         )))
 
@@ -7599,13 +7776,14 @@ def _h3_image_reference_weight(settings):
 
 
 def _run_h3_image_pass(*, model, clip, vae, prompt, refs=None, seed=H3_IMAGE_SEED,
-                       settings=None, aspect_ratio=H3_IMAGE_ASPECT,
+                       settings=None, aspect_ratio=None,
                        reference_weight=None, size=None, dlss=True,
                        sampler_name=""):
     """Render one still with MiniMax H3 Image, following the image graph.
 
     Resolution Fix -> MiniMax H3 Image Conditioning -> BasicScheduler (simple,
-    6 steps) -> SamplerCustomAdvanced (BasicGuider + RandomNoise + SamplerLCM)
+    8 steps) -> SamplerCustomAdvanced (BasicGuider + RandomNoise + the chosen
+    sampler; euler by default, LCM uses SamplerLCM)
     -> image VAE decode -> Resize And Pad Image -> DLSS5 Enhance Images at 1x
     (DLAA / native). A caller can name the sampler instead: the shipped H3
     image-edit template samples with euler on the same schedule, so an edit
@@ -7627,13 +7805,27 @@ def _run_h3_image_pass(*, model, clip, vae, prompt, refs=None, seed=H3_IMAGE_SEE
     )
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
 
+    values = _h3_image_settings(settings)
+    if aspect_ratio is None or str(aspect_ratio).strip() == "":
+        aspect_ratio = values["aspect_ratio"]
+    else:
+        aspect_ratio = str(aspect_ratio).strip()
     if size is None:
-        width, height = _resolution_fix_size(aspect_ratio, H3_IMAGE_MEGAPIXELS)
-        # Resize And Pad keeps the pixel budget of the fixed 21:9 target, so a
-        # project in another aspect gets that aspect instead of white bars.
-        final_width, final_height = _resolution_fix_size(
-            aspect_ratio, H3_IMAGE_FINAL_MEGAPIXELS,
-        )
+        width, height = _resolution_fix_size(aspect_ratio, values["megapixels"])
+        final_width, final_height = values["final_width"], values["final_height"]
+        # Resize And Pad keeps the pixel budget of the target, so a project in
+        # another aspect gets that aspect instead of white bars.
+        ratio_match = re.match(r"\s*(\d+)\s*:\s*(\d+)", aspect_ratio)
+        if ratio_match:
+            target_ratio = int(ratio_match.group(1)) / float(
+                max(1, int(ratio_match.group(2)))
+            )
+            pad_ratio = final_width / float(max(1, final_height))
+            if abs(target_ratio - pad_ratio) > 0.01:
+                final_width, final_height = _resolution_fix_size(
+                    aspect_ratio,
+                    final_width * final_height / (1024.0 * 1024.0),
+                )
     else:
         # A storyboard panel is cut at fixed pixel boundaries, so its size
         # is exact instead of a megapixel budget.
@@ -7663,31 +7855,34 @@ def _run_h3_image_pass(*, model, clip, vae, prompt, refs=None, seed=H3_IMAGE_SEE
     positive, latent = MiniMaxH3ImageConditioning.execute(**kwargs).args
     guider = BasicGuider.execute(model, positive).args[0]
     sigmas = BasicScheduler.execute(
-        model, H3_IMAGE_SCHEDULER, H3_IMAGE_STEPS, H3_IMAGE_DENOISE,
+        model, values["scheduler"], values["steps"], values["denoise"],
     ).args[0]
     noise = RandomNoise.execute(int(seed) % (1 << 64)).args[0]
-    if sampler_name:
+    active_sampler = str(
+        sampler_name or values["sampler_name"] or H3_IMAGE_SAMPLER
+    ).strip()
+    if active_sampler.casefold() in ("", "lcm", "samplerlcm"):
+        active_sampler = "LCM"
+        sampler = SamplerLCM.execute(
+            values["s_noise"], values["s_noise_end"], values["noise_clip_std"],
+        ).args[0]
+    else:
         from comfy.samplers import sampler_object
 
-        sampler = sampler_object(str(sampler_name))
-    else:
-        sampler = SamplerLCM.execute(
-            H3_IMAGE_S_NOISE, H3_IMAGE_S_NOISE_END, H3_IMAGE_NOISE_CLIP_STD,
-        ).args[0]
+        sampler = sampler_object(active_sampler)
     sampled = SamplerCustomAdvanced.execute(
         noise, guider, sampler, sigmas, latent,
     ).args[0]
     pixels = _decode_video_latent(vae, sampled["samples"])
     images = _resize_and_pad_image(
         pixels, final_width, final_height,
-        H3_IMAGE_PADDING_COLOR, H3_IMAGE_INTERPOLATION,
+        values["padding_color"], values["interpolation"],
     )
     print(
         "[FilmAuteurStudio] H3 image: %s %dx%d -> %dx%d "
         "(%d step %s %s, seed %d)"
         % (aspect_ratio, width, height, final_width, final_height,
-           H3_IMAGE_STEPS, H3_IMAGE_SCHEDULER,
-           str(sampler_name or H3_IMAGE_SAMPLER), int(seed))
+           values["steps"], values["scheduler"], active_sampler, int(seed))
     )
     if not dlss:
         # A panel gets its own 1.5x pass afterwards, so the still leaves
@@ -10278,6 +10473,7 @@ def _storyboard_panel_digest(sheet_hash, shot_id, cell, settings, aspect_ratio,
         str(shot_id),
         "storyboard=%02d" % (int(cell) + 1),
         _storyboard_polish_signature(settings, aspect_ratio),
+        "image=%s" % _h3_image_pipeline_signature(settings),
         "plate=%s" % (plate_hash or ""),
         "blocking=%s" % (blocking_hash or ""),
         _hash_text(project_path),
@@ -10443,7 +10639,7 @@ def _render_storyboard_panel(*, prompt, seed, image_model, clip, image_vae,
     )
     return _resize_and_pad_image(
         images, STORYBOARD_PANEL_WIDTH, STORYBOARD_PANEL_HEIGHT,
-        "black", H3_IMAGE_INTERPOLATION,
+        "black", _h3_image_settings(settings)["interpolation"],
     )
 
 
@@ -21312,6 +21508,7 @@ def _edit_asset(*, node_id, project, values, assets, target, model,
         description=_asset_edit_description(entry), character=character,
     )
     edit_settings = dict(settings if isinstance(settings, dict) else {})
+    edit_image = _h3_image_settings(edit_settings)
     height, width = int(source.shape[1]), int(source.shape[2])
     print(
         "[FilmAuteurStudio] editing %s %s: %s"
@@ -21329,9 +21526,9 @@ def _edit_asset(*, node_id, project, values, assets, target, model,
         model=image_model, clip=clip, vae=image_vae,
         prompt=prompt, refs=source, seed=secrets.randbits(63),
         settings=edit_settings,
-        aspect_ratio=REFERENCE_IMAGE_ASPECT,
+        aspect_ratio=edit_image["aspect_ratio"],
         size=(width, height),
-        sampler_name=H3_IMAGE_EDIT_SAMPLER,
+        sampler_name=edit_image["edit_sampler"],
         dlss=False,
     )
     # The new picture is written beside the card's current one, never over
@@ -21582,6 +21779,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
     location_model = model if location_model is None else location_model
     location_ref_alpha = _safe_reference_alpha(settings.get("ref_alpha"))
     still_reference_weight = _h3_image_reference_weight(settings)
+    image_settings = _h3_image_settings(settings)
 
     # A storyboard reads the scene the Blocking tab and the write pass saved:
     # frame 0 of that scene is attached to the storyboard it belongs to. This
@@ -21764,10 +21962,13 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                         digest, still_seed, still_base = _h3_image_digest(
                             cached=cached, force=force_references or is_target,
                             prompt=prompt,
-                            # The fixed image graph decides every still: the
+                            # The image graph settings decide the still; the
                             # polish controls cannot change it, so they are not
                             # part of the key.
                             settings_signature=H3_IMAGE_STILL_SIGNATURE,
+                            pipeline_signature=_h3_image_pipeline_signature(
+                                settings,
+                            ),
                             # Version 1 keyed every still on every polish
                             # control; those saved stills stay as they are.
                             legacy_signatures=(
@@ -21790,7 +21991,8 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                             prompt,
                             _pass_signature(
                                 still_seed, steps, sampler_name, scheduler,
-                                REFERENCE_IMAGE_ASPECT, REFERENCE_IMAGE_MEGAPIXELS,
+                                image_settings["aspect_ratio"],
+                                REFERENCE_IMAGE_MEGAPIXELS,
                             ),
                             _polish_signature(polish_settings),
                             _hash_text(project_path),
@@ -21799,7 +22001,8 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                             prompt,
                             _pass_signature(
                                 still_seed, steps, sampler_name, scheduler,
-                                REFERENCE_IMAGE_ASPECT, REFERENCE_IMAGE_MEGAPIXELS,
+                                image_settings["aspect_ratio"],
+                                REFERENCE_IMAGE_MEGAPIXELS,
                             ),
                             _polish_signature(polish_settings, volatile=True),
                             _hash_text(project_path),
@@ -21846,7 +22049,6 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                                 model=image_model, clip=clip, vae=image_vae,
                                 prompt=prompt, refs=None,
                                 seed=still_seed, settings=settings,
-                                aspect_ratio=REFERENCE_IMAGE_ASPECT,
                             )
                             if not character_reference:
                                 break
@@ -21878,7 +22080,7 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                             prompt=prompt, mode="text", refs=None,
                             seed=still_seed, steps=steps,
                             sampler_name=sampler_name, scheduler=scheduler,
-                            aspect_ratio=REFERENCE_IMAGE_ASPECT,
+                            aspect_ratio=image_settings["aspect_ratio"],
                             megapixels=REFERENCE_IMAGE_MEGAPIXELS,
                         )
                         images = _polish_reference_image(
@@ -22012,6 +22214,9 @@ def _generate_assets(*, node_id, project, values, assets, model, image_model=Non
                     digest, still_seed, still_base = _h3_image_digest(
                         cached=cached, force=force_references or is_target,
                         prompt=location_prompt,
+                        pipeline_signature=_h3_image_pipeline_signature(
+                            settings,
+                        ),
                         settings_signature="|".join((
                             _pass_signature(
                                 video_seed, steps,
